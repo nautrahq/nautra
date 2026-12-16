@@ -1,8 +1,10 @@
 import self.cpu
+import self.pages
 import io
 
 effect fn main() -> Unit = {
-  var m = bytes.zeros(16384)
+  var m = pages.fresh(0)
+  pages.mark(m, 4096, 16384)
   var going = true
   while going {
     match io.read_line() {
@@ -20,7 +22,7 @@ effect fn main() -> Unit = {
         for k in list.range(0, 64) {
           bytes.put_i64_le(regs, cpu.at_v() + k * 8, list.get(nums, 33 + k) ?? 0)
         }
-        bytes.put_u32_le(m, 8192, word)
+        cpu.store(m, 8192, 4, word)
         cpu.set_pc(regs, 8192)
         cpu.step(m, regs)
         if cpu.stop(regs) != cpu.running() then println("${word} stop ${cpu.stop(regs)}")

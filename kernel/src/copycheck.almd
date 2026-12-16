@@ -1,4 +1,5 @@
 import self.cpu
+import self.pages
 import io
 
 effect fn tried(mut m: Bytes, word: Int) -> Int = {
@@ -6,7 +7,7 @@ effect fn tried(mut m: Bytes, word: Int) -> Int = {
   for k in 0..<31 {
     cpu.set_x(m, k, 65536 + k * 256)
   }
-  bytes.put_u32_le(m, 8192, word)
+  cpu.store(m, 8192, 4, word)
   let begin = datetime.monotonic_ns()
   cpu.advance(m)
   let took = datetime.monotonic_ns() - begin
@@ -25,7 +26,8 @@ effect fn quickest(mut m: Bytes, word: Int) -> Int = {
 }
 
 effect fn main() -> Unit = {
-  var m = bytes.zeros(134217728)
+  var m = pages.fresh(0)
+  pages.mark(m, 4096, 134217728)
   var seen: Map[Int, Bool] = map.new()
   var slow = 0
   var going = true

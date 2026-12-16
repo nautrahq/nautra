@@ -1,4 +1,5 @@
 import self.cpu
+import self.pages
 import self.jit
 import self.translate
 import io
@@ -31,6 +32,8 @@ fn shown(regs: Bytes) -> List[Int] =
     + [cpu.flags(regs), cpu.pc(regs), cpu.stop(regs), cpu.xs(regs, 31), cpu.word(regs, cpu.at_reserved())]
     + (list.range(0, 64) |> list.map((k) => bytes.get_i64_le(regs, cpu.at_v() + k * 8) ?? 0))
 
+fn data(m: Bytes) -> Bytes = bytes.slice(m, pages.at(m, 81920), pages.at(m, 81920) + 49152)
+
 fn label(k: Int) -> String =
   if k < 31 then "x${k}"
   else if k == 31 then "nzcv"
@@ -41,14 +44,15 @@ fn label(k: Int) -> String =
   else "v${(k - 36) / 2}.${if (k - 36) % 2 == 0 then "lo" else "hi"}"
 
 fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
-  var m = bytes.zeros(131072)
+  var m = pages.fresh(0)
+  pages.mark(m, 4096, 131072)
   for k in list.range(81920, 131072) {
-    bytes.put_u8(m, k, int.band(k * 2654435761 + space, 255))
+    cpu.store(m, k, 1, int.band(k * 2654435761 + space, 255))
   }
   for (k, nums) in list.enumerate(lines) {
-    bytes.put_u32_le(m, spot(k), list.get(nums, 0) ?? 0)
+    cpu.store(m, spot(k), 4, list.get(nums, 0) ?? 0)
   }
-  var theirs = bytes.slice(m, 0, bytes.len(m))
+  var theirs = pages.copied(m)
   let cache = bytes.zeros(1048576)
   let others = list.range(0, list.len(lines)) |> list.fold(map.new(), (acc, k) => map.set(acc, spot(k), -1))
   let built = list.enumerate(lines) |> list.filter_map(((k, _)) => translate.region(m, spot(k), space, map.new(), others))
@@ -66,8 +70,8 @@ fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
   for (k, nums) in list.enumerate(lines) {
     var expected = state(nums, spot(k))
     var got = state(nums, spot(k))
-    bytes.put_u32_le(m, spot(k), list.get(nums, 0) ?? 0)
-    bytes.put_u32_le(theirs, spot(k), list.get(nums, 0) ?? 0)
+    cpu.store(m, spot(k), 4, list.get(nums, 0) ?? 0)
+    cpu.store(theirs, spot(k), 4, list.get(nums, 0) ?? 0)
     cpu.step(m, expected)
     let ran = if base < 0 then 0 else jit.enter(space, theirs, got, cache, 1)
     if ran == 0 then cpu.step(theirs, got)
@@ -83,7 +87,7 @@ fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
       }
     }
   }
-  let memory = if bytes.slice(m, 81920, 131072) == bytes.slice(theirs, 81920, 131072) then [] else ["memory differs in chunk ${space}"]
+  let memory = if data(m) == data(theirs) then [] else ["memory differs in chunk ${space}"]
   (list.len(lines), translated, differ + memory)
 }
 

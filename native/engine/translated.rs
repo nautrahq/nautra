@@ -443,11 +443,36 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
     (0..len / 8).filter_map(|k| long(data, base + k * 8)).collect()
 }
 
+/// Where guest address `at` is in the kernel's block for the space: the block
+/// holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at 65536
+/// with one entry for every 4 GiB, each naming a table with one entry for every
+/// page, each naming the page's frame. None for a page with no frame.
+fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
+    if !(4096..1 << 48).contains(&at) {
+        return None;
+    }
+    let entry = |at: usize| guest.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let lower = entry(65536 + (at >> 32) as usize * 8)?;
+    if lower <= 0 {
+        return None;
+    }
+    let frame = entry(usize::try_from(lower).ok()? + ((at >> 16) & 65535) as usize * 8)?;
+    if frame <= 0 {
+        return None;
+    }
+    Some(usize::try_from(frame).ok()? + (at & 65535) as usize)
+}
+
 fn guest_digest(guest: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
     let mut hash = Sha256::new();
     for &(lo, hi) in spans {
-        let (lo, hi) = (usize::try_from(lo).ok()?, usize::try_from(hi).ok()?);
-        hash.update(guest.get(lo..hi)?);
+        let (mut at, hi) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
+        while at < hi {
+            let end = hi.min((at | 65535) + 1);
+            let from = guest_at(guest, at)?;
+            hash.update(guest.get(from..from + (end - at) as usize)?);
+            at = end;
+        }
     }
     Some(hash.finalize().into())
 }
