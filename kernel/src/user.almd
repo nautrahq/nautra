@@ -1,6 +1,6 @@
-fn page(n: Int) -> Int = (n + 4095) / 4096 * 4096
+import self.pages
 
-let ZEROS = bytes.zeros(65536)
+fn page(n: Int) -> Int = (n + 4095) / 4096 * 4096
 
 @extern(rs, "host", "nk_vacate")
 @extern(wasm, "nautra_kernel", "vacate")
@@ -8,42 +8,75 @@ fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
 
 fn vacated(m: Bytes, from: Int, to: Int) -> Bool = to - from >= 1048576 and host_vacate(m, from, to) == 1
 
-fn clear(mut m: Bytes, from: Int, to: Int) -> Unit = {
-  let end = int.min(to, bytes.len(m))
-  var at = if vacated(m, from, end) then end else from
-  while at < end {
-    let n = int.min(65536, end - at)
-    bytes.copy_from(m, ZEROS, at, 0, n)
-    at = at + n
-  }
+// The guest's bytes from from up to to read as zeros; whole pages give their frames back.
+fn clear(mut m: Bytes, from: Int, to: Int) -> Unit = pages.zero(m, int.max(from, 4096), to)
+
+// Every read and write of a guest's memory made for a system call goes through these, each
+// looking its address up in the space's table of pages (pages.almd). A page that is the guest's
+// but has never been touched reads as zeros and is given a frame when it is written.
+fn byte_of(m: Bytes, a: Int) -> Int = {
+  let at = pages.at(m, a)
+  if at < 0 then 0 else bytes.get_u8(m, at) ?? 0
 }
 
-// Every read and write of a guest's memory made for a system call goes through these, so how
-// that memory is kept (one flat block today, a table of pages next, ADR-0013 §3) changes here alone.
-fn at_u8(m: Bytes, a: Int) -> Int = bytes.get_u8(m, a) ?? 0
+fn little(m: Bytes, a: Int, n: Int) -> Int =
+  if int.band(a, 65535) + n <= 65536 and pages.has(m, a) then {
+    let at = pages.at(m, a)
+    match n {
+      1 => bytes.get_u8(m, at) ?? 0,
+      2 => bytes.get_u16_le(m, at) ?? 0,
+      4 => bytes.get_u32_le(m, at) ?? 0,
+      _ => bytes.get_i64_le(m, at) ?? 0,
+    }
+  }
+  else {
+    var v = 0
+    for k in 0..<n {
+      v = int.bor(v, int.bshl(byte_of(m, a + k), k * 8))
+    }
+    v
+  }
 
-fn at_u16(m: Bytes, a: Int) -> Int = bytes.get_u16_le(m, a) ?? 0
+fn at_u8(m: Bytes, a: Int) -> Int = little(m, a, 1)
 
-fn at_u32(m: Bytes, a: Int) -> Int = bytes.get_u32_le(m, a) ?? 0
+fn at_u16(m: Bytes, a: Int) -> Int = little(m, a, 2)
 
-fn at_i64(m: Bytes, a: Int) -> Int = bytes.get_i64_le(m, a) ?? 0
+fn at_u32(m: Bytes, a: Int) -> Int = little(m, a, 4)
 
-fn set_u8(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u8(m, a, v)
+fn at_i64(m: Bytes, a: Int) -> Int = little(m, a, 8)
 
-fn set_u16(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u16_le(m, a, v)
+fn put_little(mut m: Bytes, a: Int, n: Int, v: Int) -> Unit =
+  for k in 0..<n {
+    if pages.ready(m, a + k) then bytes.put_u8(m, pages.at(m, a + k), int.band(int.bshr(v, k * 8), 255))
+  }
 
-fn set_u32(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u32_le(m, a, v)
+fn set_u8(mut m: Bytes, a: Int, v: Int) -> Unit = put_little(m, a, 1, v)
 
-fn set_i64(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_i64_le(m, a, v)
+fn set_u16(mut m: Bytes, a: Int, v: Int) -> Unit = put_little(m, a, 2, v)
+
+fn set_u32(mut m: Bytes, a: Int, v: Int) -> Unit = put_little(m, a, 4, v)
+
+fn set_i64(mut m: Bytes, a: Int, v: Int) -> Unit = put_little(m, a, 8, v)
 
 // The guest's bytes from a up to end, as bytes of the kernel's own.
-fn span(m: Bytes, a: Int, end: Int) -> Bytes = bytes.slice(m, a, end)
+fn span(m: Bytes, a: Int, end: Int) -> Bytes = {
+  var out = bytes.zeros(int.max(end - a, 0))
+  copy_out(out, 0, m, a, end - a)
+  out
+}
 
-// n bytes of src from from, written to the guest at a.
-fn copy_in(mut m: Bytes, a: Int, src: Bytes, from: Int, n: Int) -> Unit = bytes.copy_from(m, src, a, from, n)
+// n bytes of src from from, written to the guest at a, a page at a time.
+fn copy_in(mut m: Bytes, a: Int, src: Bytes, from: Int, n: Int) -> Unit =
+  for (lo, hi) in pages.spans(a, a + n) {
+    if pages.ready(m, lo) then bytes.copy_from(m, src, pages.at(m, lo), from + lo - a, hi - lo)
+  }
 
-// n bytes of the guest at a, written to dst at at.
-fn copy_out(mut dst: Bytes, at: Int, m: Bytes, a: Int, n: Int) -> Unit = bytes.copy_from(dst, m, at, a, n)
+// n bytes of the guest at a, written to dst at at; a page with no frame gives zeros.
+fn copy_out(mut dst: Bytes, at: Int, m: Bytes, a: Int, n: Int) -> Unit =
+  for (lo, hi) in pages.spans(a, a + n) {
+    if pages.has(m, lo) then bytes.copy_from(dst, m, at + lo - a, pages.at(m, lo), hi - lo)
+    else bytes.copy_from(dst, bytes.zeros(hi - lo), at + lo - a, 0, hi - lo)
+  }
 
 fn cstring(m: Bytes, a: Int) -> Option[String] = match text_at(m, a, 4096) {
   some(b) => some(bytes.to_string_lossy(b)),
@@ -51,32 +84,32 @@ fn cstring(m: Bytes, a: Int) -> Option[String] = match text_at(m, a, 4096) {
 }
 
 fn text_at(m: Bytes, a: Int, most: Int) -> Option[Bytes] =
-  if a < 4096 or a >= bytes.len(m) then none
+  if a < 4096 or not pages.mapped(m, a) then none
   else {
-    let limit = int.min(a + most, bytes.len(m))
     var end = a
-    while end < limit and (bytes.get_u8(m, end) ?? 0) != 0 {
+    while end < a + most and pages.mapped(m, end) and byte_of(m, end) != 0 {
       end = end + 1
     }
-    if end == limit then none else some(bytes.slice(m, a, end))
+    if end == a + most or not pages.mapped(m, end) then none else some(span(m, a, end))
   }
 
-// Nothing is read or written for a length of 0, so any address will do, as Linux's access_ok
-// has it: node writes a child's empty output with write(2, NULL, 0) and expects 0, not EFAULT.
-fn fits(m: Bytes, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and a <= bytes.len(m) - n)
+// n bytes at a are the guest's. Nothing is read or written for a length of 0, so any address
+// will do, as Linux's access_ok has it: node writes a child's empty output with write(2, NULL, 0)
+// and expects 0, not EFAULT.
+fn fits(m: Bytes, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_mapped(m, a, a + n))
 
 fn give(mut m: Bytes, a: Int, b: Bytes) -> Bool =
   if not fits(m, a, bytes.len(b)) then false
   else {
-    bytes.copy_from(m, b, a, 0, bytes.len(b))
+    copy_in(m, a, b, 0, bytes.len(b))
     true
   }
 
-fn take(m: Bytes, a: Int, n: Int) -> Option[Bytes] = if fits(m, a, n) then some(bytes.slice(m, a, a + n)) else none
+fn take(m: Bytes, a: Int, n: Int) -> Option[Bytes] = if fits(m, a, n) then some(span(m, a, a + n)) else none
 
-fn long(m: Bytes, a: Int) -> Int = if fits(m, a, 8) then bytes.get_i64_le(m, a) ?? 0 else 0
+fn long(m: Bytes, a: Int) -> Int = if fits(m, a, 8) then at_i64(m, a) else 0
 
-fn word(m: Bytes, a: Int) -> Int = if fits(m, a, 4) then bytes.get_u32_le(m, a) ?? 0 else 0
+fn word(m: Bytes, a: Int) -> Int = if fits(m, a, 4) then at_u32(m, a) else 0
 
 fn int32(m: Bytes, a: Int) -> Int = signed(word(m, a))
 
@@ -87,13 +120,13 @@ fn signed(v: Int) -> Int = {
 
 fn give_word(mut m: Bytes, a: Int, v: Int) -> Bool =
   if fits(m, a, 4) then {
-    bytes.put_u32_le(m, a, int.band(v, 4294967295))
+    set_u32(m, a, int.band(v, 4294967295))
     true
   } else false
 
 fn give_long(mut m: Bytes, a: Int, v: Int) -> Bool =
   if fits(m, a, 8) then {
-    bytes.put_i64_le(m, a, v)
+    set_i64(m, a, v)
     true
   } else false
 
@@ -125,11 +158,23 @@ fn time_bytes(ns: Int) -> Bytes = longs([ns / 1000000000, ns % 1000000000])
 
 fn octal(n: Int) -> String = if n < 8 then int.to_string(n) else octal(n / 8) + int.to_string(n % 8)
 
-test "a range of no bytes fits at any address, and one of some bytes only inside memory" {
-  let m = bytes.zeros(8192)
+test "a range of no bytes fits at any address, and one of some bytes only on the guest's pages" {
+  var m = pages.fresh(0)
+  pages.mark(m, 4096, 65536)
   assert(fits(m, 0, 0))
   assert(fits(m, 99999, 0))
   assert(not fits(m, 0, 1))
   assert(fits(m, 4096, 4096))
-  assert(not fits(m, 4097, 4096))
+  assert(not fits(m, 65530, 10))
+}
+
+test "what is written to the guest across a page's end reads back whole" {
+  var m = pages.fresh(0)
+  pages.mark(m, 65536, 196608)
+  set_i64(m, 131068, 81985529216486895)
+  assert_eq(at_i64(m, 131068), 81985529216486895)
+  copy_in(m, 131000, bytes.from_string("across the end of a page"), 0, 24)
+  assert_eq(bytes.to_string_lossy(span(m, 131000, 131024)), "across the end of a page")
+  assert_eq(cstring(m, 196600), some(""))
+  assert_eq(cstring(m, 196608), none)
 }
