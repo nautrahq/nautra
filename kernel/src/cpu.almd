@@ -59,6 +59,8 @@ fn resume(mut regs: Bytes) -> Unit = put(regs, at_stop(), running())
 
 fn vat(n: Int) -> Int = at_v() + n * 16
 
+// Every read and write the interpreter makes of the guest's memory goes through inside, peek,
+// store, vload, vstore, zeroed and fetch; the registers below 4096 are the kernel's own.
 fn inside(m: Bytes, a: Int, n: Int) -> Bool = a >= 4096 and a <= bytes.len(m) - n
 
 fn touch(mut m: Bytes, a: Int, n: Int) -> Unit = if not inside(m, a, n) then halt(m, bad_address(), a)
@@ -93,6 +95,17 @@ fn vstore(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
   if not inside(m, a, n) then halt(m, bad_address(), a)
   else bytes.copy_within(m, vat(t), vat(t) + n, a)
 
+// The instruction at pc. The block it belongs to was checked to be inside when it was entered.
+fn fetch(m: Bytes, pc: Int) -> Int = bytes.get_u32_le(m, pc) ?? 0
+
+fn zeroed(mut m: Bytes, a: Int, n: Int) -> Unit =
+  if inside(m, a, n) then bytes.copy_from(m, bytes.zeros(n), a, 0, n) else halt(m, bad_address(), a)
+
+// n bytes of the guest at a into the registers at r, and back; the caller has checked inside.
+fn into_register(mut m: Bytes, a: Int, n: Int, r: Int) -> Unit = bytes.copy_within(m, a, a + n, r)
+
+fn from_register(mut m: Bytes, r: Int, n: Int, a: Int) -> Unit = bytes.copy_within(m, r, r + n, a)
+
 fn vlo(regs: Bytes, n: Int) -> Int = word(regs, vat(n))
 
 fn vhi(regs: Bytes, n: Int) -> Int = word(regs, vat(n) + 8)
@@ -114,7 +127,7 @@ fn advance(mut m: Bytes) -> Unit = {
   let here = bytes.get_i64_le(m, at_pc()) ?? 0
   if not inside(m, here, 4) then halt(m, bad_address(), here)
   else if (bytes.get_i64_le(m, at_stop()) ?? 0) == running() then {
-    let i = bytes.get_u32_le(m, here) ?? 0
+    let i = fetch(m, here)
     bytes.put_i64_le(m, at_pc(), here + 4)
     bytes.put_i64_le(m, at_count(), (bytes.get_i64_le(m, at_count()) ?? 0) + 1)
     match bits.field(i, 25, 4) {
@@ -263,7 +276,7 @@ fn system(mut m: Bytes, i: Int) -> Unit = {
   else if op0 == 1 then {
     if not read and op1 == 3 and crn == 7 and crm == 4 and op2 == 1 then {
       let a = int.band(x(m, t), int.bnot(63))
-      if inside(m, a, 64) then bytes.copy_from(m, bytes.zeros(64), a, 0, 64) else halt(m, bad_address(), a)
+      zeroed(m, a, 64)
     }
     else if not read and op1 == 3 and crn == 7 and crm == 5 and op2 == 1 then halt(m, code_written(), int.band(x(m, t), int.bnot(63)))
   }
@@ -516,8 +529,8 @@ fn structures(mut m: Bytes, i: Int) -> Unit = {
         for k in list.range(0, interleave) {
           let reg = int.band(t + k, 31)
           let at = base + (e * interleave + k) * eb
-          if loading then bytes.copy_within(m, at, at + eb, vat(reg) + e * eb)
-          else bytes.copy_within(m, vat(reg) + e * eb, vat(reg) + e * eb + eb, at)
+          if loading then into_register(m, at, eb, vat(reg) + e * eb)
+          else from_register(m, vat(reg) + e * eb, eb, at)
         }
       }
     }
@@ -565,8 +578,8 @@ fn lane(mut m: Bytes, i: Int) -> Unit = {
         }
         bytes.copy_from(m, out, vat(r), 0, 16)
       }
-      else if loading then bytes.copy_within(m, a, a + eb, vat(r) + index * eb)
-      else bytes.copy_within(m, vat(r) + index * eb, vat(r) + index * eb + eb, a)
+      else if loading then into_register(m, a, eb, vat(r) + index * eb)
+      else from_register(m, vat(r) + index * eb, eb, a)
     }
     if post then {
       let mm = bits.field(i, 16, 5)

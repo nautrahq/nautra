@@ -735,7 +735,7 @@ fn moved_on(mut m: Bytes, at: Int, by: Int) -> Unit = {
   user.set_i64(m, at, was + by)
 }
 
-fn asked(m: Bytes, a: Int, fd: Int) -> Bool = a != 0 and int.band(bits.byte(m, a + fd / 8), int.bshl(1, fd % 8)) != 0
+fn asked(m: Bytes, a: Int, fd: Int) -> Bool = a != 0 and int.band(user.at_u8(m, a + fd / 8), int.bshl(1, fd % 8)) != 0
 
 fn unfit(m: Bytes, a: Int, size: Int) -> Bool = a != 0 and not user.fits(m, a, size)
 
@@ -1628,7 +1628,7 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
   207 => receive_from(m, a0, a1, a2, a3, a4, a5)!,
   208 => {
     let id = socket_of(a0)
-    if id < 0 then id else if a3 != 0 and not user.fits(m, a3, int.min(a4, 4)) then -14 else socks.set_option(id, a1, a2, if a4 >= 4 then user.int32(m, a3) else if a4 > 0 then bits.byte(m, a3) else 0)
+    if id < 0 then id else if a3 != 0 and not user.fits(m, a3, int.min(a4, 4)) then -14 else socks.set_option(id, a1, a2, if a4 >= 4 then user.int32(m, a3) else if a4 > 0 then user.at_u8(m, a3) else 0)
   },
   209 => {
     let id = socket_of(a0)
