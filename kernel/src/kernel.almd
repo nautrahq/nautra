@@ -1220,7 +1220,10 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
   20 => files.added({ ...state.no_desc(), kind: state.epoll_kind(), id: state.new_id(), flags: 2, name: "anon_inode:[eventpoll]" }, int.band(a0, state.cloexec()) != 0),
   21 => epoll_control(m, a0, a1, a2, a3),
   22 => epoll_wait(m, a0, a1, a2, if user.signed(a3) < 0 then -1 else user.signed(a3) * 1000000, a4),
-  441 => if a3 != 0 and user.time_at(m, a3) == none then -22 else epoll_wait(m, a0, a1, a2, if a3 == 0 then -1 else user.time_at(m, a3) ?? 0, a4),
+  441 => if a3 != 0 and user.time_at(m, a3) == none then -22 else {
+    let wait = if a3 == 0 then -1 else user.time_at(m, a3) ?? 0
+    epoll_wait(m, a0, a1, a2, wait, a4)
+  },
   23 => duplicated(a0, state.free_fd(0), false),
   24 => if a0 == a1 then -22 else duplicate_onto(a0, a1, int.band(a2, state.cloexec()) != 0)!,
   25 => control(m, a0, a1, a2)!,

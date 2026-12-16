@@ -188,7 +188,8 @@ fn advance(mut m: Bytes) -> Unit = {
   else if (bytes.get_i64_le(m, at_stop()) ?? 0) == running() then {
     let i = bytes.get_u32_le(m, at) ?? 0
     bytes.put_i64_le(m, at_pc(), here + 4)
-    bytes.put_i64_le(m, at_count(), (bytes.get_i64_le(m, at_count()) ?? 0) + 1)
+    let count = (bytes.get_i64_le(m, at_count()) ?? 0) + 1
+    bytes.put_i64_le(m, at_count(), count)
     match bits.field(i, 25, 4) {
       8 => immediate(m, i, here),
       9 => immediate(m, i, here),
@@ -428,14 +429,20 @@ fn exclusive(mut m: Bytes, i: Int) -> Unit = {
     set_x(m, t, v)
     if two then set_x(m, t2, v2)
   }
-  else if acquire_release then store(m, a, n, x(m, t))
+  else if acquire_release then {
+    let v = x(m, t)
+    store(m, a, n, v)
+  }
   else {
     touch(m, a, if two then n * 2 else n)
     if stop(m) == running() then {
       let held = word(m, at_reserved()) == a
       release(m)
       if held then {
-        store(m, a, n, x(m, t))
+        {
+          let v = x(m, t)
+          store(m, a, n, v)
+        }
         let second = x(m, t2)
         if two then store(m, a + n, n, second)
       }
@@ -473,8 +480,14 @@ fn pair(mut m: Bytes, i: Int) -> Unit = {
     set_x(m, t, if opc == 1 then bits.sx(v1, 32) else v1)
     set_x(m, t2, if opc == 1 then bits.sx(v2, 32) else v2)
   } else {
-    store(m, a, w, x(m, t))
-    store(m, a + w, w, x(m, t2))
+    {
+      let v = x(m, t)
+      store(m, a, w, v)
+    }
+    {
+      let v = x(m, t2)
+      store(m, a + w, w, v)
+    }
   }
   if mode == 1 or mode == 3 then set_xs(m, n, bits.add(base, off))
 }
@@ -504,7 +517,10 @@ fn single(mut m: Bytes, i: Int) -> Unit = {
     if vector then {
       if bits.bit(i, 22) == 1 then vload(m, t, a, w) else vstore(m, t, a, w)
     } else match opc {
-      0 => store(m, a, w, x(m, t)),
+      0 => {
+        let v = x(m, t)
+        store(m, a, w, v)
+      },
       1 => {
         touch(m, a, w)
         let got = peek(m, a, w)
