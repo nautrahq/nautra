@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// A guest's address space as a table of pages (ADR-0013 §3). The bytes the
+// kernel keeps for a space hold, in order: the CPU's registers (below 1024),
+// two words at 2048 and 2056 (where the next table or frame goes, and the
+// first frame given back), the top table at 65536 (one word for each 4 GiB of
+// the 48-bit space), then lower tables (one word for each 64 KiB page of a
+// 4 GiB) and frames (64 KiB each) in the order they were first needed.
+//
+// A word of either table is where its table or frame starts, or 0 for none.
+// Addresses below 4096 are never the guest's; the rest of the first page is,
+// as it was before (the signal restorer is at 8192).
+// A page with no frame has never been touched, or was given back: it reads as
+// zeros once it is given one.
+
+fn size() -> Int = 65536
+
+fn top() -> Int = 65536
+
+fn first() -> Int = 589824
+
+fn next_at() -> Int = 2048
+
+fn spare_at() -> Int = 2056
+
+fn limit() -> Int = 281474976710656
+
+fn word(m: Bytes, a: Int) -> Int = bytes.get_i64_le(m, a) ?? 0
+
+fn page_of(a: Int) -> Int = int.band(a, int.bnot(65535))
+
+// Where the guest's byte a is kept, or -1 if its page has no frame.
+fn at(m: Bytes, a: Int) -> Int =
+  if a < 4096 or a >= limit() then -1
+  else {
+    let t = word(m, top() + int.bshr(a, 32) * 8)
+    if t == 0 then -1
+    else {
+      let f = word(m, t + int.band(int.bshr(a, 16), 65535) * 8)
+      if f == 0 then -1 else f + int.band(a, 65535)
+    }
+  }
+
+fn has(m: Bytes, a: Int) -> Bool = at(m, a) >= 0
+
+// n bytes at a lie in one page that has a frame.
+fn whole(m: Bytes, a: Int, n: Int) -> Bool = n >= 0 and int.band(a, 65535) + n <= 65536 and has(m, a)
+
+// A fresh space: no table but the top one, nothing to give back.
+fn fresh(least: Int) -> Bytes = {
+  var m = bytes.zeros(int.max(least, first() + 16 * 65536))
+  bytes.put_i64_le(m, next_at(), first())
+  m
+}
+
+// Room for n more bytes at the end of what is used, the block doubled when it
+// is short. Its old bytes are copied once; it is never copied for a page.
+fn roomy(mut m: Bytes, n: Int) -> Unit = {
+  let next = word(m, next_at())
+  if next + n > bytes.len(m) then {
+    var wide = bytes.zeros(int.max(bytes.len(m) * 2, next + n + 16 * 65536))
+    bytes.copy_from(wide, m, 0, 0, next)
+    m = wide
+  }
+}
+
+fn taken(mut m: Bytes, n: Int) -> Int = {
+  roomy(m, n)
+  let at = word(m, next_at())
+  bytes.put_i64_le(m, next_at(), at + n)
+  at
+}
+
+// The page of a gets a frame of zeros, if it has none; false past the 48-bit space.
+fn place(mut m: Bytes, a: Int) -> Bool =
+  if a < 4096 or a >= limit() then false
+  else if has(m, a) then true
+  else {
+    let slot = top() + int.bshr(a, 32) * 8
+    if word(m, slot) == 0 then {
+      let t = taken(m, 524288)
+      bytes.put_i64_le(m, slot, t)
+    }
+    let t = word(m, slot)
+    let spare = word(m, spare_at())
+    let f = if spare != 0 then {
+      bytes.put_i64_le(m, spare_at(), word(m, spare))
+      bytes.copy_from(m, bytes.zeros(65536), spare, 0, 65536)
+      spare
+    } else taken(m, 65536)
+    bytes.put_i64_le(m, t + int.band(int.bshr(a, 16), 65535) * 8, f)
+    true
+  }
+
+// The page of a gives its frame back: it reads as zeros when next touched.
+fn release(mut m: Bytes, a: Int) -> Unit =
+  if has(m, a) then {
+    let t = word(m, top() + int.bshr(a, 32) * 8)
+    let slot = t + int.band(int.bshr(a, 16), 65535) * 8
+    let f = word(m, slot)
+    bytes.put_i64_le(m, slot, 0)
+    bytes.put_i64_le(m, f, word(m, spare_at()))
+    bytes.put_i64_le(m, spare_at(), f)
+  }
+
+// The pages from lo up to hi, each as (its first address, the first address past it in the range).
+fn spans(lo: Int, hi: Int) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  var a = lo
+  while a < hi {
+    let end = int.min(hi, page_of(a) + 65536)
+    out = out + [(a, end)]
+    a = end
+  }
+  out
+}
+
+test "a page has no frame until it is placed, and reads as zeros after" {
+  var m = fresh(0)
+  assert(not has(m, 4294967296))
+  assert(place(m, 4294967296 + 70000))
+  assert(has(m, 4294967296 + 65536))
+  assert(not has(m, 4294967296))
+  let a = at(m, 4294967296 + 70000)
+  assert(a >= first())
+  assert_eq(bytes.get_u8(m, a) ?? 1, 0)
+}
+
+test "two pages far apart keep their own frames" {
+  var m = fresh(0)
+  assert(place(m, 65536))
+  assert(place(m, 140737488289792))
+  bytes.put_u8(m, at(m, 65536), 7)
+  bytes.put_u8(m, at(m, 140737488289792), 9)
+  assert_eq(bytes.get_u8(m, at(m, 65536)) ?? 0, 7)
+  assert_eq(bytes.get_u8(m, at(m, 140737488289792)) ?? 0, 9)
+}
+
+test "a frame given back is used again, as zeros" {
+  var m = fresh(0)
+  assert(place(m, 131072))
+  let f = at(m, 131072)
+  bytes.put_u8(m, f, 5)
+  release(m, 131072)
+  assert(not has(m, 131072))
+  assert(place(m, 196608))
+  assert_eq(at(m, 196608), f)
+  assert_eq(bytes.get_u8(m, f) ?? 1, 0)
+}
+
+test "nothing below 4096 or past 48 bits is placed" {
+  var m = fresh(0)
+  assert(not place(m, 4095))
+  assert(place(m, 8192))
+  assert(not place(m, 281474976710656))
+}
+
+test "a run of bytes is split where pages end" {
+  assert_eq(spans(65530, 65546), [(65530, 65536), (65536, 65546)])
+  assert_eq(spans(131072, 131072), [])
+}
