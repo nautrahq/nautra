@@ -7,6 +7,10 @@
 // 4 GiB) and frames (64 KiB each) in the order they were first needed.
 //
 // A word of either table is where its table or frame starts, or 0 for none.
+// A word of a lower table may also be -1: the page is the guest's (mapped,
+// with rights to read or write) but has no frame yet. It gets one, of zeros,
+// the first time it is touched; a page whose word is 0 is not the guest's, and
+// touching it is a bad address, as on Linux.
 // Addresses below 4096 are never the guest's; the rest of the first page is,
 // as it was before (the signal restorer is at 8192).
 // A page with no frame has never been touched, or was given back: it reads as
@@ -29,15 +33,78 @@ fn word(m: Bytes, a: Int) -> Int = bytes.get_i64_le(m, a) ?? 0
 fn page_of(a: Int) -> Int = int.band(a, int.bnot(65535))
 
 // Where the guest's byte a is kept, or -1 if its page has no frame.
-fn at(m: Bytes, a: Int) -> Int =
-  if a < 4096 or a >= limit() then -1
+fn at(m: Bytes, a: Int) -> Int = {
+  let f = entry(m, a)
+  if f <= 0 then -1 else f + int.band(a, 65535)
+}
+
+// The word of a's page in its lower table: a frame, -1, or 0.
+fn entry(m: Bytes, a: Int) -> Int =
+  if a < 4096 or a >= limit() then 0
   else {
     let t = word(m, top() + int.bshr(a, 32) * 8)
-    if t == 0 then -1
-    else {
-      let f = word(m, t + int.band(int.bshr(a, 16), 65535) * 8)
-      if f == 0 then -1 else f + int.band(a, 65535)
+    if t == 0 then 0 else word(m, t + int.band(int.bshr(a, 16), 65535) * 8)
+  }
+
+// The page of a is the guest's, with a frame or not.
+fn mapped(m: Bytes, a: Int) -> Bool = entry(m, a) != 0
+
+// Every page from lo up to hi is the guest's.
+fn all_mapped(m: Bytes, lo: Int, hi: Int) -> Bool = {
+  var a = lo
+  var yes = true
+  while yes and a < hi {
+    yes = mapped(m, a)
+    a = page_of(a) + 65536
+  }
+  yes
+}
+
+// The page of a has a frame, given one now if it is the guest's and had none.
+fn ready(mut m: Bytes, a: Int) -> Bool = {
+  let e = entry(m, a)
+  if e > 0 then true else if e == -1 then place(m, a) else false
+}
+
+fn slot_of(mut m: Bytes, a: Int) -> Int = {
+  let top_slot = top() + int.bshr(a, 32) * 8
+  if word(m, top_slot) == 0 then {
+    let t = taken(m, 524288)
+    bytes.put_i64_le(m, top_slot, t)
+  }
+  word(m, top_slot) + int.band(int.bshr(a, 16), 65535) * 8
+}
+
+// The pages from lo up to hi become the guest's; those that have frames keep them.
+fn mark(mut m: Bytes, lo: Int, hi: Int) -> Unit = {
+  var a = page_of(int.max(lo, 4096))
+  let end = int.min(hi, limit())
+  while a < end {
+    let slot = slot_of(m, a)
+    if word(m, slot) == 0 then bytes.put_i64_le(m, slot, -1)
+    a = a + 65536
+  }
+}
+
+// The pages wholly inside lo up to hi stop being the guest's and give their
+// frames back; a page only partly inside keeps its frame, with that part zeroed.
+fn unmark(mut m: Bytes, lo: Int, hi: Int) -> Unit =
+  for (a, end) in spans(int.max(lo, 4096), int.min(hi, limit())) {
+    if a == page_of(a) and end == page_of(a) + 65536 then {
+      release(m, a)
+      if entry(m, a) == -1 then bytes.put_i64_le(m, slot_of(m, a), 0)
     }
+    else zero(m, a, end)
+  }
+
+// The guest's bytes from lo up to hi read as zeros; pages wholly inside give their frames back but stay the guest's.
+fn zero(mut m: Bytes, lo: Int, hi: Int) -> Unit =
+  for (a, end) in spans(lo, hi) {
+    if a == page_of(a) and end == page_of(a) + 65536 and has(m, a) then {
+      release(m, a)
+      bytes.put_i64_le(m, slot_of(m, a), -1)
+    }
+    else if has(m, a) then bytes.copy_from(m, bytes.zeros(end - a), at(m, a), 0, end - a)
   }
 
 fn has(m: Bytes, a: Int) -> Bool = at(m, a) >= 0
@@ -75,27 +142,21 @@ fn place(mut m: Bytes, a: Int) -> Bool =
   if a < 4096 or a >= limit() then false
   else if has(m, a) then true
   else {
-    let slot = top() + int.bshr(a, 32) * 8
-    if word(m, slot) == 0 then {
-      let t = taken(m, 524288)
-      bytes.put_i64_le(m, slot, t)
-    }
-    let t = word(m, slot)
+    let slot = slot_of(m, a)
     let spare = word(m, spare_at())
     let f = if spare != 0 then {
       bytes.put_i64_le(m, spare_at(), word(m, spare))
       bytes.copy_from(m, bytes.zeros(65536), spare, 0, 65536)
       spare
     } else taken(m, 65536)
-    bytes.put_i64_le(m, t + int.band(int.bshr(a, 16), 65535) * 8, f)
+    bytes.put_i64_le(m, slot, f)
     true
   }
 
 // The page of a gives its frame back: it reads as zeros when next touched.
 fn release(mut m: Bytes, a: Int) -> Unit =
   if has(m, a) then {
-    let t = word(m, top() + int.bshr(a, 32) * 8)
-    let slot = t + int.band(int.bshr(a, 16), 65535) * 8
+    let slot = slot_of(m, a)
     let f = word(m, slot)
     bytes.put_i64_le(m, slot, 0)
     bytes.put_i64_le(m, f, word(m, spare_at()))
@@ -157,4 +218,31 @@ test "nothing below 4096 or past 48 bits is placed" {
 test "a run of bytes is split where pages end" {
   assert_eq(spans(65530, 65546), [(65530, 65536), (65536, 65546)])
   assert_eq(spans(131072, 131072), [])
+}
+
+test "a page marked as the guest's gets a frame when it is first touched" {
+  var m = fresh(0)
+  mark(m, 196608, 327680)
+  assert(mapped(m, 200000))
+  assert(not has(m, 200000))
+  assert(not mapped(m, 400000))
+  assert(ready(m, 200000))
+  assert(has(m, 200000))
+  assert(not ready(m, 400000))
+  assert(all_mapped(m, 196608, 327680))
+  assert(not all_mapped(m, 196608, 400000))
+}
+
+test "unmarked pages give their frames back and are no longer the guest's; zeroed ones stay" {
+  var m = fresh(0)
+  mark(m, 196608, 327680)
+  assert(ready(m, 196608))
+  bytes.put_u8(m, at(m, 196700), 3)
+  zero(m, 196608, 262144)
+  assert(mapped(m, 196700))
+  assert(not has(m, 196700))
+  assert(ready(m, 262144))
+  bytes.put_u8(m, at(m, 262200), 4)
+  unmark(m, 262144, 327680)
+  assert(not mapped(m, 262200))
 }
