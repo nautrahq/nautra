@@ -78,7 +78,7 @@ fn placed_at(mut m: Bytes, a: Int) -> Int = {
   if at >= 0 then at else if pages.ready(m, a) then pages.at(m, a) else -1
 }
 
-fn touch(mut m: Bytes, a: Int, n: Int) -> Unit = if not ready(m, a, n) then halt(m, bad_address(), a)
+fn touch(mut m: Bytes, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
 
 fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 
@@ -106,7 +106,8 @@ fn peek(m: Bytes, a: Int, n: Int) -> Int =
 
 fn store(mut m: Bytes, a: Int, n: Int, v: Int) -> Unit =
   if one_page(a, n) and n > 0 then {
-    let at = placed_at(m, a)
+    let found = pages.at(m, a)
+    let at = if found >= 0 then found else placed_at(m, a)
     if at < 0 then halt(m, bad_address(), a)
     else match n {
       1 => bytes.put_u8(m, at, int.band(v, 255)),
@@ -115,7 +116,7 @@ fn store(mut m: Bytes, a: Int, n: Int, v: Int) -> Unit =
       _ => bytes.put_i64_le(m, at, v),
     }
   }
-  else if not ready(m, a, n) then halt(m, bad_address(), a)
+  else if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else for k in 0..<n {
     let at = pages.at(m, a + k)
     bytes.put_u8(m, at, int.band(int.bshr(v, k * 8), 255))
@@ -144,7 +145,7 @@ fn from_register(mut m: Bytes, r: Int, n: Int, a: Int) -> Unit =
   }
 
 fn vload(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
-  if not ready(m, a, n) then halt(m, bad_address(), a)
+  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else {
     put(m, vat(t), 0)
     put(m, vat(t) + 8, 0)
@@ -152,14 +153,14 @@ fn vload(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
   }
 
 fn vstore(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
-  if not ready(m, a, n) then halt(m, bad_address(), a)
+  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else from_register(m, vat(t), n, a)
 
 // The instruction at pc, which advance has made ready; an instruction never lies across two pages.
 fn fetch(m: Bytes, pc: Int) -> Int = bytes.get_u32_le(m, pages.at(m, pc)) ?? 0
 
 fn zeroed(mut m: Bytes, a: Int, n: Int) -> Unit =
-  if ready(m, a, n) and one_page(a, n) then {
+  if (inside(m, a, n) or ready(m, a, n)) and one_page(a, n) then {
     let at = pages.at(m, a)
     bytes.copy_from(m, bytes.zeros(n), at, 0, n)
   } else halt(m, bad_address(), a)
@@ -183,7 +184,8 @@ fn step(mut m: Bytes, mut regs: Bytes) -> Unit = {
 
 fn advance(mut m: Bytes) -> Unit = {
   let here = bytes.get_i64_le(m, at_pc()) ?? 0
-  let at = if one_page(here, 4) then placed_at(m, here) else -1
+  let found = pages.at(m, here)
+  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here) else -1
   if at < 0 then halt(m, bad_address(), here)
   else if (bytes.get_i64_le(m, at_stop()) ?? 0) == running() then {
     let i = bytes.get_u32_le(m, at) ?? 0
@@ -593,7 +595,7 @@ fn structures(mut m: Bytes, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = regs_count * w
   if regs_count == 0 or (interleave > 1 and eb == 8 and q == 0) then undefined(m, i)
-  else if not ready(m, base, total) then halt(m, bad_address(), base)
+  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
   else {
     if interleave == 1 then {
       for k in list.range(0, regs_count) {
@@ -641,7 +643,7 @@ fn lane(mut m: Bytes, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = selem * eb
   if index < 0 then undefined(m, i)
-  else if not ready(m, base, total) then halt(m, bad_address(), base)
+  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
   else {
     for j in list.range(0, selem) {
       let r = int.band(t + j, 31)
