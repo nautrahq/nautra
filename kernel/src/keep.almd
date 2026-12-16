@@ -1,5 +1,6 @@
 import self.maps
 import self.nodes
+import self.pages
 import self.pool
 import self.state
 import self.vfs
@@ -10,7 +11,7 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-3"
+fn mark() -> String = "nautra-kept-4"
 
 fn put(v: Int) -> Unit = {
   var b = OUT
@@ -69,27 +70,25 @@ fn nth(all: List[Int], k: Int) -> Int = list.get(all, k) ?? 0
 fn used(m: Bytes, at: Int, end: Int) -> Bool =
   if at >= end then false else if (bytes.get_i64_le(m, at) ?? 0) != 0 then true else used(m, at + 8, end)
 
-// The pages in use, each after its address, then -1. They are counted first and
-// copied into one block of the size they need, which goes on the output once:
-// adding them one at a time copied the output each time, and a Python that has
-// imported pandas (27,000 pages, 113 MB) took two minutes to keep.
+// The block of the space up to what its table of pages has handed out, in
+// 4096-byte pieces, each non-zero one after its offset, then -1. They are
+// counted first and copied into one block of the size they need, which goes on
+// the output once: adding them one at a time copied the output each time, and a
+// Python that has imported pandas (27,000 pages, 113 MB) took two minutes to keep.
 fn put_memory(m: Bytes, s: state.Space) -> Unit = {
-  var pages = 0
-  for (lo, hi) in maps.used(s) {
-    for k in lo / 4096..<(hi + 4095) / 4096 {
-      if used(m, k * 4096, k * 4096 + 4096) then pages = pages + 1
-    }
+  let end = int.min(pages.used(m), bytes.len(m))
+  var count = 0
+  for k in 0..<end / 4096 {
+    if used(m, k * 4096, k * 4096 + 4096) then count = count + 1
   }
-  var block = bytes.zeros(8 + pages * 4104 + 8)
+  var block = bytes.zeros(8 + count * 4104 + 8)
   bytes.put_i64_le(block, 0, bytes.len(m))
   var at = 8
-  for (lo, hi) in maps.used(s) {
-    for k in lo / 4096..<(hi + 4095) / 4096 {
-      if used(m, k * 4096, k * 4096 + 4096) then {
-        bytes.put_i64_le(block, at, k * 4096)
-        bytes.copy_from(block, m, at + 8, k * 4096, 4096)
-        at = at + 4104
-      }
+  for k in 0..<end / 4096 {
+    if used(m, k * 4096, k * 4096 + 4096) then {
+      bytes.put_i64_le(block, at, k * 4096)
+      bytes.copy_from(block, m, at + 8, k * 4096, 4096)
+      at = at + 4104
     }
   }
   bytes.put_i64_le(block, at, -1)

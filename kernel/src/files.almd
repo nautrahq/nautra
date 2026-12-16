@@ -135,7 +135,9 @@ effect fn read_some(d: Int, mut m: Bytes, buf: Int, count: Int, at: Int) -> Int 
     if not reads(v) then -9
     else {
       let from = if at >= 0 then at else v.at
-      let n = nodes.fill(m, v.ino, from, buf, count)
+      var got = bytes.zeros(int.max(0, int.min(count, nodes.get(v.ino).size - from)))
+      let n = nodes.fill(got, v.ino, from, 0, bytes.len(got))
+      user.copy_in(m, buf, got, 0, n)
       if at < 0 and n > 0 then moved(d, from + n)
       n
     }
@@ -149,7 +151,9 @@ effect fn read_some(d: Int, mut m: Bytes, buf: Int, count: Int, at: Int) -> Int 
     n
   }
   else if v.kind == state.stdin_kind() then {
-    let n = net.input(m, buf, count)
+    var came = bytes.zeros(int.min(count, 1048576))
+    let n = net.input(came, 0, bytes.len(came))
+    if n > 0 then user.copy_in(m, buf, came, 0, n)
     if n != -95 then n
     else {
       let got = match io.stdin() {

@@ -1,5 +1,6 @@
 import self.jit
 import self.nodes
+import self.pages
 import self.pool
 import self.room
 import self.state
@@ -11,7 +12,8 @@ fn file_object(ino: Int) -> Int = 4398046511104 + ino
 
 fn inode_of(object: Int) -> Int = if object >= 4398046511104 then object - 4398046511104 else 0
 
-fn reach() -> Int = 3221225472
+// The highest address a mapping may end at: the 47 bits a Linux program's own half of the space has.
+fn reach() -> Int = 140737488355328
 
 fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
 
@@ -23,7 +25,10 @@ fn grow(mut m: Bytes, want: Int) -> Int = {
   let s = state.space(at)
   if want < s.floor or want > s.stack - 65536 or not allowed(s, want - s.brk) then s.brk
   else {
-    if want > s.brk then user.clear(m, s.brk, int.min(want, s.peak))
+    if want > s.brk then {
+      pages.mark(m, s.brk, want)
+      user.clear(m, s.brk, int.min(want, s.peak))
+    }
     state.put_space(at, { ...s, brk: want, peak: int.max(s.peak, want) })
     want
   }
@@ -43,7 +48,8 @@ fn stored(m: Bytes, r: state.Region) -> Unit =
       var k = 0
       while k < n {
         let run = int.min(4096, n - k)
-        if nodes.read(ino, r.off + k, run) != user.span(m, r.at + k, r.at + k + run) then nodes.write(ino, r.off + k, m, r.at + k, run, state.now())
+        let mine = user.span(m, r.at + k, r.at + k + run)
+        if nodes.read(ino, r.off + k, run) != mine then nodes.write(ino, r.off + k, mine, 0, run, state.now())
         k = k + run
       }
       nodes.settled(ino)
@@ -57,9 +63,14 @@ fn loaded(mut m: Bytes, r: state.Region) -> Unit = {
     let n = int.min(r.size, bytes.len(b) - r.off)
     if n > 0 then user.copy_in(m, r.at, b, r.off, n)
   }
-  else if nodes.has(ino) then {
-    let _ = nodes.fill(m, ino, r.off, r.at, r.size)
-  }
+  else if nodes.has(ino) then filled(m, ino, r.off, r.at, r.size)
+}
+
+// The file's bytes from off, up to size of them, written to the guest at at; past its end, zeros.
+fn filled(mut m: Bytes, ino: Int, off: Int, at: Int, size: Int) -> Unit = {
+  var got = bytes.zeros(int.max(0, int.min(size, nodes.get(ino).size - off)))
+  let n = nodes.fill(got, ino, off, 0, bytes.len(got))
+  user.copy_in(m, at, got, 0, n)
 }
 
 fn left(m: Bytes, s: Int) -> Unit =
@@ -143,32 +154,10 @@ fn used(s: state.Space) -> List[(Int, Int)] = {
   [(4096, user.page(s.brk))] + (list.zip(begins, ends) |> list.flat_map(((lo, hi)) => room.rest(s.clean, lo, hi)))
 }
 
-fn wiped(mut m: Bytes, s: state.Space) -> Unit = {
-  user.clear(m, 4096, user.page(s.peak))
-  for (lo, hi) in room.rest(s.clean, s.stack, s.high) {
-    user.clear(m, lo, hi)
-  }
-}
-
-fn copied_into(mut to: Bytes, m: Bytes, s: state.Space) -> Unit =
-  for (lo, hi) in used(s) {
-    user.copy_out(to, lo, m, lo, hi - lo)
-  }
-
-fn widened(mut m: Bytes, s: state.Space, need: Int) -> Bool =
-  if need <= bytes.len(m) then true
-  else if need > reach() or not pool.can(pool.rounded(need)) then false
-  else {
-    var wide = pool.blank(pool.enough(bytes.len(m), need, reach()))
-    copied_into(wide, m, s)
-    var old = m
-    m = wide
-    wiped(old, s)
-    pool.spare(old)
-    true
-  }
+fn widened(mut m: Bytes, s: state.Space, need: Int) -> Bool = need <= reach()
 
 fn emptied_at(mut m: Bytes, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
+  if reserved then pages.unmark(m, at, at + size) else pages.mark(m, at, at + size)
   let s = state.space(space)
   if at >= base_of(s) then {
     for (lo, hi) in room.rest(s.clean, at, int.min(at + size, s.high)) {
@@ -190,6 +179,7 @@ fn opened(mut m: Bytes, at: Int, len: Int) -> Int = {
   if left == s.clean then 0
   else if not allowed(s, held_of({ ...s, clean: left }) - held_of(s)) or not widened(m, s, at + user.page(len)) then -12
   else {
+    pages.mark(m, at, at + user.page(len))
     state.put_space(space, { ...s, clean: left })
     0
   }
@@ -210,7 +200,7 @@ fn runs(from: Int, to: Int) -> Unit = {
   if shared then state.put_code(s, jit.fresh(state.new_code(), c.hot))
 }
 
-fn unmap(m: Bytes, at: Int, len: Int) -> Int =
+fn unmap(mut m: Bytes, at: Int, len: Int) -> Int =
   if at < 0 or int.band(at, 4095) != 0 or len <= 0 then -22
   else {
     let s = state.us().space
@@ -223,15 +213,12 @@ fn unmap(m: Bytes, at: Int, len: Int) -> Int =
     0
   }
 
-fn given_up(m: Bytes, space: Int, at: Int, to: Int) -> Unit = {
+// What was unmapped stops being the guest's and gives its frames back.
+fn given_up(mut m: Bytes, space: Int, at: Int, to: Int) -> Unit = {
+  pages.unmark(m, at, to)
   let s = state.space(space)
-  var clean = s.clean
-  for (lo, hi) in room.rest(s.clean, int.max(at, base_of(s)), int.min(to, int.min(s.high, bytes.len(m)))) {
-    if user.vacated(m, lo, hi) then {
-      clean = room.with(clean, lo, hi)
-    }
-  }
-  if clean != s.clean then state.put_space(space, { ...state.space(space), clean: clean })
+  let from = int.max(at, base_of(s))
+  if to > from then state.put_space(space, { ...s, clean: room.with(s.clean, from, int.min(to, s.high)) })
 }
 
 fn carried(mut m: Bytes, from: Int, to: Int, size: Int) -> Unit = {
@@ -272,9 +259,7 @@ fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: In
       if fixed then cut(m, at, addr, addr + size)
       state.put_room(at, left)
       emptied_at(m, at, addr, size, rights == 0 and anonymous and not shared)
-      if v.kind == state.file_kind() then {
-        let _ = nodes.fill(m, v.ino, off, addr, size)
-      }
+      if v.kind == state.file_kind() then filled(m, v.ino, off, addr, size)
       if shared then {
         let object = if v.kind == state.file_kind() then file_object(v.ino) else state.new_id()
         if v.kind == state.file_kind() then {
@@ -299,7 +284,7 @@ fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: I
   let s = state.space(at)
   let r = state.room_of(s)
   let region = list.find(s.regions, (x) => x.at <= old and old < x.at + x.size)
-  if old < 4096 or int.band(old, 4095) != 0 or old + had > bytes.len(m) or want <= 0 then -22
+  if old < 4096 or int.band(old, 4095) != 0 or not pages.all_mapped(m, old, old + had) or want <= 0 then -22
   else if int.band(flags, 2) == 0 and want <= had then {
     if want < had then {
       let _ = unmap(m, old + want, had - want)
@@ -343,7 +328,7 @@ fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: I
 
 fn advised(mut m: Bytes, at: Int, len: Int, advice: Int) -> Int =
   if int.band(at, 4095) != 0 or len < 0 then -22
-  else if advice == 4 and len > 0 and at >= 4096 and at + len <= bytes.len(m) then {
+  else if advice == 4 and len > 0 and at >= 4096 and pages.all_mapped(m, at, at + len) then {
     let s = state.us().space
     let size = user.page(len)
     let mine = list.filter(state.space(s).regions, (r) => r.at < at + size and at < r.at + r.size)

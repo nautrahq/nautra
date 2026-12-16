@@ -1,7 +1,7 @@
 import self.bits
 import self.nodes
+import self.pages
 import self.state
-import self.pool
 import self.user
 
 type Image = { entry: Int, start: Int, phdr: Int, phnum: Int, end: Int, base: Int, stack: Int, top: Int, problem: String }
@@ -51,7 +51,10 @@ fn place_elf(mut m: Bytes, ino: Int, head: Bytes, all: List[Head], base: Int, li
       let va = base + h.va
       if va < 16384 or va + h.memsz > limit or h.off + h.filesz > size then bad = "a segment does not fit"
       else {
-        let _ = nodes.fill(m, ino, h.off, va, h.filesz)
+        pages.mark(m, va, va + h.memsz)
+        var got = bytes.zeros(h.filesz)
+        let _ = nodes.fill(got, ino, h.off, 0, h.filesz)
+        user.copy_in(m, va, got, 0, h.filesz)
         if h.off <= phoff and phoff < h.off + h.filesz then phdr = va + phoff - h.off
         end = int.max(end, va + h.memsz)
       }
@@ -74,14 +77,6 @@ fn interpreter_of(ino: Int) -> String = {
   }
 }
 
-fn roomy(m: Bytes, need: Int, cap: Int) -> Bytes =
-  if bytes.len(m) >= need then m
-  else {
-    let wide = pool.blank(pool.enough(bytes.len(m), need, cap))
-    pool.spare(m)
-    wide
-  }
-
 fn load(mut m: Bytes, ino: Int, loader: Int, cap: Int) -> Image = {
   let head = head_of(ino)
   if check_elf(head) != 0 then failed("not an arm64 executable")
@@ -95,16 +90,16 @@ fn load(mut m: Bytes, ino: Int, loader: Int, cap: Int) -> Image = {
     let stack = int.band(base + highest + heap_room(cap) + 65535, int.bnot(65535))
     let at = stack + stack_room() + 65536
     let top = at + high - low
-    m = roomy(m, if top <= cap then top else 0, cap)
-    let ceiling = int.min(bytes.len(m), stack)
-    let main = place_elf(m, ino, head, all, base, ceiling)
+    let room = if top <= cap then cap else 0
+    let main = place_elf(m, ino, head, all, base, int.min(room, stack))
+    pages.mark(m, restorer(), restorer() + 8)
+    pages.mark(m, stack, stack + stack_room())
     user.set_u32(m, restorer(), 3531608424)
     user.set_u32(m, restorer() + 4, 3556769793)
     if main.bad != "" then failed(main.bad)
     else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "" }
     else {
-      let end = bytes.len(m)
-      let placed = place_elf(m, loader, ld_head, ld_all, at - low, end)
+      let placed = place_elf(m, loader, ld_head, ld_all, at - low, room)
       if check_elf(ld_head) != 0 or placed.bad != "" then failed("the program's interpreter cannot be loaded")
       else { entry: placed.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: at - low, stack: stack, top: top, problem: "" }
     }

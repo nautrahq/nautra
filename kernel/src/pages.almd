@@ -163,6 +163,12 @@ fn release(mut m: Bytes, a: Int) -> Unit =
     bytes.put_i64_le(m, spare_at(), f)
   }
 
+// How many bytes of the block the table and frames take.
+fn used(m: Bytes) -> Int = word(m, next_at())
+
+// A copy of the whole space, for fork: the same table, the same frames.
+fn copied(m: Bytes) -> Bytes = bytes.slice(m, 0, bytes.len(m))
+
 // The pages from lo up to hi, each as (its first address, the first address past it in the range).
 fn spans(lo: Int, hi: Int) -> List[(Int, Int)] = {
   var out: List[(Int, Int)] = []

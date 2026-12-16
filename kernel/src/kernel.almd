@@ -309,7 +309,7 @@ effect fn read_vector(mut m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int =
 effect fn write_vector(m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
   none => if n < 0 or n > 1024 then -22 else -14,
   some(all) => match all {
-    [(a, len)] => write_all(state.desc_of(fd), m, a, len, at)!,
+    [(a, len)] => write_all(state.desc_of(fd), user.span(m, a, a + len), 0, len, at)!,
     _ => {
       let b = gathered(m, all)
       write_all(state.desc_of(fd), b, 0, bytes.len(b), at)!
@@ -1348,11 +1348,11 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
   61 => dents(m, a0, a1, a2),
   62 => seek(a0, a1, a2),
   63 => if state.is_open(a0) then read_call(m, a0, a1, a2, -1)! else -9,
-  64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), m, a1, a2, -1)!,
+  64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, -1)!,
   65 => if state.is_open(a0) then read_vector(m, a0, a1, a2, -1)! else -9,
   66 => if state.is_open(a0) then write_vector(m, a0, a1, a2, -1)! else -9,
   67 => if not state.is_open(a0) then -9 else if a3 < 0 then -22 else if not seekable(a0) then -29 else read_call(m, a0, a1, a2, a3)!,
-  68 => if not state.is_open(a0) then -9 else if a3 < 0 then -22 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), m, a1, a2, a3)!,
+  68 => if not state.is_open(a0) then -9 else if a3 < 0 then -22 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
   69 => if not state.is_open(a0) then -9 else if a3 < 0 then -22 else if not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
   70 => if not state.is_open(a0) then -9 else if a3 < 0 then -22 else if not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
   286 => read_vector(m, a0, a1, a2, a3)!,

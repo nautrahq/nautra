@@ -8,6 +8,7 @@ import self.maps
 import self.net
 import self.mirror
 import self.nodes
+import self.pages
 import self.pool
 import self.procfs
 import self.socks
@@ -314,11 +315,8 @@ fn kill_thread(group: Int, id: Int, sig: Int, what: state.Info) -> Int = {
   }
 }
 
-fn copy_of(m: Bytes, s: state.Space) -> Bytes = {
-  var new = pool.blank(int.min(bytes.len(m), pool.rounded(s.top) + 1048576))
-  maps.copied_into(new, m, s)
-  new
-}
+// A copy of a space for fork: its table and every frame, as they are.
+fn copy_of(m: Bytes, s: state.Space) -> Bytes = pages.copied(m)
 
 fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls: Int, child_at: Int) -> Int = {
   let t = state.me()
@@ -329,7 +327,7 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
   let vfork = int.band(flags, 16384) != 0
   if int.band(flags, 2114060288) != 0 then -1
   else if thread and not shares then -22
-  else if not thread and not shares and not pool.can(pool.rounded(s0.top) + 1048576) then -12
+  else if not thread and not shares and not pool.can(pages.used(m)) then -12
   else {
     let id = state.new_pid()
     var child = bytes.slice(regs, 0, cpu.size())
@@ -700,7 +698,7 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
       _ => "${f.path}: cannot be started (${e})",
     }),
     ok(ex) => {
-      var m = pool.blank(int.min(START * 4, f.memory))
+      var m = pages.fresh(0)
       var regs = cpu.fresh()
       let code = if translating()! then state.new_code() else 0
       let heat = threshold()!
@@ -847,8 +845,6 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         let one = state.pid() == 1
         let was = state.space(held)
         if end_process(m, died)! then {
-          maps.wiped(m, was)
-          pool.spare(m)
           m = bytes.new()
         }
         if one then result = some(128 + int.band(died, 127))
@@ -913,8 +909,6 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if counting and one then report()!
             let was = state.space(held)
             if end_process(m, int.bshl(int.band(a0, 255), 8))! then {
-              maps.wiped(m, was)
-              pool.spare(m)
               m = bytes.new()
               held = 0
             }
@@ -952,12 +946,13 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     store(held, m)
                     held = state.new_id()
                     m = bytes.new()
-                    m = pool.blank(int.min(START, v.size))
+                    m = pages.fresh(0)
                     state.put_space(held, { ...state.no_space(), users: 1, size: v.size })
                     state.put_proc({ ...state.us(), space: held })
                   } else {
                     maps.emptied(m, held)
-                    maps.wiped(m, v)
+                    m = bytes.new()
+                    m = pages.fresh(0)
                   }
                   let_parent_go()
                   let p = state.us()

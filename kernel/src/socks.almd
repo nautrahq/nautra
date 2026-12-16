@@ -372,7 +372,7 @@ fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, f
   else if s.kind == 2 then datagram(id, s, user.span(m, at, at + count), dest, path_key, fds)
   else if s.stage != connected() then (if s.stage == fresh() and s.other == 0 and s.host == 0 and bytes.len(s.peer) > 0 then -32 else -107)
   else if s.host != 0 then {
-    let n = net.send(s.host, m, at, count)
+    let n = net.send(s.host, user.span(m, at, at + int.min(count, 1048576)), 0, int.min(count, 1048576))
     if n == -11 then state.rearm(object(id), false)
     n
   }
@@ -482,9 +482,11 @@ fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
     let kept = waiting(s)
     if kept > 0 then from_buffer(id, m, at, count, peek)
     else {
-      let n = net.recv(s.host, m, at, count, false)
+      var came = bytes.zeros(int.min(count, 1048576))
+      let n = net.recv(s.host, came, 0, bytes.len(came), false)
+      if n > 0 then user.copy_in(m, at, came, 0, n)
       if n == -11 then state.rearm(object(id), true)
-      if peek and n > 0 then SOCKS[id] = { ...s, buf: user.span(m, at, at + n), head: 0 }
+      if peek and n > 0 then SOCKS[id] = { ...s, buf: bytes.slice(came, 0, n), head: 0 }
       nothing_got(n)
     }
   }
