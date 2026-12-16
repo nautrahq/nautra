@@ -7,7 +7,7 @@ fn unknown_words(file: Bytes) -> List[Int] = {
   let executable = list.range(0, shnum) |> list.map((k) => shoff + k * 64) |> list.filter((h) => int.band(bytes.get_i64_le(file, h + 8) ?? 0, 4) != 0 and (bytes.get_u32_le(file, h + 4) ?? 0) == 1)
   var seen: Map[Int, Bool] = map.new()
   var found: List[Int] = []
-  var m = bytes.zeros(16384)
+  var m = cpu.test_memory()
   for h in executable {
     let off = bytes.get_i64_le(file, h + 24) ?? 0
     let size = bytes.get_i64_le(file, h + 32) ?? 0
@@ -15,7 +15,7 @@ fn unknown_words(file: Bytes) -> List[Int] = {
       let word = bytes.get_u32_le(file, off + k * 4) ?? 0
       if not map.contains(seen, word) then {
         seen = map.set(seen, word, true)
-        bytes.put_u32_le(m, 8192, word)
+        cpu.store(m, 8192, 4, word)
         var regs = cpu.fresh()
         cpu.set_pc(regs, 8192)
         cpu.step(m, regs)
@@ -27,8 +27,8 @@ fn unknown_words(file: Bytes) -> List[Int] = {
 }
 
 test "known words are known" {
-  var m = bytes.zeros(16384)
-  bytes.put_u32_le(m, 8192, 2852193248)
+  var m = cpu.test_memory()
+  cpu.store(m, 8192, 4, 2852193248)
   var regs = cpu.fresh()
   cpu.set_pc(regs, 8192)
   cpu.step(m, regs)
