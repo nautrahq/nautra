@@ -92,7 +92,10 @@ fn unmark(mut m: Bytes, lo: Int, hi: Int) -> Unit =
   for (a, end) in spans(int.max(lo, 4096), int.min(hi, limit())) {
     if a == page_of(a) and end == page_of(a) + 65536 then {
       release(m, a)
-      if entry(m, a) == -1 then bytes.put_i64_le(m, slot_of(m, a), 0)
+      if entry(m, a) == -1 then {
+        let slot = slot_of(m, a)
+        bytes.put_i64_le(m, slot, 0)
+      }
     }
     else zero(m, a, end)
   }
@@ -102,9 +105,13 @@ fn zero(mut m: Bytes, lo: Int, hi: Int) -> Unit =
   for (a, end) in spans(lo, hi) {
     if a == page_of(a) and end == page_of(a) + 65536 and has(m, a) then {
       release(m, a)
-      bytes.put_i64_le(m, slot_of(m, a), -1)
+      let slot = slot_of(m, a)
+      bytes.put_i64_le(m, slot, -1)
     }
-    else if has(m, a) then bytes.copy_from(m, bytes.zeros(end - a), at(m, a), 0, end - a)
+    else if has(m, a) then {
+      let from = at(m, a)
+      bytes.copy_from(m, bytes.zeros(end - a), from, 0, end - a)
+    }
   }
 
 fn has(m: Bytes, a: Int) -> Bool = at(m, a) >= 0
@@ -145,7 +152,8 @@ fn place(mut m: Bytes, a: Int) -> Bool =
     let slot = slot_of(m, a)
     let spare = word(m, spare_at())
     let f = if spare != 0 then {
-      bytes.put_i64_le(m, spare_at(), word(m, spare))
+      let after = word(m, spare)
+      bytes.put_i64_le(m, spare_at(), after)
       bytes.copy_from(m, bytes.zeros(65536), spare, 0, 65536)
       spare
     } else taken(m, 65536)
@@ -159,7 +167,8 @@ fn release(mut m: Bytes, a: Int) -> Unit =
     let slot = slot_of(m, a)
     let f = word(m, slot)
     bytes.put_i64_le(m, slot, 0)
-    bytes.put_i64_le(m, f, word(m, spare_at()))
+    let spare = word(m, spare_at())
+    bytes.put_i64_le(m, f, spare)
     bytes.put_i64_le(m, spare_at(), f)
   }
 

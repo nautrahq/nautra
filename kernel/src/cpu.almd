@@ -65,11 +65,18 @@ fn vat(n: Int) -> Int = at_v() + n * 16
 // the space's table of pages (pages.almd). The registers below 1024 are the kernel's own.
 // n bytes at a are the guest's and have frames.
 fn inside(m: Bytes, a: Int, n: Int) -> Bool =
-  a >= 4096 and n >= 0 and (n == 0 or (pages.has(m, a) and pages.has(m, a + n - 1)))
+  a >= 4096 and n >= 0 and (n == 0 or (pages.has(m, a) and (one_page(a, n) or pages.has(m, a + n - 1))))
 
 // n bytes at a have frames, given now to pages that are the guest's; false if any is not.
+// Most accesses find their frame already there, which costs one look in the table.
 fn ready(mut m: Bytes, a: Int, n: Int) -> Bool =
-  a >= 4096 and n >= 0 and (n == 0 or (pages.ready(m, a) and pages.ready(m, a + n - 1)))
+  inside(m, a, n) or (a >= 4096 and n >= 0 and pages.ready(m, a) and pages.ready(m, a + n - 1))
+
+// Where the byte at a is in m, after giving its page a frame if it is the guest's; -1 if it is not.
+fn placed_at(mut m: Bytes, a: Int) -> Int = {
+  let at = pages.at(m, a)
+  if at >= 0 then at else if pages.ready(m, a) then pages.at(m, a) else -1
+}
 
 fn touch(mut m: Bytes, a: Int, n: Int) -> Unit = if not ready(m, a, n) then halt(m, bad_address(), a)
 
@@ -78,16 +85,17 @@ fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 fn byte_at(m: Bytes, a: Int) -> Int = bytes.get_u8(m, pages.at(m, a)) ?? 0
 
 fn peek(m: Bytes, a: Int, n: Int) -> Int =
-  if not inside(m, a, n) then 0
-  else if one_page(a, n) then {
+  if one_page(a, n) and n > 0 then {
     let at = pages.at(m, a)
-    match n {
+    if at < 0 then 0
+    else match n {
       1 => bits.byte(m, at),
       2 => bytes.get_u16_le(m, at) ?? 0,
       4 => bytes.get_u32_le(m, at) ?? 0,
       _ => bytes.get_i64_le(m, at) ?? 0,
     }
   }
+  else if not inside(m, a, n) then 0
   else {
     var v = 0
     for k in 0..<n {
@@ -97,31 +105,42 @@ fn peek(m: Bytes, a: Int, n: Int) -> Int =
   }
 
 fn store(mut m: Bytes, a: Int, n: Int, v: Int) -> Unit =
-  if not ready(m, a, n) then halt(m, bad_address(), a)
-  else if one_page(a, n) then {
-    let at = pages.at(m, a)
-    match n {
+  if one_page(a, n) and n > 0 then {
+    let at = placed_at(m, a)
+    if at < 0 then halt(m, bad_address(), a)
+    else match n {
       1 => bytes.put_u8(m, at, int.band(v, 255)),
       2 => bytes.put_u16_le(m, at, int.band(v, 65535)),
       4 => bytes.put_u32_le(m, at, bits.lo32(v)),
       _ => bytes.put_i64_le(m, at, v),
     }
   }
+  else if not ready(m, a, n) then halt(m, bad_address(), a)
   else for k in 0..<n {
-    bytes.put_u8(m, pages.at(m, a + k), int.band(int.bshr(v, k * 8), 255))
+    let at = pages.at(m, a + k)
+    bytes.put_u8(m, at, int.band(int.bshr(v, k * 8), 255))
   }
 
 // n bytes of the guest at a into the registers at r, and back; the caller has made them ready.
 fn into_register(mut m: Bytes, a: Int, n: Int, r: Int) -> Unit =
-  if one_page(a, n) then bytes.copy_within(m, pages.at(m, a), pages.at(m, a) + n, r)
+  if one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_within(m, at, at + n, r)
+  }
   else for k in 0..<n {
-    bytes.put_u8(m, r + k, byte_at(m, a + k))
+    let v = byte_at(m, a + k)
+    bytes.put_u8(m, r + k, v)
   }
 
 fn from_register(mut m: Bytes, r: Int, n: Int, a: Int) -> Unit =
-  if one_page(a, n) then bytes.copy_within(m, r, r + n, pages.at(m, a))
+  if one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_within(m, r, r + n, at)
+  }
   else for k in 0..<n {
-    bytes.put_u8(m, pages.at(m, a + k), bits.byte(m, r + k))
+    let at = pages.at(m, a + k)
+    let v = bits.byte(m, r + k)
+    bytes.put_u8(m, at, v)
   }
 
 fn vload(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
@@ -140,7 +159,10 @@ fn vstore(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
 fn fetch(m: Bytes, pc: Int) -> Int = bytes.get_u32_le(m, pages.at(m, pc)) ?? 0
 
 fn zeroed(mut m: Bytes, a: Int, n: Int) -> Unit =
-  if ready(m, a, n) and one_page(a, n) then bytes.copy_from(m, bytes.zeros(n), pages.at(m, a), 0, n) else halt(m, bad_address(), a)
+  if ready(m, a, n) and one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_from(m, bytes.zeros(n), at, 0, n)
+  } else halt(m, bad_address(), a)
 
 fn vlo(regs: Bytes, n: Int) -> Int = word(regs, vat(n))
 
@@ -161,9 +183,10 @@ fn step(mut m: Bytes, mut regs: Bytes) -> Unit = {
 
 fn advance(mut m: Bytes) -> Unit = {
   let here = bytes.get_i64_le(m, at_pc()) ?? 0
-  if not ready(m, here, 4) then halt(m, bad_address(), here)
+  let at = if one_page(here, 4) then placed_at(m, here) else -1
+  if at < 0 then halt(m, bad_address(), here)
   else if (bytes.get_i64_le(m, at_stop()) ?? 0) == running() then {
-    let i = fetch(m, here)
+    let i = bytes.get_u32_le(m, at) ?? 0
     bytes.put_i64_le(m, at_pc(), here + 4)
     bytes.put_i64_le(m, at_count(), (bytes.get_i64_le(m, at_count()) ?? 0) + 1)
     match bits.field(i, 25, 4) {
@@ -356,15 +379,18 @@ fn literal(mut m: Bytes, i: Int, here: Int) -> Unit = {
   } else match opc {
     0 => {
       touch(m, a, 4)
-      set_x(m, t, peek(m, a, 4))
+      let got = peek(m, a, 4)
+      set_x(m, t, got)
     },
     1 => {
       touch(m, a, 8)
-      set_x(m, t, peek(m, a, 8))
+      let got = peek(m, a, 8)
+      set_x(m, t, got)
     },
     2 => {
       touch(m, a, 4)
-      set_x(m, t, bits.sx(peek(m, a, 4), 32))
+      let got = bits.sx(peek(m, a, 4), 32)
+      set_x(m, t, got)
     },
     _ => (),
   }
@@ -481,15 +507,18 @@ fn single(mut m: Bytes, i: Int) -> Unit = {
       0 => store(m, a, w, x(m, t)),
       1 => {
         touch(m, a, w)
-        set_x(m, t, peek(m, a, w))
+        let got = peek(m, a, w)
+        set_x(m, t, got)
       },
       2 => if sz != 3 then {
         touch(m, a, w)
-        set_x(m, t, bits.sx(peek(m, a, w), w * 8))
+        let got = bits.sx(peek(m, a, w), w * 8)
+        set_x(m, t, got)
       },
       _ => if sz == 2 then undefined(m, i) else {
         touch(m, a, w)
-        set_x(m, t, bits.lo32(bits.sx(peek(m, a, w), w * 8)))
+        let got = bits.lo32(bits.sx(peek(m, a, w), w * 8))
+        set_x(m, t, got)
       },
     }
     if kind == 1 or kind == 3 then set_xs(m, n, bits.add(base, imm9))
