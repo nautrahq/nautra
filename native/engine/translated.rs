@@ -704,7 +704,7 @@ fn shared(caller: &mut Caller<'_, ModuleCtx>) -> Result<(Table, Func), Error> {
     if let Some(both) = caller.data().translated.shared {
         return Ok(both);
     }
-    let table = Table::new(&mut *caller, TableType::new(RefType::FUNCREF, 0, None), Ref::Func(None))?;
+    let table = Table::new(&mut *caller, TableType::new(RefType::FUNCREF, 0, None)?, Ref::Func(None))?;
     let find = Func::wrap(&mut *caller, |mut caller: Caller<'_, ModuleCtx>, pc: i64| -> i32 {
         let state = &caller.data().translated;
         let Some(slot) = state.slot(state.space, pc) else { return -1 };
