@@ -978,7 +978,7 @@ fn send_message(m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
         ok(key) => {
           let first = state.me().done == 0
           let n = match all {
-            [(p, len)] => send(fd, m, p, len, a, key, fds, flags),
+            [(p, len)] => send(fd, user.span(m, p, p + len), 0, len, a, key, fds, flags),
             _ => {
               let b = gathered(m, all)
               send(fd, b, 0, bytes.len(b), a, key, fds, flags)
@@ -1004,7 +1004,7 @@ effect fn receive(mut m: Bytes, fd: Int, buf: Int, count: Int, flags: Int) -> (I
     var got = socks.nothing_got(-11)
     var going = true
     while going {
-      got = socks.recv(id, m, buf + done, count - done, int.band(flags, 2) != 0)
+      got = socks.recv_guest(id, m, buf + done, count - done, int.band(flags, 2) != 0)
       if got.count > 0 then done = done + got.count
       going = all and got.count > 0 and done < count
     }
@@ -1625,7 +1625,7 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
     none => -22,
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
-      ok(key) => send(a0, m, a1, a2, a, key, [], a3),
+      ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, [], a3),
     },
   },
   207 => receive_from(m, a0, a1, a2, a3, a4, a5)!,

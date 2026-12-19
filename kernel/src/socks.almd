@@ -360,7 +360,7 @@ fn waiting(s: Sock) -> Int = bytes.len(s.buf) - s.head
 fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, fds: List[Int]) -> Int = {
   let s = get(id)
   if s.family == 16 then {
-    let answered = netlink.answer(user.span(m, at, at + count))
+    let answered = netlink.answer(bytes.slice(m, at, at + count))
     if bytes.len(answered) > 0 then arrived(id, { from: netlink_name(), data: answered, fds: [], cred: 0 })
     count
   }
@@ -369,10 +369,10 @@ fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, f
     0 - s.trouble
   }
   else if s.shut then -32
-  else if s.kind == 2 then datagram(id, s, user.span(m, at, at + count), dest, path_key, fds)
+  else if s.kind == 2 then datagram(id, s, bytes.slice(m, at, at + count), dest, path_key, fds)
   else if s.stage != connected() then (if s.stage == fresh() and s.other == 0 and s.host == 0 and bytes.len(s.peer) > 0 then -32 else -107)
   else if s.host != 0 then {
-    let n = net.send(s.host, user.span(m, at, at + int.min(count, 1048576)), 0, int.min(count, 1048576))
+    let n = net.send(s.host, m, at, count)
     if n == -11 then state.rearm(object(id), false)
     n
   }
@@ -383,7 +383,7 @@ fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, f
     else if s.kind == 5 then {
       if list.len(o.packets) >= 256 then -11
       else {
-        arrived(s.other, { from: bytes.new(), data: user.span(m, at, at + count), fds: fds, cred: 0 })
+        arrived(s.other, { from: bytes.new(), data: bytes.slice(m, at, at + count), fds: fds, cred: 0 })
         count
       }
     }
@@ -394,7 +394,7 @@ fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, f
         let n = int.min(room, count)
         var kept = if o.head > 0 then bytes.slice(o.buf, o.head, bytes.len(o.buf)) else o.buf
         SOCKS[s.other] = { ...o, buf: bytes.new(), head: 0, fds: if fds == [] then o.fds else o.fds + [fds] }
-        bytes.append_bytes(kept, user.span(m, at, at + n))
+        bytes.append_bytes(kept, bytes.slice(m, at, at + n))
         SOCKS[s.other] = { ...get(s.other), buf: kept }
         state.came(object(s.other))
         n
@@ -470,7 +470,7 @@ fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
     [] => if s.kind == 5 and (s.ended or s.other == 0) then nothing_got(0) else nothing_got(-11),
     [first, ..rest] => {
       let n = int.min(count, bytes.len(first.data))
-      user.copy_in(m, at, first.data, 0, n)
+      bytes.copy_from(m, first.data, at, 0, n)
       if not peek then {
         SOCKS[id] = { ...s, packets: rest }
         if s.other != 0 then state.went(object(s.other))
@@ -482,11 +482,9 @@ fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
     let kept = waiting(s)
     if kept > 0 then from_buffer(id, m, at, count, peek)
     else {
-      var came = bytes.zeros(int.min(count, 1048576))
-      let n = net.recv(s.host, came, 0, bytes.len(came), false)
-      if n > 0 then user.copy_in(m, at, came, 0, n)
+      let n = net.recv(s.host, m, at, count, false)
       if n == -11 then state.rearm(object(id), true)
-      if peek and n > 0 then SOCKS[id] = { ...s, buf: bytes.slice(came, 0, n), head: 0 }
+      if peek and n > 0 then SOCKS[id] = { ...s, buf: bytes.slice(m, at, at + n), head: 0 }
       nothing_got(n)
     }
   }
@@ -496,10 +494,21 @@ fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
   else nothing_got(-11)
 }
 
+// send and recv read and write bytes of the kernel's own, never the guest's
+// memory: a caller that has the guest's copies them out first, or uses this,
+// which receives through such bytes. A stream may give less than was asked.
+fn recv_guest(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
+  let want = int.min(count, if get(id).kind == 1 then 65536 else 4194304)
+  var got = bytes.zeros(want)
+  let g = recv(id, got, 0, want, peek)
+  if g.count > 0 then user.copy_in(m, at, got, 0, g.count)
+  g
+}
+
 fn from_buffer(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
   let s = get(id)
   let n = int.min(count, waiting(s))
-  user.copy_in(m, at, s.buf, s.head, n)
+  bytes.copy_from(m, s.buf, at, s.head, n)
   let fds = if peek then [] else list.get(s.fds, 0) ?? []
   if not peek then {
     let empty = s.head + n >= bytes.len(s.buf)
