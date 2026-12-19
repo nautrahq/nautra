@@ -36,6 +36,10 @@ fn l_ma() -> Int = 55
 fn l_tt() -> Int = 56
 // The i64 locals after the six parameters: 6 to 56.
 fn extra_locals() -> Int = 51
+
+// The one i32 local, after the i64s: where an access's entry of the
+// remembered pages is in m (within).
+fn l_rb_e() -> Int = 6 + extra_locals()
 fn cached_flags() -> Int = 32
 
 fn most_blocks() -> Int = 64
@@ -151,33 +155,96 @@ fn exit_when(mut out: Bytes, here: Int, j: Int, extra: Int) -> Unit = {
 
 // An access of n bytes at l_a goes on only if it is the guest's, stays in one
 // page of the table (pages.almd) and that page has a frame; otherwise the
-// interpreter does it. The page last looked up and its frame are kept in
-// locals, so most accesses look nothing up. l_ma is where the bytes are in m.
+// interpreter does it. l_ma is where the bytes are in m.
+//
+// The space keeps 256 pages translated code reached last, each in the entry
+// its page number names (pages.remembered): the page's base with bit 15 set,
+// and what takes its addresses to their place in m. An access to a page there,
+// at an address that is a multiple of n (of 8 for a pair or a vector, which is
+// also held to the page's end) so it cannot leave the page, is a few masks, a
+// comparison and an addition. Any other calls lookup(), and its page takes
+// that entry.
 fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
+  let aligned = int.min(n, 8)
+  g(out, l_mb())
   g(out, l_a())
+  k(out, 12)
+  o(out, 136)
+  k(out, 4080)
+  o(out, 131)
+  o(out, 167)
+  o(out, 106)
+  wasm.tee(out, l_rb_e())
+  wasm.access(out, 41, 3, pages.remembered())
+  g(out, l_a())
+  k(out, int.bor(-65536, aligned - 1))
+  o(out, 131)
+  k(out, 32768)
+  o(out, 132)
+  o(out, 81)
+  if n > aligned then {
+    g(out, l_a())
+    k(out, 65535)
+    o(out, 131)
+    k(out, 65536 - n)
+    o(out, 88)
+    o(out, 113)
+  }
+  o(out, 4)
+  o(out, 64)
+  g(out, l_a())
+  g(out, l_rb_e())
+  wasm.access(out, 41, 3, pages.remembered() + 8)
+  o(out, 124)
+  s(out, l_ma())
+  o(out, 5)
+  g(out, l_mb())
+  g(out, l_a())
+  k(out, n)
+  o(out, 16)
+  wasm.uleb(out, 2)
+  wasm.tee(out, l_ma())
+  k(out, 0)
+  o(out, 83)
+  exit_when(out, here, j, 1)
+  g(out, l_rb_e())
+  g(out, l_a())
+  k(out, -65536)
+  o(out, 131)
+  k(out, 32768)
+  o(out, 132)
+  wasm.access(out, 55, 3, pages.remembered())
+  g(out, l_rb_e())
+  g(out, l_ma())
+  g(out, l_a())
+  o(out, 125)
+  wasm.access(out, 55, 3, pages.remembered() + 8)
+  o(out, 11)
+}
+
+// Function 2 of a module of translated regions, (m, a, n) -> where the n
+// bytes at the guest's address a are in m, or -1 if a is not the guest's,
+// they leave its page, or the page has no frame (the interpreter gives it
+// one). The table is pages.almd's: a top table at 65536, one word for each
+// 4 GiB, each naming a lower table, one word for each 64 KiB page.
+fn lookup() -> Bytes = {
+  var out = bytes.new()
+  g(out, 1)
   k(out, 4096)
   o(out, 125)
   k(out, 281474976706560)
   o(out, 90)
-  exit_when(out, here, j, 0)
-  g(out, l_a())
+  fails(out)
+  g(out, 1)
   k(out, 65535)
   o(out, 131)
-  k(out, 65536 - n)
+  k(out, 65536)
+  g(out, 2)
+  o(out, 125)
   o(out, 86)
-  exit_when(out, here, j, 0)
-  g(out, l_a())
-  k(out, 16)
-  o(out, 136)
-  k(out, 1)
-  o(out, 124)
-  wasm.tee(out, l_tt())
-  g(out, l_pg())
-  o(out, 82)
-  o(out, 4)
-  o(out, 64)
-  g(out, l_mb())
-  g(out, l_a())
+  fails(out)
+  g(out, 0)
+  g(out, 1)
   k(out, 32)
   o(out, 136)
   k(out, 3)
@@ -185,12 +252,12 @@ fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 167)
   o(out, 106)
   wasm.access(out, 41, 3, 65536)
-  wasm.tee(out, l_fr())
+  wasm.tee(out, 3)
   o(out, 80)
-  exit_when(out, here, j, 1)
-  g(out, l_mb())
-  g(out, l_fr())
-  g(out, l_a())
+  fails(out)
+  g(out, 0)
+  g(out, 3)
+  g(out, 1)
   k(out, 16)
   o(out, 136)
   k(out, 65535)
@@ -201,19 +268,25 @@ fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 167)
   o(out, 106)
   wasm.access(out, 41, 3, 0)
-  wasm.tee(out, l_fr())
+  wasm.tee(out, 3)
   k(out, 0)
   o(out, 87)
-  exit_when(out, here, j, 1)
-  g(out, l_tt())
-  s(out, l_pg())
-  o(out, 11)
-  g(out, l_fr())
-  g(out, l_a())
+  fails(out)
+  g(out, 3)
+  g(out, 1)
   k(out, 65535)
   o(out, 131)
   o(out, 124)
-  s(out, l_ma())
+  out
+}
+
+// Returns -1 from lookup() when the i32 on the stack is not zero.
+fn fails(mut out: Bytes) -> Unit = {
+  o(out, 4)
+  o(out, 64)
+  k(out, -1)
+  o(out, 15)
+  o(out, 11)
 }
 
 fn ea(mut out: Bytes) -> Unit = {
@@ -1615,10 +1688,6 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     let index_of = list.enumerate(pieces) |> list.fold(map.new(), (acc, (idx, p)) => map.set(acc, p.head, idx))
     var preset = bytes.zeros(48)
     var code = bytes.new()
-    g(code, l_msize())
-    k(code, 4096 + slack())
-    o(code, 125)
-    s(code, l_lim())
     for r in list.range(0, 33) {
       if (bits.byte(preset, r)) != 0 then {
         regload(code, home(r))
@@ -1812,7 +1881,7 @@ fn bundle(regions: List[Built]) -> (Bytes, Bytes, Bytes) = {
       bytes.append_i64_le(spans, hi)
     }
   }
-  (wasm.assemble(extra_locals(), list.map(regions, (r) => r.body)), heads, spans)
+  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body)), heads, spans)
 }
 
 fn vlo(mut out: Bytes, n: Int) -> Unit = regload(out, vat(n))

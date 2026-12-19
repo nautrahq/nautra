@@ -2,7 +2,8 @@
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // two words at 2048 and 2056 (where the next table or frame goes, and the
-// first frame given back), the top table at 65536 (one word for each 4 GiB of
+// first frame given back), the pages translated code reached last (4096 to
+// 8192, remembered), the top table at 65536 (one word for each 4 GiB of
 // the 48-bit space), then lower tables (one word for each 64 KiB page of a
 // 4 GiB) and frames (64 KiB each) in the order they were first needed.
 //
@@ -27,6 +28,18 @@ fn next_at() -> Int = 2048
 fn spare_at() -> Int = 2056
 
 fn limit() -> Int = 281474976710656
+
+// Where translated code keeps the 256 pages it reached last: the entry of a
+// page is (its number mod 256) times 16, a word for its base with bit 15 set
+// and one for what takes its addresses to their place in m. An entry names a
+// frame, so it is forgotten when its page gives the frame back (release).
+fn remembered() -> Int = 4096
+
+fn forget(mut m: Bytes, a: Int) -> Unit = {
+  let entry = remembered() + int.band(int.bshr(a, 12), 4080)
+  bytes.put_i64_le(m, entry, 0)
+  bytes.put_i64_le(m, entry + 8, 0)
+}
 
 fn word(m: Bytes, a: Int) -> Int = bytes.get_i64_le(m, a) ?? 0
 
@@ -167,6 +180,7 @@ fn release(mut m: Bytes, a: Int) -> Unit =
     let slot = slot_of(m, a)
     let f = word(m, slot)
     bytes.put_i64_le(m, slot, 0)
+    forget(m, a)
     let spare = word(m, spare_at())
     bytes.put_i64_le(m, f, spare)
     bytes.put_i64_le(m, spare_at(), f)

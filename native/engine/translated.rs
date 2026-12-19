@@ -568,8 +568,11 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-const TYPES: [u8; 24] = [3, 96, 6, 127, 126, 127, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0];
-const IMPORTED_FUNCTIONS: usize = 2;
+// The layout of kernel/src/wasm.almd's assemble: four types, the four
+// imports, the lookup of an address in the table of pages as function 2
+// (type 3, the first body), then the regions, exported by number.
+const TYPES: [u8; 31] = [4, 96, 6, 127, 126, 127, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
+const FIRST_REGION: usize = 3;
 
 fn imports() -> Vec<u8> {
     let mut out = vec![4];
@@ -582,12 +585,13 @@ fn imports() -> Vec<u8> {
     out
 }
 
-fn combine(parts: &[Vec<u8>]) -> Vec<u8> {
+fn combine(helper: &[u8], parts: &[Vec<u8>]) -> Vec<u8> {
     let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
     section(&mut out, 1, &TYPES);
     section(&mut out, 2, &imports());
     let mut funcs = Vec::new();
-    put_leb(&mut funcs, parts.len());
+    put_leb(&mut funcs, parts.len() + 1);
+    funcs.push(3);
     funcs.extend(std::iter::repeat_n(0u8, parts.len()));
     section(&mut out, 3, &funcs);
     let mut exports = Vec::new();
@@ -597,11 +601,13 @@ fn combine(parts: &[Vec<u8>]) -> Vec<u8> {
         put_leb(&mut exports, name.len());
         exports.extend_from_slice(name.as_bytes());
         exports.push(0);
-        put_leb(&mut exports, k + IMPORTED_FUNCTIONS);
+        put_leb(&mut exports, k + FIRST_REGION);
     }
     section(&mut out, 7, &exports);
     let mut code = Vec::new();
-    put_leb(&mut code, parts.len());
+    put_leb(&mut code, parts.len() + 1);
+    put_leb(&mut code, helper.len());
+    code.extend_from_slice(helper);
     for part in parts {
         put_leb(&mut code, part.len());
         code.extend_from_slice(part);
@@ -627,17 +633,22 @@ fn read_bundle(dir: &Path, shard: i64, kind: &str) -> Option<(String, usize, usi
 fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<Known>, considered: usize, base: usize, kind: &'static str) {
     let mut parts = Vec::new();
     let mut listed = Vec::new();
+    let mut helper = None;
     for region in known {
         let Ok(wasm) = std::fs::read(wasm_file(&dir, &compiled::written(&region.wasm))) else { continue };
         let Some(found) = bodies(&wasm) else { continue };
-        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k)) else { continue };
+        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k + 1)) else { continue };
+        if helper.is_none() {
+            helper = found.first().cloned();
+        }
         listed.push(Known { k: parts.len() as i64, ..region });
         parts.push(body.clone());
     }
+    let Some(helper) = helper else { return };
     if parts.is_empty() {
         return;
     }
-    let combined = combine(&parts);
+    let combined = combine(&helper, &parts);
     let digest = compiled::mark(&combined);
     if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
         return;
