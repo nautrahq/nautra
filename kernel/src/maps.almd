@@ -68,8 +68,9 @@ fn loaded(mut m: Bytes, r: state.Region) -> Unit = {
 
 // The file's bytes from off, up to size of them, written to the guest at at; past its end, zeros.
 fn filled(mut m: Bytes, ino: Int, off: Int, at: Int, size: Int) -> Unit = {
-  var got = bytes.zeros(int.max(0, int.min(size, nodes.get(ino).size - off)))
-  let n = nodes.fill(got, ino, off, 0, bytes.len(got))
+  let want = int.max(0, int.min(size, nodes.get(ino).size - off))
+  var got = bytes.zeros(want)
+  let n = nodes.fill(got, ino, off, 0, want)
   user.copy_in(m, at, got, 0, n)
 }
 
