@@ -466,6 +466,6 @@ for label, extra in (("with a grant", ["--allow-net", f"evil.test:{evil}"]), ("w
            and (has(kind="socket", name="evil.test", port=9443) if extra else has(kind="lookup", name="evil.test")),
            (code, out, err, lines))
 
-index = home / "cache/compiled/translated-5/index"
+index = home / "cache/compiled/translated-6/index"
 print(f"     the index of translated code: {sum(len(f.read_bytes().splitlines()) for f in index.iterdir() if f.is_file())} lines, {sum(f.stat().st_size for f in index.iterdir()) >> 20} MiB" if index.is_dir() else "     no index of translated code")
 sys.exit(f"{len(failed)} failed: {failed}" if failed else 0)
