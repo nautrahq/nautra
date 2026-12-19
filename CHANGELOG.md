@@ -33,6 +33,24 @@ Releases before this file was started are described on the
   and `[run] workdir` in a Nautrafile say the same; with `--linux`, `-w` may
   name any directory of the image. Before, `-w` was refused.
 
+### Changed
+
+- A Linux guest's memory is a table of 64 KiB pages for each process, as
+  Linux keeps it ([ADR-0013](docs/adr/0013-nautra-is-the-kernel.md) §3): a
+  program may map anywhere below 2^47, a page holds memory only once it is
+  touched, and one given back with `munmap` is used again. A program that
+  reserves much and uses little, as V8 and a Java heap do, costs what it
+  uses. What all of a run's processes touch together is still at most 4 GiB.
+  `gem install rails`, which ran out of memory, now goes through, and a
+  Rails application made with a scaffold is served
+  ([`scripts/rails.py`](scripts/rails.py)).
+
+### Fixed
+
+- `write` and `send` on a socket of a Linux guest sent the bytes the guest
+  gave, and not other bytes, also when they are a buffer of the kernel's own
+  (`write`, and `sendmsg` with more than one vector).
+
 ## 0.8.0 — 2026-12-16
 
 ### Added
