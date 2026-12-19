@@ -1,12 +1,12 @@
 import self.cpu
 import io
 
-effect fn tried(mut m: Bytes, word: Int) -> Int = {
+effect fn tried(mut m: Buf, word: Int) -> Int = {
   cpu.set_pc(m, 8192)
   for k in 0..<31 {
     cpu.set_x(m, k, 65536 + k * 256)
   }
-  bytes.put_u32_le(m, 8192, word)
+  bytes.put_int(m, 8192, word, U32Le)
   let begin = datetime.monotonic_ns()
   cpu.advance(m)
   let took = datetime.monotonic_ns() - begin
@@ -14,7 +14,7 @@ effect fn tried(mut m: Bytes, word: Int) -> Int = {
   took
 }
 
-effect fn quickest(mut m: Bytes, word: Int) -> Int = {
+effect fn quickest(mut m: Buf, word: Int) -> Int = {
   var best = tried(m, word)!
   for _ in 0..<3 {
     if best > 1000000 then {
@@ -25,7 +25,7 @@ effect fn quickest(mut m: Bytes, word: Int) -> Int = {
 }
 
 effect fn main() -> Unit = {
-  var m = bytes.zeros(134217728)
+  var m = bytes.buf(134217728)
   var seen: Map[Int, Bool] = map.new()
   var slow = 0
   var going = true

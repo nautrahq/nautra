@@ -127,7 +127,7 @@ fn share_all(from: Int, to: Int) -> Unit =
 
 fn moved(d: Int, at: Int) -> Unit = state.put_desc(d, { ...state.desc(d), at: at })
 
-effect fn read_some(d: Int, mut m: Bytes, buf: Int, count: Int, at: Int) -> Int = {
+effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = {
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
   else if not user.fits(m, buf, count) then -14
@@ -182,7 +182,7 @@ effect fn read_some(d: Int, mut m: Bytes, buf: Int, count: Int, at: Int) -> Int 
   else -22
 }
 
-fn pipe_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
+fn pipe_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let p = state.pipe(v.id)
   let had = bytes.len(p.data)
   if count == 0 then 0
@@ -196,7 +196,7 @@ fn pipe_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
   }
 }
 
-fn event_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
+fn event_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let had = state.counted(v.id)
   if count < 8 then -22
   else if had == 0 then -11
@@ -209,7 +209,7 @@ fn event_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
   }
 }
 
-fn timer_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
+fn timer_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   ticked(v.id)
   let t = state.timer(v.id)
   if count < 8 then -22
@@ -231,7 +231,7 @@ fn ticked(id: Int) -> Unit = {
   }
 }
 
-fn notice_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
+fn notice_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let waiting = state.queue(v.id)
   if waiting == [] then -11
   else {
@@ -252,7 +252,7 @@ fn notice_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
   }
 }
 
-fn signal_read(v: state.Desc, mut m: Bytes, buf: Int, count: Int) -> Int = {
+fn signal_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let wanted = state.counted(v.id)
   let t = state.me()
   let p = state.us()
@@ -287,13 +287,13 @@ fn noticed() -> Unit = {
         if int.band(w.mask, kind) != 0 and (w.ino == c.dir or (w.ino == ino and int.band(kind, 960) == 0)) then {
           let name = if w.ino == c.dir then bytes.from_string(c.name) else bytes.new()
           let len = if bytes.len(name) == 0 then 0 else (bytes.len(name) + 16) / 16 * 16
-          var b = bytes.zeros(16 + len)
-          bytes.put_u32_le(b, 0, w.number)
-          bytes.put_u32_le(b, 4, c.mask)
-          bytes.put_u32_le(b, 8, c.cookie)
-          bytes.put_u32_le(b, 12, len)
+          var b = bytes.buf(16 + len)
+          bytes.put_int(b, 0, w.number, U32Le)
+          bytes.put_int(b, 4, c.mask, U32Le)
+          bytes.put_int(b, 8, c.cookie, U32Le)
+          bytes.put_int(b, 12, len, U32Le)
           bytes.copy_from(b, name, 16, 0, bytes.len(name))
-          if list.last(q) != some(b) then q = q + [b]
+          if list.last(q) != some(bytes.to_bytes(b)) then q = q + [bytes.to_bytes(b)]
         }
       }
     }
@@ -304,7 +304,7 @@ fn noticed() -> Unit = {
   }
 }
 
-effect fn write_some(d: Int, src: Bytes, from: Int, count: Int, at: Int) -> Int = {
+effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int = {
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
   else if v.kind == state.file_kind() then {
@@ -343,7 +343,7 @@ effect fn write_some(d: Int, src: Bytes, from: Int, count: Int, at: Int) -> Int 
   else if v.kind == state.event_kind() then {
     if count < 8 then -22
     else {
-      state.put_count(v.id, state.counted(v.id) + (bytes.get_i64_le(src, from) ?? 0))
+      state.put_count(v.id, state.counted(v.id) + (bytes.try_get_int(src, from, I64Le) ?? 0))
       state.came(state.object(v))
       8
     }
@@ -353,7 +353,7 @@ effect fn write_some(d: Int, src: Bytes, from: Int, count: Int, at: Int) -> Int 
   else -22
 }
 
-fn pipe_write(v: state.Desc, src: Bytes, from: Int, count: Int) -> Int = {
+fn pipe_write(v: state.Desc, src: Span, from: Int, count: Int) -> Int = {
   let p = state.pipe(v.id)
   let had = bytes.len(p.data)
   let left = pipe_room() - had
@@ -362,10 +362,10 @@ fn pipe_write(v: state.Desc, src: Bytes, from: Int, count: Int) -> Int = {
   else if left <= 0 or (count <= 4096 and left < count) then -11
   else {
     let n = int.min(count, left)
-    var data = p.data
+    var data = bytes.thaw(p.data)
     state.put_pipe(v.id, { ...p, data: bytes.new() })
     bytes.append_bytes(data, bytes.slice(src, from, from + n))
-    state.put_pipe(v.id, { ...p, data: data })
+    state.put_pipe(v.id, { ...p, data: bytes.to_bytes(data) })
     state.came(state.object(v))
     n
   }
@@ -466,42 +466,42 @@ fn size_of(n: nodes.Node) -> Int = if n.kind == nodes.directory() then 4096 else
 fn big_device(r: Int) -> Int = r
 
 fn stat_bytes(ino: Int, n: nodes.Node) -> Bytes = {
-  var b = bytes.zeros(128)
-  bytes.put_i64_le(b, 0, if procfs.is(ino) then 22 else 2049)
-  bytes.put_i64_le(b, 8, ino)
-  bytes.put_u32_le(b, 16, n.kind + n.mode)
-  bytes.put_u32_le(b, 20, n.nlink)
-  bytes.put_u32_le(b, 24, n.uid)
-  bytes.put_u32_le(b, 28, n.gid)
-  bytes.put_i64_le(b, 32, n.rdev)
-  bytes.put_i64_le(b, 48, size_of(n))
-  bytes.put_i32_le(b, 56, 4096)
-  bytes.put_i64_le(b, 64, blocks(n))
+  var b = bytes.buf(128)
+  bytes.put_int(b, 0, if procfs.is(ino) then 22 else 2049, I64Le)
+  bytes.put_int(b, 8, ino, I64Le)
+  bytes.put_int(b, 16, n.kind + n.mode, U32Le)
+  bytes.put_int(b, 20, n.nlink, U32Le)
+  bytes.put_int(b, 24, n.uid, U32Le)
+  bytes.put_int(b, 28, n.gid, U32Le)
+  bytes.put_int(b, 32, n.rdev, I64Le)
+  bytes.put_int(b, 48, size_of(n), I64Le)
+  bytes.put_int(b, 56, 4096, I32Le)
+  bytes.put_int(b, 64, blocks(n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.mtime, n.ctime]) {
-    bytes.put_i64_le(b, 72 + k * 16, t / 1000000000)
-    bytes.put_i64_le(b, 80 + k * 16, t % 1000000000)
+    bytes.put_int(b, 72 + k * 16, t / 1000000000, I64Le)
+    bytes.put_int(b, 80 + k * 16, t % 1000000000, I64Le)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
-  var b = bytes.zeros(256)
-  bytes.put_u32_le(b, 0, 6143)
-  bytes.put_u32_le(b, 4, 4096)
-  bytes.put_u32_le(b, 16, n.nlink)
-  bytes.put_u32_le(b, 20, n.uid)
-  bytes.put_u32_le(b, 24, n.gid)
-  bytes.put_u16_le(b, 28, n.kind + n.mode)
-  bytes.put_i64_le(b, 32, ino)
-  bytes.put_i64_le(b, 40, size_of(n))
-  bytes.put_i64_le(b, 48, blocks(n))
+  var b = bytes.buf(256)
+  bytes.put_int(b, 0, 6143, U32Le)
+  bytes.put_int(b, 4, 4096, U32Le)
+  bytes.put_int(b, 16, n.nlink, U32Le)
+  bytes.put_int(b, 20, n.uid, U32Le)
+  bytes.put_int(b, 24, n.gid, U32Le)
+  bytes.put_int(b, 28, n.kind + n.mode, U16Le)
+  bytes.put_int(b, 32, ino, I64Le)
+  bytes.put_int(b, 40, size_of(n), I64Le)
+  bytes.put_int(b, 48, blocks(n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.ctime, n.ctime, n.mtime]) {
-    bytes.put_i64_le(b, 64 + k * 16, t / 1000000000)
-    bytes.put_u32_le(b, 72 + k * 16, t % 1000000000)
+    bytes.put_int(b, 64 + k * 16, t / 1000000000, I64Le)
+    bytes.put_int(b, 72 + k * 16, t % 1000000000, U32Le)
   }
-  bytes.put_u32_le(b, 128, n.rdev / 256)
-  bytes.put_u32_le(b, 132, n.rdev % 256)
-  bytes.put_u32_le(b, 136, 8)
-  bytes.put_u32_le(b, 140, 1)
-  b
+  bytes.put_int(b, 128, n.rdev / 256, U32Le)
+  bytes.put_int(b, 132, n.rdev % 256, U32Le)
+  bytes.put_int(b, 136, 8, U32Le)
+  bytes.put_int(b, 140, 1, U32Le)
+  bytes.freeze(b)
 }

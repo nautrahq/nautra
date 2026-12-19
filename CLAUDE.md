@@ -1,8 +1,8 @@
 # Nautra
 
 A container engine for WebAssembly: build, ship and run `.wasm` workloads with
-exactly the grants the `run` line names. Almide 0.72 (0.72.0-rc3, dialect epoch
-19) for everything that decides; Rust for the engine (wasmtime).
+exactly the grants the `run` line names. Almide 0.72 (0.72.0-rc4, dialect epoch
+20) for everything that decides; Rust for the engine (wasmtime).
 Design decisions: [docs/adr/](docs/adr/) — read them before proposing a
 change in direction.
 ADR-0001 is the foundation; ADR-0002 is how agents run here and the order

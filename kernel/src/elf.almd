@@ -20,16 +20,16 @@ fn head_of(ino: Int) -> Bytes = nodes.read(ino, 0, 4096)
 
 fn check_elf(head: Bytes) -> Int =
   if bytes.len(head) < 64 or bits.byte(head, 0) != 127 or bits.byte(head, 1) != 69 or bits.byte(head, 2) != 76 or bits.byte(head, 3) != 70 then 8
-  else if bits.byte(head, 4) != 2 or bytes.get_u16_le(head, 18) != some(183) then 8
+  else if bits.byte(head, 4) != 2 or bytes.try_get_int(head, 18, U16Le) != some(183) then 8
   else 0
 
 fn heads(ino: Int, head: Bytes) -> List[Head] = {
-  let phoff = bytes.get_i64_le(head, 32) ?? 0
-  let n = bytes.get_u16_le(head, 56) ?? 0
+  let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
+  let n = bytes.try_get_int(head, 56, U16Le) ?? 0
   let raw = nodes.read(ino, phoff, n * 56)
   list.range(0, bytes.len(raw) / 56) |> list.map((k) => {
     let at = k * 56
-    { off: bytes.get_i64_le(raw, at + 8) ?? 0, va: bytes.get_i64_le(raw, at + 16) ?? 0, filesz: bytes.get_i64_le(raw, at + 32) ?? 0, memsz: bytes.get_i64_le(raw, at + 40) ?? 0, kind: bytes.get_u32_le(raw, at) ?? 0 }
+    { off: bytes.try_get_int(raw, at + 8, I64Le) ?? 0, va: bytes.try_get_int(raw, at + 16, I64Le) ?? 0, filesz: bytes.try_get_int(raw, at + 32, I64Le) ?? 0, memsz: bytes.try_get_int(raw, at + 40, I64Le) ?? 0, kind: bytes.try_get_int(raw, at, U32Le) ?? 0 }
   })
 }
 
@@ -40,8 +40,8 @@ fn span(all: List[Head]) -> (Int, Int) = {
   (int.band(low, int.bnot(4095)), user.page(high))
 }
 
-fn place_elf(mut m: Bytes, ino: Int, head: Bytes, all: List[Head], base: Int, limit: Int) -> Loaded = {
-  let phoff = bytes.get_i64_le(head, 32) ?? 0
+fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limit: Int) -> Loaded = {
+  let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
   let size = nodes.get(ino).size
   var end = 0
   var phdr = 0
@@ -61,7 +61,7 @@ fn place_elf(mut m: Bytes, ino: Int, head: Bytes, all: List[Head], base: Int, li
     some(h) => base + h.va,
     none => phdr,
   }
-  { entry: base + (bytes.get_i64_le(head, 24) ?? 0), phdr: at, phnum: list.len(all), end: end, bad: bad }
+  { entry: base + (bytes.try_get_int(head, 24, I64Le) ?? 0), phdr: at, phnum: list.len(all), end: end, bad: bad }
 }
 
 fn failed(why: String) -> Image = { entry: 0, start: 0, phdr: 0, phnum: 0, end: 0, base: 0, stack: 0, top: 0, problem: why }
@@ -82,12 +82,12 @@ fn roomy(m: Bytes, need: Int, cap: Int) -> Bytes =
     wide
   }
 
-fn load(mut m: Bytes, ino: Int, loader: Int, cap: Int) -> Image = {
+fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
   let head = head_of(ino)
   if check_elf(head) != 0 then failed("not an arm64 executable")
   else {
     let all = heads(ino, head)
-    let base = if bytes.get_u16_le(head, 16) == some(3) then 4194304 else 0
+    let base = if bytes.try_get_int(head, 16, U16Le) == some(3) then 4194304 else 0
     let (_, highest) = span(all)
     let ld_head = if loader == 0 then bytes.new() else head_of(loader)
     let ld_all = if loader == 0 then [] else heads(loader, ld_head)
@@ -95,7 +95,7 @@ fn load(mut m: Bytes, ino: Int, loader: Int, cap: Int) -> Image = {
     let stack = int.band(base + highest + heap_room(cap) + 65535, int.bnot(65535))
     let at = stack + stack_room() + 65536
     let top = at + high - low
-    m = roomy(m, if top <= cap then top else 0, cap)
+    m = bytes.thaw(roomy(bytes.to_bytes(m), if top <= cap then top else 0, cap))
     let ceiling = int.min(bytes.len(m), stack)
     let main = place_elf(m, ino, head, all, base, ceiling)
     user.set_u32(m, restorer(), 3531608424)
@@ -111,7 +111,7 @@ fn load(mut m: Bytes, ino: Int, loader: Int, cap: Int) -> Image = {
   }
 }
 
-fn push_bytes(mut m: Bytes, at: Int, b: Bytes) -> Int = {
+fn push_bytes(mut m: Buf, at: Int, b: Bytes) -> Int = {
   let start = at - bytes.len(b) - 1
   user.copy_in(m, start, b, 0, bytes.len(b))
   user.set_u8(m, start + bytes.len(b), 0)
@@ -121,7 +121,7 @@ fn push_bytes(mut m: Bytes, at: Int, b: Bytes) -> Int = {
 fn stack_size(args: List[Bytes], envs: List[Bytes]) -> Int =
   list.fold(args + envs, 8192, (acc, b) => acc + bytes.len(b) + 9)
 
-fn prepare_stack(mut m: Bytes, img: Image, args: List[Bytes], envs: List[Bytes], exe: String, seed16: Bytes, p: state.Proc) -> Int = {
+fn prepare_stack(mut m: Buf, img: Image, args: List[Bytes], envs: List[Bytes], exe: String, seed16: Bytes, p: state.Proc) -> Int = {
   let ceiling = img.stack + stack_room() - 16
   var at = push_bytes(m, ceiling, bytes.from_string(exe))
   let execfn = at

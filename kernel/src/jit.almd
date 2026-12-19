@@ -78,7 +78,7 @@ fn touched(j: Jit, lo: Int, hi: Int) -> Jit = if not j.on then j else {
   }
 }
 
-fn burst(mut m: Bytes, mut regs: Bytes, budget: Int, j: Jit) -> Jit = {
+fn burst(mut m: Buf, mut regs: Buf, budget: Int, j: Jit) -> Jit = {
   bytes.copy_from(m, regs, 0, 0, cpu.size())
   cpu.release(m)
   let after = run(m, budget, j)
@@ -86,7 +86,7 @@ fn burst(mut m: Bytes, mut regs: Bytes, budget: Int, j: Jit) -> Jit = {
   after
 }
 
-fn run(mut m: Bytes, budget: Int, j: Jit) -> Jit = {
+fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
   var left = budget
   var on = j.on
   var heat = heat_of(j.space)
@@ -128,7 +128,7 @@ fn run(mut m: Bytes, budget: Int, j: Jit) -> Jit = {
         }
       }
       if exited then {
-        let word = bytes.get_u32_le(m, here) ?? 0
+        let word = bytes.try_get_int(m, here, U32Le) ?? 0
         MISSED[word] = (map.get(MISSED, word) ?? 0) + 1
       }
       exited = false

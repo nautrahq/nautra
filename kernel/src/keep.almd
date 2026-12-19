@@ -13,17 +13,17 @@ var AT: Int = 0
 fn mark() -> String = "nautra-kept-3"
 
 fn put(v: Int) -> Unit = {
-  var b = OUT
+  var b = bytes.thaw(OUT)
   OUT = bytes.new()
-  bytes.append_i64_le(b, v)
-  OUT = b
+  bytes.append_int(b, v, I64Le)
+  OUT = bytes.freeze(b)
 }
 
-fn put_raw(d: Bytes) -> Unit = {
-  var b = OUT
+fn put_raw(d: Span) -> Unit = {
+  var b = bytes.thaw(OUT)
   OUT = bytes.new()
   bytes.append_bytes(b, d)
-  OUT = b
+  OUT = bytes.freeze(b)
 }
 
 fn put_data(b: Bytes) -> Unit = {
@@ -43,7 +43,7 @@ fn row(values: List[Int]) -> Unit = {
 fn pairs(all: List[(Int, Int)]) -> Unit = row(all |> list.flat_map(((a, b)) => [a, b]))
 
 fn take() -> Int = {
-  let v = bytes.get_i64_le(DATA, AT) ?? 0
+  let v = bytes.try_get_int(DATA, AT, I64Le) ?? 0
   AT = AT + 8
   v
 }
@@ -67,7 +67,7 @@ fn take_pairs() -> List[(Int, Int)] = {
 fn nth(all: List[Int], k: Int) -> Int = list.get(all, k) ?? 0
 
 fn used(m: Bytes, at: Int, end: Int) -> Bool =
-  if at >= end then false else if (bytes.get_i64_le(m, at) ?? 0) != 0 then true else used(m, at + 8, end)
+  if at >= end then false else if (bytes.try_get_int(m, at, I64Le) ?? 0) != 0 then true else used(m, at + 8, end)
 
 // The pages in use, each after its address, then -1. They are counted first and
 // copied into one block of the size they need, which goes on the output once:
@@ -80,31 +80,31 @@ fn put_memory(m: Bytes, s: state.Space) -> Unit = {
       if used(m, k * 4096, k * 4096 + 4096) then pages = pages + 1
     }
   }
-  var block = bytes.zeros(8 + pages * 4104 + 8)
-  bytes.put_i64_le(block, 0, bytes.len(m))
+  var block = bytes.buf(8 + pages * 4104 + 8)
+  bytes.put_int(block, 0, bytes.len(m), I64Le)
   var at = 8
   for (lo, hi) in maps.used(s) {
     for k in lo / 4096..<(hi + 4095) / 4096 {
       if used(m, k * 4096, k * 4096 + 4096) then {
-        bytes.put_i64_le(block, at, k * 4096)
+        bytes.put_int(block, at, k * 4096, I64Le)
         bytes.copy_from(block, m, at + 8, k * 4096, 4096)
         at = at + 4104
       }
     }
   }
-  bytes.put_i64_le(block, at, -1)
+  bytes.put_int(block, at, -1, I64Le)
   put_raw(block)
 }
 
 fn take_memory() -> Bytes = {
-  var m = pool.blank(take())
+  var m = bytes.thaw(pool.blank(take()))
   var where = take()
   while where >= 0 {
     bytes.copy_from(m, DATA, where, AT, 4096)
     AT = AT + 4096
     where = take()
   }
-  m
+  bytes.freeze(m)
 }
 
 fn put_files() -> Unit = {

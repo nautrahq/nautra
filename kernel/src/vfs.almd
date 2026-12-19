@@ -322,7 +322,7 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
 
 fn text_end(b: Bytes, at: Int, n: Int) -> Int = {
   var k = at
-  while k < at + n and (bytes.get_u8(b, k) ?? 0) != 0 {
+  while k < at + n and (bytes.try_get_int(b, k, U8) ?? 0) != 0 {
     k = k + 1
   }
   k
@@ -536,14 +536,14 @@ fn furnished() -> Unit = {
 fn open_to_all(ino: Int) -> Unit = nodes.put(ino, { ...nodes.get(ino), mode: 1023 })
 
 fn octets(text: String, width: Int) -> Bytes = {
-  var b = bytes.zeros(width)
+  var b = bytes.buf(width)
   bytes.copy_from(b, bytes.from_string(text), 0, 0, int.min(string.len(text), width))
-  b
+  bytes.freeze(b)
 }
 
 fn tar_entry(name: String, flag: Int, link: String, data: String) -> Bytes = {
-  var h = octets(name, 100) + octets("0000644", 8) + octets("0000000", 8) + octets("0000000", 8) + octets(string.pad_start(user.octal(string.len(data)), 11, "0"), 12) + octets("00000000000", 12) + octets("        ", 8) + bytes.zeros(1) + octets(link, 100) + octets("ustar", 6) + octets("00", 2) + bytes.zeros(247)
-  bytes.put_u8(h, 156, flag)
+  var h = bytes.thaw(octets(name, 100) + octets("0000644", 8) + octets("0000000", 8) + octets("0000000", 8) + octets(string.pad_start(user.octal(string.len(data)), 11, "0"), 12) + octets("00000000000", 12) + octets("        ", 8) + bytes.zeros(1) + octets(link, 100) + octets("ustar", 6) + octets("00", 2) + bytes.zeros(247))
+  bytes.put_int(h, 156, flag, U8)
   h + octets(data, (string.len(data) + 511) / 512 * 512)
 }
 

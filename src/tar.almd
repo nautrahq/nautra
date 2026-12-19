@@ -26,7 +26,7 @@ fn header(e: Entry, mtime: Int) -> Bytes! = {
   let front = field(name, 100) + octal(if e.dir then DIR_MODE else FILE_MODE, 8) + octal(0, 8) + octal(0, 8) + octal(size, 12) + octal(mtime, 12)
   let back = bytes.from_string(if e.dir then "5" else "0") + bytes.zeros(100) + bytes.from_string("ustar") + bytes.from_list([0]) + bytes.from_string("00") + field("root", 32) + field("root", 32) + octal(0, 8) + octal(0, 8) + bytes.zeros(155)
   let blank = bytes.pad_end(front + bytes.repeat(bytes.from_string(" "), 8) + back, BLOCK, 0)
-  let sum = bytes.sum(blank)
+  let sum = list.sum(bytes.to_list(blank))
   ok(bytes.pad_end(front + bytes.from_string(string.pad_start(int.to_string_radix(sum, 8), 6, "0")) + bytes.from_list([0, 32]) + back, BLOCK, 0))
 }
 
@@ -39,7 +39,7 @@ test "a file's header is ustar, owned by root and readable by all" {
   let tarred = archive([Entry { name: "app", data: bytes.new(), dir: true }, Entry { name: "app/a.txt", data: bytes.from_string("hi"), dir: false }], 0)!
   assert_eq(bytes.len(tarred), 5 * BLOCK)
   assert_eq(bytes.to_string_lossy(bytes.slice(tarred, 0, 4)), "app/")
-  assert_eq(bytes.get_u8(tarred, 156), some(53))
+  assert_eq(bytes.try_get_int(tarred, 156, U8), some(53))
   let file = bytes.slice(tarred, BLOCK, 2 * BLOCK)
   assert_eq(bytes.to_string_lossy(bytes.slice(file, 0, 9)), "app/a.txt")
   assert_eq(bytes.to_string_lossy(bytes.slice(file, 100, 107)), "0000644")
@@ -54,7 +54,7 @@ test "the checksum is the sum of the header with its own field as spaces" {
   let head = bytes.slice(tarred, 0, BLOCK)
   let written = int.parse_radix(bytes.to_string_lossy(bytes.slice(head, 148, 154)), 8)!
   let blanked = bytes.slice(head, 0, 148) + bytes.repeat(bytes.from_string(" "), 8) + bytes.slice(head, 156, BLOCK)
-  assert_eq(written, bytes.sum(blanked))
+  assert_eq(written, list.sum(bytes.to_list(blanked)))
   assert_eq(int.parse_radix(bytes.to_string_lossy(bytes.slice(head, 136, 147)), 8)!, 1700000000)
 }
 

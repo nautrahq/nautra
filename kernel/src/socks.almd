@@ -73,41 +73,41 @@ fn blank_name(family: Int) -> Bytes = match family {
 }
 
 fn netlink_name() -> Bytes = {
-  var b = bytes.zeros(12)
-  bytes.put_u16_le(b, 0, 16)
-  b
+  var b = bytes.buf(12)
+  bytes.put_int(b, 0, 16, U16Le)
+  bytes.freeze(b)
 }
 
 fn inet(ip: Int, port: Int) -> Bytes = {
-  var b = bytes.zeros(16)
-  bytes.put_u16_le(b, 0, 2)
+  var b = bytes.buf(16)
+  bytes.put_int(b, 0, 2, U16Le)
   big(b, 2, port, 2)
   big(b, 4, ip, 4)
-  b
+  bytes.freeze(b)
 }
 
-fn big(mut b: Bytes, at: Int, v: Int, width: Int) -> Unit =
+fn big(mut b: Buf, at: Int, v: Int, width: Int) -> Unit =
   for k in 0..<width {
-    bytes.put_u8(b, at + k, int.band(int.bshr(v, (width - 1 - k) * 8), 255))
+    bytes.put_int(b, at + k, int.band(int.bshr(v, (width - 1 - k) * 8), 255), U8)
   }
 
 fn inet6(ip: Int, port: Int) -> Bytes = {
-  var b = bytes.zeros(28)
-  bytes.put_u16_le(b, 0, 10)
+  var b = bytes.buf(28)
+  bytes.put_int(b, 0, 10, U16Le)
   big(b, 2, port, 2)
-  if int.bshr(ip, 24) == 127 and ip == 2130706433 then bytes.put_u8(b, 23, 1)
+  if int.bshr(ip, 24) == 127 and ip == 2130706433 then bytes.put_int(b, 23, 1, U8)
   else if ip != 0 then {
-    bytes.put_u16_le(b, 18, 65535)
+    bytes.put_int(b, 18, 65535, U16Le)
     big(b, 20, ip, 4)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn port_of(a: Bytes) -> Int = bits.byte(a, 2) * 256 + bits.byte(a, 3)
 
 fn four(a: Bytes, at: Int) -> Int = ((bits.byte(a, at) * 256 + bits.byte(a, at + 1)) * 256 + bits.byte(a, at + 2)) * 256 + bits.byte(a, at + 3)
 
-fn ip_of(a: Bytes) -> Int = match bytes.get_u16_le(a, 0) ?? 0 {
+fn ip_of(a: Bytes) -> Int = match bytes.try_get_int(a, 0, U16Le) ?? 0 {
   2 => four(a, 4),
   10 => if bits.byte(a, 18) == 255 and bits.byte(a, 19) == 255 then four(a, 20) else if four(a, 8) == 0 and four(a, 12) == 0 and four(a, 16) == 0 and four(a, 20) == 0 then 0 else if four(a, 8) == 0 and four(a, 12) == 0 and four(a, 16) == 0 and four(a, 20) == 1 then 2130706433 else -1,
   _ => -1,
@@ -115,7 +115,7 @@ fn ip_of(a: Bytes) -> Int = match bytes.get_u16_le(a, 0) ?? 0 {
 
 // An address as the audit record shows it: dotted for IPv4 and an IPv4
 // address mapped into IPv6, eight groups of hexadecimal for other IPv6.
-fn shown(a: Bytes) -> String = match bytes.get_u16_le(a, 0) ?? 0 {
+fn shown(a: Bytes) -> String = match bytes.try_get_int(a, 0, U16Le) ?? 0 {
   2 => dotted(four(a, 4)),
   10 => if ip_of(a) > 0 then dotted(ip_of(a)) else (0..<8) |> list.map((k) => int.to_hex(bits.byte(a, 8 + 2 * k) * 256 + bits.byte(a, 9 + 2 * k))) |> list.join(":"),
   _ => "",
@@ -127,7 +127,7 @@ fn here(ip: Int) -> Bool = ip == 0 or int.bshr(ip, 24) == 127 or ip == own()
 
 fn own() -> Int = 167772687
 
-fn six(a: Bytes) -> Bool = bytes.get_u16_le(a, 0) == some(10) and not (bits.byte(a, 18) == 255 and bits.byte(a, 19) == 255)
+fn six(a: Bytes) -> Bool = bytes.try_get_int(a, 0, U16Le) == some(10) and not (bits.byte(a, 18) == 255 and bits.byte(a, 19) == 255)
 
 fn covers(id: Int, to_six: Bool, ip: Int) -> Int = {
   let s = get(id)
@@ -172,16 +172,16 @@ fn seen(family: Int, from: Bytes, port: Int) -> Bytes = {
 }
 
 fn mapped(ip: Int, port: Int) -> Bytes = {
-  var b = inet6(0, port)
-  bytes.put_u16_le(b, 18, 65535)
+  var b = bytes.thaw(inet6(0, port))
+  bytes.put_int(b, 18, 65535, U16Le)
   big(b, 20, ip, 4)
-  b
+  bytes.freeze(b)
 }
 
 fn ported(address: Bytes, port: Int) -> Bytes = {
-  var b = bytes.slice(address, 0, if bytes.get_u16_le(address, 0) == some(10) then 28 else 16)
+  var b = bytes.thaw(bytes.slice(address, 0, if bytes.try_get_int(address, 0, U16Le) == some(10) then 28 else 16))
   big(b, 2, port, 2)
-  b
+  bytes.freeze(b)
 }
 
 fn hears(id: Int) -> Unit = {
@@ -204,7 +204,7 @@ fn free_port(s: Sock) -> Int = {
 
 fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
   let s = get(id)
-  let family = bytes.get_u16_le(address, 0) ?? 0
+  let family = bytes.try_get_int(address, 0, U16Le) ?? 0
   if s.family == 16 then 0
   else if s.key != "" then -22
   else if s.family == 1 then {
@@ -290,7 +290,7 @@ fn accept(id: Int) -> Int = {
 
 fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
   let s = get(id)
-  let family = bytes.get_u16_le(address, 0) ?? 0
+  let family = bytes.try_get_int(address, 0, U16Le) ?? 0
   if s.family == 16 then 0
   else if s.kind == 2 then {
     if family == 0 then SOCKS[id] = { ...s, peer: bytes.new(), other: 0, stage: if s.key == "" then fresh() else bound() }
@@ -357,7 +357,7 @@ fn stream(s: Sock) -> Bool = s.kind == 1 or s.kind == 5
 
 fn waiting(s: Sock) -> Int = bytes.len(s.buf) - s.head
 
-fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, fds: List[Int]) -> Int = {
+fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, fds: List[Int]) -> Int = {
   let s = get(id)
   if s.family == 16 then {
     let answered = netlink.answer(user.span(m, at, at + count))
@@ -392,10 +392,10 @@ fn send(id: Int, m: Bytes, at: Int, count: Int, dest: Bytes, path_key: String, f
       if room <= 0 then -11
       else {
         let n = int.min(room, count)
-        var kept = if o.head > 0 then bytes.slice(o.buf, o.head, bytes.len(o.buf)) else o.buf
+        var kept = bytes.thaw(if o.head > 0 then bytes.slice(o.buf, o.head, bytes.len(o.buf)) else o.buf)
         SOCKS[s.other] = { ...o, buf: bytes.new(), head: 0, fds: if fds == [] then o.fds else o.fds + [fds] }
         bytes.append_bytes(kept, user.span(m, at, at + n))
-        SOCKS[s.other] = { ...get(s.other), buf: kept }
+        SOCKS[s.other] = { ...get(s.other), buf: bytes.to_bytes(kept) }
         state.came(object(s.other))
         n
       }
@@ -460,7 +460,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, fds: L
 
 fn nothing_got(n: Int) -> Got = { count: n, from: bytes.new(), fds: [], size: 0 }
 
-fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
+fn recv(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
   let s = get(id)
   if s.trouble != 0 then {
     SOCKS[id] = { ...s, trouble: 0 }
@@ -494,7 +494,7 @@ fn recv(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
   else nothing_got(-11)
 }
 
-fn from_buffer(id: Int, mut m: Bytes, at: Int, count: Int, peek: Bool) -> Got = {
+fn from_buffer(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
   let s = get(id)
   let n = int.min(count, waiting(s))
   user.copy_in(m, at, s.buf, s.head, n)

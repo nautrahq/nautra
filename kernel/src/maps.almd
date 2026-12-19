@@ -18,7 +18,7 @@ fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + h
 fn held_of(s: state.Space) -> Int =
   list.fold(room.rest(s.gaps + s.clean, base_of(s), s.top), 0, (acc, (lo, hi)) => acc + hi - lo)
 
-fn grow(mut m: Bytes, want: Int) -> Int = {
+fn grow(mut m: Buf, want: Int) -> Int = {
   let at = state.us().space
   let s = state.space(at)
   if want < s.floor or want > s.stack - 65536 or not allowed(s, want - s.brk) then s.brk
@@ -29,14 +29,14 @@ fn grow(mut m: Bytes, want: Int) -> Int = {
   }
 }
 
-fn stored(m: Bytes, r: state.Region) -> Unit =
+fn stored(m: Span, r: state.Region) -> Unit =
   if r.writes then {
     let ino = inode_of(r.object)
     if ino == 0 then {
-      var b = state.take_shared(r.object)
+      var b = bytes.thaw(state.take_shared(r.object))
       let n = int.min(r.size, bytes.len(b) - r.off)
       if n > 0 then user.copy_out(b, r.off, m, r.at, n)
-      state.put_shared(r.object, b)
+      state.put_shared(r.object, bytes.to_bytes(b))
     }
     else if nodes.has(ino) then {
       let n = int.min(r.size, nodes.get(ino).size - r.off)
@@ -50,7 +50,7 @@ fn stored(m: Bytes, r: state.Region) -> Unit =
     }
   }
 
-fn loaded(mut m: Bytes, r: state.Region) -> Unit = {
+fn loaded(mut m: Buf, r: state.Region) -> Unit = {
   let ino = inode_of(r.object)
   if ino == 0 then {
     let b = state.shared(r.object)
@@ -62,7 +62,7 @@ fn loaded(mut m: Bytes, r: state.Region) -> Unit = {
   }
 }
 
-fn left(m: Bytes, s: Int) -> Unit =
+fn left(m: Span, s: Int) -> Unit =
   for r in state.space(s).regions {
     if state.users(r.object) > 1 then {
       stored(m, r)
@@ -70,7 +70,7 @@ fn left(m: Bytes, s: Int) -> Unit =
     }
   }
 
-fn entered(mut m: Bytes, s: Int) -> Unit =
+fn entered(mut m: Buf, s: Int) -> Unit =
   for r in state.space(s).regions {
     if state.newer(r.object, s) then {
       loaded(m, r)
@@ -78,19 +78,19 @@ fn entered(mut m: Bytes, s: Int) -> Unit =
     }
   }
 
-fn flushed(m: Bytes, s: Int, ino: Int) -> Unit =
+fn flushed(m: Span, s: Int, ino: Int) -> Unit =
   for r in state.space(s).regions {
     if r.object == file_object(ino) then stored(m, r)
   }
 
-fn flushed_all(m: Bytes) -> Unit = {
+fn flushed_all(m: Span) -> Unit = {
   for r in state.ours().regions {
     if inode_of(r.object) != 0 then stored(m, r)
   }
   let _ = nodes.take_turned()
 }
 
-fn refreshed(mut m: Bytes) -> Unit = {
+fn refreshed(mut m: Buf) -> Unit = {
   let s = state.us().space
   for ino in nodes.take_turned() {
     for r in state.space(s).regions {
@@ -109,7 +109,7 @@ fn dropped(r: state.Region) -> Unit = {
   }
 }
 
-fn cut(m: Bytes, s: Int, from: Int, to: Int) -> Unit = {
+fn cut(m: Span, s: Int, from: Int, to: Int) -> Unit = {
   let had = state.space(s).regions
   if list.any(had, (r) => r.at < to and from < r.at + r.size) then {
     let kept = had |> list.flat_map((r) => if r.at >= to or from >= r.at + r.size then [r] else {
@@ -129,7 +129,7 @@ fn cut(m: Bytes, s: Int, from: Int, to: Int) -> Unit = {
   }
 }
 
-fn emptied(m: Bytes, s: Int) -> Unit = cut(m, s, 0, 1099511627776)
+fn emptied(m: Span, s: Int) -> Unit = cut(m, s, 0, 1099511627776)
 
 fn copied(to: Int) -> Unit =
   for r in state.space(to).regions {
@@ -143,32 +143,32 @@ fn used(s: state.Space) -> List[(Int, Int)] = {
   [(4096, user.page(s.brk))] + (list.zip(begins, ends) |> list.flat_map(((lo, hi)) => room.rest(s.clean, lo, hi)))
 }
 
-fn wiped(mut m: Bytes, s: state.Space) -> Unit = {
+fn wiped(mut m: Buf, s: state.Space) -> Unit = {
   user.clear(m, 4096, user.page(s.peak))
   for (lo, hi) in room.rest(s.clean, s.stack, s.high) {
     user.clear(m, lo, hi)
   }
 }
 
-fn copied_into(mut to: Bytes, m: Bytes, s: state.Space) -> Unit =
+fn copied_into(mut to: Buf, m: Span, s: state.Space) -> Unit =
   for (lo, hi) in used(s) {
     user.copy_out(to, lo, m, lo, hi - lo)
   }
 
-fn widened(mut m: Bytes, s: state.Space, need: Int) -> Bool =
+fn widened(mut m: Buf, s: state.Space, need: Int) -> Bool =
   if need <= bytes.len(m) then true
   else if need > reach() or not pool.can(pool.rounded(need)) then false
   else {
-    var wide = pool.blank(pool.enough(bytes.len(m), need, reach()))
+    var wide = bytes.thaw(pool.blank(pool.enough(bytes.len(m), need, reach())))
     copied_into(wide, m, s)
-    var old = m
+    var old = bytes.thaw(bytes.to_bytes(m))
     m = wide
     wiped(old, s)
-    pool.spare(old)
+    pool.spare(bytes.to_bytes(old))
     true
   }
 
-fn emptied_at(mut m: Bytes, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
+fn emptied_at(mut m: Buf, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
   let s = state.space(space)
   if at >= base_of(s) then {
     for (lo, hi) in room.rest(s.clean, at, int.min(at + size, s.high)) {
@@ -183,7 +183,7 @@ fn emptied_at(mut m: Bytes, space: Int, at: Int, size: Int, reserved: Bool) -> U
   }
 }
 
-fn opened(mut m: Bytes, at: Int, len: Int) -> Int = {
+fn opened(mut m: Buf, at: Int, len: Int) -> Int = {
   let space = state.us().space
   let s = state.space(space)
   let left = room.without(s.clean, at, at + user.page(len))
@@ -210,7 +210,7 @@ fn runs(from: Int, to: Int) -> Unit = {
   if shared then state.put_code(s, jit.fresh(state.new_code(), c.hot))
 }
 
-fn unmap(m: Bytes, at: Int, len: Int) -> Int =
+fn unmap(m: Span, at: Int, len: Int) -> Int =
   if at < 0 or int.band(at, 4095) != 0 or len <= 0 then -22
   else {
     let s = state.us().space
@@ -223,7 +223,7 @@ fn unmap(m: Bytes, at: Int, len: Int) -> Int =
     0
   }
 
-fn given_up(m: Bytes, space: Int, at: Int, to: Int) -> Unit = {
+fn given_up(m: Span, space: Int, at: Int, to: Int) -> Unit = {
   let s = state.space(space)
   var clean = s.clean
   for (lo, hi) in room.rest(s.clean, int.max(at, base_of(s)), int.min(to, int.min(s.high, bytes.len(m)))) {
@@ -234,7 +234,7 @@ fn given_up(m: Bytes, space: Int, at: Int, to: Int) -> Unit = {
   if clean != s.clean then state.put_space(space, { ...state.space(space), clean: clean })
 }
 
-fn carried(mut m: Bytes, from: Int, to: Int, size: Int) -> Unit = {
+fn carried(mut m: Buf, from: Int, to: Int, size: Int) -> Unit = {
   var at = 0
   while at < size {
     let n = int.min(65536, size - at)
@@ -249,7 +249,7 @@ fn placed(s: state.Space, want: Int, size: Int, fixed: Bool) -> Option[(Int, roo
   else if want < base_of(s) then some((want, state.room_of(s)))
   else some((want, room.claim(state.room_of(s), want, want + size)))
 
-fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: Int, off: Int) -> Int = {
+fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int, off: Int) -> Int = {
   let size = user.page(len)
   let fixed = int.band(flags, 1048592) != 0
   let anonymous = int.band(flags, 32) != 0
@@ -292,7 +292,7 @@ fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: In
   }
 }
 
-fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int) -> Int = {
+fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int) -> Int = {
   let want = user.page(new_size)
   let had = user.page(old_size)
   let at = state.us().space
@@ -341,7 +341,7 @@ fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: I
   }
 }
 
-fn advised(mut m: Bytes, at: Int, len: Int, advice: Int) -> Int =
+fn advised(mut m: Buf, at: Int, len: Int, advice: Int) -> Int =
   if int.band(at, 4095) != 0 or len < 0 then -22
   else if advice == 4 and len > 0 and at >= 4096 and at + len <= bytes.len(m) then {
     let s = state.us().space
@@ -359,7 +359,7 @@ fn advised(mut m: Bytes, at: Int, len: Int, advice: Int) -> Int =
   }
   else 0
 
-fn synced(m: Bytes, at: Int, len: Int) -> Int = {
+fn synced(m: Span, at: Int, len: Int) -> Int = {
   for r in state.space(state.us().space).regions {
     if r.at < at + user.page(len) and at < r.at + r.size then stored(m, r)
   }

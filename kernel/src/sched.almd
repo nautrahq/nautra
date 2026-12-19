@@ -145,7 +145,7 @@ fn let_parent_go() -> Unit = {
   }
 }
 
-fn leave_space(m: Bytes) -> Bool = {
+fn leave_space(m: Span) -> Bool = {
   let s = state.us().space
   let v = state.space(s)
   if v.users > 1 then {
@@ -159,7 +159,7 @@ fn leave_space(m: Bytes) -> Bool = {
   }
 }
 
-effect fn end_process(m: Bytes, status: Int) -> Bool = {
+effect fn end_process(m: Span, status: Int) -> Bool = {
   let me = state.pid()
   for t in state.threads_of(me) {
     state.drop_thread(t)
@@ -199,7 +199,7 @@ fn futex_wake(key: Int, most: Int, bits: Int) -> Int = {
 
 fn all_bits() -> Int = 4294967295
 
-fn futex(mut m: Bytes, mut regs: Bytes, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int) -> Int = {
+fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int) -> Int = {
   let op = int.band(a1, 127)
   let val = int.band(a2, 4294967295)
   if int.band(a0, 3) != 0 then -22
@@ -216,7 +216,7 @@ fn futex(mut m: Bytes, mut regs: Bytes, a0: Int, a1: Int, a2: Int, a3: Int, a4: 
         else if ns >= 0 and until <= state.mono() then -110
         else {
           cpu.set_x(regs, 0, 0)
-          state.put_thread({ ...state.holding(state.me(), regs), futex: maps.place_of(a0), bits: bits, done: a0, deadline: until, state: state.waiting(), inside: 98 })
+          state.put_thread({ ...state.holding(state.me(), bytes.to_bytes(regs)), futex: maps.place_of(a0), bits: bits, done: a0, deadline: until, state: state.waiting(), inside: 98 })
           state.blocked()
         }
       },
@@ -314,13 +314,13 @@ fn kill_thread(group: Int, id: Int, sig: Int, what: state.Info) -> Int = {
   }
 }
 
-fn copy_of(m: Bytes, s: state.Space) -> Bytes = {
-  var new = pool.blank(int.min(bytes.len(m), pool.rounded(s.top) + 1048576))
+fn copy_of(m: Span, s: state.Space) -> Bytes = {
+  var new = bytes.thaw(pool.blank(int.min(bytes.len(m), pool.rounded(s.top) + 1048576)))
   maps.copied_into(new, m, s)
-  new
+  bytes.freeze(new)
 }
 
-fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls: Int, child_at: Int) -> Int = {
+fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: Int, child_at: Int) -> Int = {
   let t = state.me()
   let p = state.us()
   let s0 = state.space(p.space)
@@ -332,10 +332,10 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
   else if not thread and not shares and not pool.can(pool.rounded(s0.top) + 1048576) then -12
   else {
     let id = state.new_pid()
-    var child = bytes.slice(regs, 0, cpu.size())
+    var child = bytes.thaw(bytes.slice(regs, 0, cpu.size()))
     cpu.set_x(child, 0, 0)
     if stack != 0 then cpu.set_xs(child, 31, stack)
-    if int.band(flags, 524288) != 0 then bytes.put_i64_le(child, cpu.at_tls(), tls)
+    if int.band(flags, 524288) != 0 then bytes.put_int(child, cpu.at_tls(), tls, I64Le)
     if int.band(flags, 1048576) != 0 then {
       let _ = user.give_word(m, parent_at, id)
     }
@@ -343,7 +343,7 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
       if int.band(flags, 16777216) != 0 then {
         let _ = user.give_word(m, child_at, id)
       }
-      state.put_thread({ ...state.no_thread(), tid: id, pid: p.pid, regs: child, mask: t.mask, state: state.running(), clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
+      state.put_thread({ ...state.no_thread(), tid: id, pid: p.pid, regs: bytes.to_bytes(child), mask: t.mask, state: state.running(), clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
     } else {
       let s = state.space(p.space)
       let space = if shares then p.space else state.new_id()
@@ -356,11 +356,11 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
         for r in s.regions {
           maps.stored(m, r)
         }
-        var copy = copy_of(m, s)
+        var copy = bytes.thaw(copy_of(m, s))
         if int.band(flags, 16777216) != 0 then {
           let _ = user.give_word(copy, child_at, id)
         }
-        store(space, copy)
+        store(space, bytes.to_bytes(copy))
         state.put_space(space, { ...s, users: 1 })
         state.share_code(p.space, space)
         maps.copied(space)
@@ -368,7 +368,7 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
       nodes.hold(p.cwd)
       state.put_proc({ ...p, pid: id, ppid: if int.band(flags, 32768) != 0 then p.ppid else p.pid, space: space, pending: 0, lender: if vfork then t.tid else 0, born: state.mono(), spent: 0, told: false, low: 0, high: 0 })
       files.share_all(p.pid, id)
-      state.put_thread({ ...state.no_thread(), tid: id, pid: id, regs: child, mask: t.mask, state: state.running(), alt: if shares and not vfork then 0 else t.alt, alt_size: t.alt_size, clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
+      state.put_thread({ ...state.no_thread(), tid: id, pid: id, regs: bytes.to_bytes(child), mask: t.mask, state: state.running(), alt: if shares and not vfork then 0 else t.alt, alt_size: t.alt_size, clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
       if vfork then state.put_thread({ ...state.me(), state: state.lent() })
     }
     id
@@ -376,17 +376,17 @@ fn clone(mut m: Bytes, regs: Bytes, flags: Int, stack: Int, parent_at: Int, tls:
 }
 
 fn joined(all: List[Bytes]) -> Bytes = {
-  var b = bytes.zeros(0)
+  var b = bytes.buf(0)
   for a in all {
     bytes.append_bytes(b, a)
     bytes.push(b, 0)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn short_name(path: String) -> String = string.slice(vfs.base(path), 0, int.min(string.len(vfs.base(path)), 15))
 
-fn begun(mut m: Bytes, mut regs: Bytes, ex: kernel.Exec, shown: String, seed: Bytes, code: Int, heat: Int) -> String = {
+fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes, code: Int, heat: Int) -> String = {
   let n = nodes.get(ex.ino)
   let p0 = state.us()
   let user_id = if int.band(n.mode, 2048) != 0 then n.uid else p0.euid
@@ -445,7 +445,7 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> 
   }
 }
 
-fn wait_four(mut m: Bytes, want: Int, status_at: Int, options: Int, usage_at: Int) -> Int = {
+fn wait_four(mut m: Buf, want: Int, status_at: Int, options: Int, usage_at: Int) -> Int = {
   if status_at != 0 and not user.fits(m, status_at, 4) then -14
   else {
     let e = reaped(user.signed(want), true, int.band(options, 2) != 0, int.band(options, 8) != 0, false)
@@ -462,7 +462,7 @@ fn wait_four(mut m: Bytes, want: Int, status_at: Int, options: Int, usage_at: In
   }
 }
 
-fn wait_id(mut m: Bytes, kind: Int, id: Int, at: Int, options: Int) -> Int = {
+fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
   let want = match kind {
     0 => -1,
     1 => id,
@@ -485,7 +485,7 @@ fn wait_id(mut m: Bytes, kind: Int, id: Int, at: Int, options: Int) -> Int = {
   }
 }
 
-fn timed_signal(mut m: Bytes, set: Int, info_at: Int, timeout: Int) -> Int =
+fn timed_signal(mut m: Buf, set: Int, info_at: Int, timeout: Int) -> Int =
   if not user.fits(m, set, 8) then -14
   else {
     let wanted = user.long(m, set)
@@ -512,21 +512,21 @@ fn timed_signal(mut m: Bytes, set: Int, info_at: Int, timeout: Int) -> Int =
   }
 
 fn signal_info(sig: Int, what: state.Info) -> Bytes = {
-  var b = bytes.zeros(128)
-  bytes.put_u32_le(b, 0, sig)
-  bytes.put_u32_le(b, 8, int.band(what.code, 4294967295))
-  if list.contains([4, 5, 7, 8, 11], sig) and what.code > 0 and what.code < 128 then bytes.put_i64_le(b, 16, what.value)
+  var b = bytes.buf(128)
+  bytes.put_int(b, 0, sig, U32Le)
+  bytes.put_int(b, 8, int.band(what.code, 4294967295), U32Le)
+  if list.contains([4, 5, 7, 8, 11], sig) and what.code > 0 and what.code < 128 then bytes.put_int(b, 16, what.value, I64Le)
   else {
-    bytes.put_u32_le(b, 16, what.pid)
-    bytes.put_u32_le(b, 20, what.uid)
-    bytes.put_i64_le(b, 24, what.value)
+    bytes.put_int(b, 16, what.pid, U32Le)
+    bytes.put_int(b, 20, what.uid, U32Le)
+    bytes.put_int(b, 24, what.value, I64Le)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn frame_size() -> Int = 4720
 
-fn framed(mut m: Bytes, mut regs: Bytes, sig: Int, a: state.Action, what: state.Info, saved_mask: Int) -> Bool = {
+fn framed(mut m: Buf, mut regs: Buf, sig: Int, a: state.Action, what: state.Info, saved_mask: Int) -> Bool = {
   let t = state.me()
   let sp = cpu.xs(regs, 31)
   let inside = t.alt != 0 and sp > t.alt and sp <= t.alt + t.alt_size
@@ -534,24 +534,24 @@ fn framed(mut m: Bytes, mut regs: Bytes, sig: Int, a: state.Action, what: state.
   let at = int.band(from - frame_size(), int.bnot(15))
   if not user.fits(m, at, frame_size()) then false
   else {
-    var f = bytes.zeros(frame_size())
+    var f = bytes.buf(frame_size())
     bytes.copy_from(f, signal_info(sig, what), 0, 0, 128)
-    bytes.put_i64_le(f, 144, t.alt)
-    bytes.put_u32_le(f, 152, if t.alt == 0 then 2 else if inside then 1 else 0)
-    bytes.put_i64_le(f, 160, t.alt_size)
-    bytes.put_i64_le(f, 168, saved_mask)
-    bytes.put_i64_le(f, 304, if sig == 11 or sig == 7 then what.value else 0)
+    bytes.put_int(f, 144, t.alt, I64Le)
+    bytes.put_int(f, 152, if t.alt == 0 then 2 else if inside then 1 else 0, U32Le)
+    bytes.put_int(f, 160, t.alt_size, I64Le)
+    bytes.put_int(f, 168, saved_mask, I64Le)
+    bytes.put_int(f, 304, if sig == 11 or sig == 7 then what.value else 0, I64Le)
     bytes.copy_from(f, regs, 312, 0, 248)
-    bytes.put_i64_le(f, 560, sp)
-    bytes.put_i64_le(f, 568, cpu.pc(regs))
-    bytes.put_i64_le(f, 576, int.bshl(cpu.flags(regs), 28))
-    bytes.put_u32_le(f, 592, 1179680769)
-    bytes.put_u32_le(f, 596, 528)
-    bytes.put_u32_le(f, 600, int.band(cpu.word(regs, cpu.at_fpsr()), 4294967295))
-    bytes.put_u32_le(f, 604, int.band(cpu.word(regs, cpu.at_fpcr()), 4294967295))
+    bytes.put_int(f, 560, sp, I64Le)
+    bytes.put_int(f, 568, cpu.pc(regs), I64Le)
+    bytes.put_int(f, 576, int.bshl(cpu.flags(regs), 28), I64Le)
+    bytes.put_int(f, 592, 1179680769, U32Le)
+    bytes.put_int(f, 596, 528, U32Le)
+    bytes.put_int(f, 600, int.band(cpu.word(regs, cpu.at_fpsr()), 4294967295), U32Le)
+    bytes.put_int(f, 604, int.band(cpu.word(regs, cpu.at_fpcr()), 4294967295), U32Le)
     bytes.copy_from(f, regs, 608, cpu.at_v(), 512)
-    bytes.put_i64_le(f, 4696, cpu.x(regs, 29))
-    bytes.put_i64_le(f, 4704, cpu.x(regs, 30))
+    bytes.put_int(f, 4696, cpu.x(regs, 29), I64Le)
+    bytes.put_int(f, 4704, cpu.x(regs, 30), I64Le)
     user.copy_in(m, at, f, 0, frame_size())
     cpu.set_x(regs, 0, sig)
     cpu.set_x(regs, 1, at)
@@ -564,22 +564,22 @@ fn framed(mut m: Bytes, mut regs: Bytes, sig: Int, a: state.Action, what: state.
   }
 }
 
-fn unframed(m: Bytes, mut regs: Bytes) -> Bool = {
+fn unframed(m: Span, mut regs: Buf) -> Bool = {
   let at = cpu.xs(regs, 31)
   match user.take(m, at, frame_size()) {
     none => false,
     some(f) => {
       bytes.copy_from(regs, f, 0, 312, 248)
-      cpu.set_xs(regs, 31, bytes.get_i64_le(f, 560) ?? 0)
-      cpu.set_pc(regs, bytes.get_i64_le(f, 568) ?? 0)
-      cpu.set_flags(regs, int.band(int.bshr(bytes.get_i64_le(f, 576) ?? 0, 28), 15))
-      if bytes.get_u32_le(f, 592) == some(1179680769) then {
-        cpu.put(regs, cpu.at_fpsr(), bytes.get_u32_le(f, 600) ?? 0)
-        cpu.put(regs, cpu.at_fpcr(), bytes.get_u32_le(f, 604) ?? 0)
+      cpu.set_xs(regs, 31, bytes.try_get_int(f, 560, I64Le) ?? 0)
+      cpu.set_pc(regs, bytes.try_get_int(f, 568, I64Le) ?? 0)
+      cpu.set_flags(regs, int.band(int.bshr(bytes.try_get_int(f, 576, I64Le) ?? 0, 28), 15))
+      if bytes.try_get_int(f, 592, U32Le) == some(1179680769) then {
+        cpu.put(regs, cpu.at_fpsr(), bytes.try_get_int(f, 600, U32Le) ?? 0)
+        cpu.put(regs, cpu.at_fpcr(), bytes.try_get_int(f, 604, U32Le) ?? 0)
         bytes.copy_from(regs, f, cpu.at_v(), 608, 512)
       }
       let t = state.me()
-      state.put_thread({ ...t, mask: int.band(bytes.get_i64_le(f, 168) ?? 0, kernel.unmaskable()), alt: if int.band(bytes.get_u32_le(f, 152) ?? 0, 2) != 0 then 0 else bytes.get_i64_le(f, 144) ?? 0, alt_size: bytes.get_i64_le(f, 160) ?? 0 })
+      state.put_thread({ ...t, mask: int.band(bytes.try_get_int(f, 168, I64Le) ?? 0, kernel.unmaskable()), alt: if int.band(bytes.try_get_int(f, 152, U32Le) ?? 0, 2) != 0 then 0 else bytes.try_get_int(f, 144, I64Le) ?? 0, alt_size: bytes.try_get_int(f, 160, I64Le) ?? 0 })
       true
     },
   }
@@ -587,7 +587,7 @@ fn unframed(m: Bytes, mut regs: Bytes) -> Bool = {
 
 fn always_interrupted(nr: Int) -> Bool = list.contains([72, 73, 22, 441, 101, 115, 133, 137, 98, 27], nr)
 
-fn interrupted(mut m: Bytes, mut regs: Bytes, restarts: Bool) -> Unit = {
+fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
   let t = state.me()
   if t.state == state.waiting() then {
     if t.futex != 0 then {
@@ -629,7 +629,7 @@ fn taken(sig: Int) -> state.Info = {
   what
 }
 
-effect fn signalled(mut m: Bytes, mut regs: Bytes, sig: Int) -> Int = {
+effect fn signalled(mut m: Buf, mut regs: Buf, sig: Int) -> Int = {
   let what = taken(sig)
   let p = state.us()
   let t = state.me()
@@ -666,17 +666,17 @@ effect fn signalled(mut m: Bytes, mut regs: Bytes, sig: Int) -> Int = {
   }
 }
 
-fn settled(mut regs: Bytes, r: Int, nr: Int) -> Unit = {
+fn settled(mut regs: Buf, r: Int, nr: Int) -> Unit = {
   let t = state.me()
   if t.tid != 0 then {
     if r == state.blocked() then {
       if t.futex == 0 then {
         cpu.set_pc(regs, cpu.pc(regs) - 4)
-        state.put_thread({ ...state.holding(t, regs), state: state.waiting(), seen: state.clock(), inside: nr })
+        state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), state: state.waiting(), seen: state.clock(), inside: nr })
       }
     } else {
       cpu.set_x(regs, 0, r)
-      state.put_thread({ ...state.holding(t, regs), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
+      state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
     }
   }
 }
@@ -700,13 +700,13 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
       _ => "${f.path}: cannot be started (${e})",
     }),
     ok(ex) => {
-      var m = pool.blank(int.min(START * 4, f.memory))
-      var regs = cpu.fresh()
+      var m = bytes.thaw(pool.blank(int.min(START * 4, f.memory)))
+      var regs = bytes.thaw(cpu.fresh())
       let code = if translating()! then state.new_code() else 0
       let heat = threshold()!
       let wrong = begun(m, regs, ex, vfs.located(f.cwd, ex.binary, 0), random.bytes(16), code, heat)
-      store(1, m)
-      if wrong != "" then err(wrong) else ok(regs)
+      store(1, bytes.to_bytes(m))
+      if wrong != "" then err(wrong) else ok(bytes.freeze(regs))
     },
   }
 }
@@ -746,8 +746,8 @@ effect fn resumed() -> Int = {
   going(state.me().regs, "")!
 }
 
-effect fn kept(m: Bytes, regs: Bytes, to: String) -> Int = {
-  state.put_thread(state.holding(state.me(), regs))
+effect fn kept(m: Bytes, regs: Span, to: String) -> Int = {
+  state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
   let why = keep.cannot()
   if why != "" then {
     say(why)!
@@ -775,9 +775,9 @@ effect fn report() -> Unit = {
 
 effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   var held = state.us().space
-  var m = bytes.new()
-  m = stored(held)
-  var regs = first_regs
+  var m = bytes.new_buf()
+  m = bytes.thaw(stored(held))
+  var regs = bytes.thaw(first_regs)
   var left = slice()
   var result: Option[Int] = none
   var turns = 0
@@ -786,7 +786,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   let counting = env.get("NAUTRA_KERNEL_STATS") != none
   let turning = translating()!
   let heat = threshold()!
-  state.put_thread(state.holding(state.me(), regs))
+  state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
   while result == none {
     clock()!
     alarm_due()
@@ -817,29 +817,29 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if not stays then left = slice()
       if next != cur or t0.tid == 0 then {
         state.become(next)
-        regs = state.me().regs
+        regs = bytes.thaw(state.me().regs)
       }
       let space = state.us().space
       if space != held then {
         if state.space(held).users > 0 then {
           maps.left(m, held)
-          store(held, m)
+          store(held, bytes.to_bytes(m))
         }
-        m = bytes.new()
-        m = stored(space)
+        m = bytes.new_buf()
+        m = bytes.thaw(stored(space))
         held = space
         maps.entered(m, held)
       }
       let t = state.me()
       if t.state == state.waiting() and t.futex != 0 and due(t) and deliverable(t) == 0 then {
         cpu.set_x(regs, 0, -110)
-        state.put_thread({ ...state.holding(t, regs), futex: 0, done: 0, deadline: 0, state: state.running() })
+        state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), futex: 0, done: 0, deadline: 0, state: state.running() })
       }
       var died = 0
       var sig = deliverable(state.me())
       while sig != 0 and died == 0 {
         died = signalled(m, regs, sig)!
-        state.put_thread(state.holding(state.me(), regs))
+        state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
         sig = if died == 0 and state.us().state != state.stopped() then deliverable(state.me()) else 0
       }
       let now = state.me()
@@ -848,8 +848,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         let was = state.space(held)
         if end_process(m, died)! then {
           maps.wiped(m, was)
-          pool.spare(m)
-          m = bytes.new()
+          pool.spare(bytes.to_bytes(m))
+          m = bytes.new_buf()
         }
         if one then result = some(128 + int.band(died, 127))
         held = if bytes.len(m) == 0 then 0 else held
@@ -878,7 +878,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           let who = state.tid()
           if keep_to != "" and (nr == 63 or nr == 65) and state.file(a0).kind == state.stdin_kind() then {
             cpu.set_pc(regs, cpu.pc(regs) - 4)
-            result = some(kept(m, regs, keep_to) ?? 1)
+            result = some(kept(bytes.to_bytes(m), regs, keep_to) ?? 1)
           }
           else if not kernel.handled_by_scheduler(nr) then {
             let mapping = nodes.any_mapped()
@@ -914,15 +914,15 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let was = state.space(held)
             if end_process(m, int.bshl(int.band(a0, 255), 8))! then {
               maps.wiped(m, was)
-              pool.spare(m)
-              m = bytes.new()
+              pool.spare(bytes.to_bytes(m))
+              m = bytes.new_buf()
               held = 0
             }
             if one then result = some(int.band(a0, 255))
           }
           else if nr == 139 then {
             if not unframed(m, regs) then state.raise_on(who, 11, { code: 1, pid: 0, uid: 0, value: cpu.xs(regs, 31) })
-            state.put_thread(state.holding(state.me(), regs))
+            state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
           }
           else if nr == 221 or nr == 281 then {
             let made = if nr == 221 then kernel.prepared(m, -100, a0, a1, a2, 0) else kernel.prepared(m, a0, a1, a2, a3, a4)
@@ -949,10 +949,10 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   if v.users > 1 then {
                     state.put_space(held, { ...v, users: v.users - 1 })
                     maps.left(m, held)
-                    store(held, m)
+                    store(held, bytes.to_bytes(m))
                     held = state.new_id()
-                    m = bytes.new()
-                    m = pool.blank(int.min(START, v.size))
+                    m = bytes.new_buf()
+                    m = bytes.thaw(pool.blank(int.min(START, v.size)))
                     state.put_space(held, { ...state.no_space(), users: 1, size: v.size })
                     state.put_proc({ ...state.us(), space: held })
                   } else {
@@ -967,7 +967,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     say("${ex.path}: ${wrong}")!
                     state.raise_at(state.pid(), 9, { code: 128, pid: 0, uid: 0, value: 0 })
                   }
-                  state.put_thread(state.holding(state.me(), regs))
+                  state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
                 }
               },
             }
@@ -999,17 +999,17 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         else if why == cpu.counter_read() then {
           cpu.set_x(regs, cpu.detail(regs), state.mono())
           cpu.resume(regs)
-          state.put_thread(state.holding(state.me(), regs))
+          state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
         }
         else if why == cpu.code_written() then {
           let line = cpu.detail(regs)
           cpu.resume(regs)
-          state.put_thread(state.holding(state.me(), regs))
+          state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
           maps.touched(line, line + 64)
         }
         else if why == cpu.slice_over() then {
           cpu.resume(regs)
-          state.put_thread(state.holding(state.me(), regs))
+          state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
           left = 0
         }
         else {
@@ -1022,7 +1022,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             _ => (5, { code: 1, pid: 0, uid: 0, value: cpu.pc(regs) }),
           }
           let (number, told) = fault
-          state.put_thread(state.holding(state.me(), regs))
+          state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
           state.raise_on(state.tid(), number, told)
           if int.band(state.me().mask, state.sig_bit(number)) != 0 then state.put_thread({ ...state.me(), mask: int.band(state.me().mask, int.bnot(state.sig_bit(number))), bits: 1 })
         }

@@ -42,7 +42,7 @@ fn from(fd: Int) -> Result[Int, Int] =
     if v.kind < 0 then err(9) else if vfs.is_dir(v.ino) and (v.kind == state.dir_kind() or v.kind == state.path_kind()) then ok(v.ino) else err(20)
   }
 
-fn found(m: Bytes, fd: Int, at: Int, follow: Bool) -> Result[Int, Int] = match user.text_at(m, at, 4096) {
+fn found(m: Span, fd: Int, at: Int, follow: Bool) -> Result[Int, Int] = match user.text_at(m, at, 4096) {
   none => err(if user.fits(m, at, 1) then 36 else 14),
   some(raw) => {
     let path = bytes.to_string_lossy(raw)
@@ -54,7 +54,7 @@ fn found(m: Bytes, fd: Int, at: Int, follow: Bool) -> Result[Int, Int] = match u
   },
 }
 
-fn target(m: Bytes, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, nodes.Node), Int] = {
+fn target(m: Span, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, nodes.Node), Int] = {
   let path = if at == 0 then some("") else user.cstring(m, at)
   if int.band(flags, 4096) != 0 and path == some("") then {
     if fd == -100 then ok((state.us().cwd, vfs.node(state.us().cwd)))
@@ -67,7 +67,7 @@ fn target(m: Bytes, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, 
   }
 }
 
-fn spot(m: Bytes, fd: Int, at: Int) -> Result[vfs.Place, Int] = match user.text_at(m, at, 4096) {
+fn spot(m: Span, fd: Int, at: Int) -> Result[vfs.Place, Int] = match user.text_at(m, at, 4096) {
   none => err(if user.fits(m, at, 1) then 36 else 14),
   some(raw) => {
     let path = bytes.to_string_lossy(raw)
@@ -90,7 +90,7 @@ fn frozen(ino: Int) -> Bool = procfs.is(ino) or (vfs.mounts() |> list.any((m) =>
 
 fn owner(n: nodes.Node) -> Bool = capable() or n.uid == state.us().euid
 
-effect fn open_at(m: Bytes, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
+effect fn open_at(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
   none => if user.fits(m, at, 1) then -36 else -14,
   some(raw) => {
     let path = bytes.to_string_lossy(raw)
@@ -225,7 +225,7 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   else files.added({ ...v, flags: kept, holders: 0, at: 0 }, closing)
 }
 
-effect fn read_call(mut m: Bytes, fd: Int, buf: Int, count: Int, at: Int) -> Int = {
+effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
   if v.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, v.ino)
@@ -237,7 +237,7 @@ effect fn read_call(mut m: Bytes, fd: Int, buf: Int, count: Int, at: Int) -> Int
   }
 }
 
-effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = {
+effect fn write_all(d: Int, src: Span, at: Int, count: Int, to: Int) -> Int = {
   let v = state.desc(d)
   let waits = int.band(v.flags, state.nonblock()) == 0
   var done = state.me().done
@@ -258,24 +258,24 @@ effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = {
   answer
 }
 
-fn vector(m: Bytes, iov: Int, n: Int) -> Option[List[(Int, Int)]] =
+fn vector(m: Span, iov: Int, n: Int) -> Option[List[(Int, Int)]] =
   if n < 0 or n > 1024 or not user.fits(m, iov, n * 16) then none
   else {
     let all = list.range(0, n) |> list.map((k) => (user.long(m, iov + k * 16), user.long(m, iov + k * 16 + 8))) |> list.filter(((_, len)) => len != 0)
     if list.any(all, ((a, len)) => not user.fits(m, a, len)) then none else some(all)
   }
 
-fn gathered(m: Bytes, all: List[(Int, Int)]) -> Bytes = {
-  var b = bytes.zeros(list.fold(all, 0, (acc, (_, len)) => acc + len))
+fn gathered(m: Span, all: List[(Int, Int)]) -> Bytes = {
+  var b = bytes.buf(list.fold(all, 0, (acc, (_, len)) => acc + len))
   var at = 0
   for (a, len) in all {
     user.copy_out(b, at, m, a, len)
     at = at + len
   }
-  b
+  bytes.freeze(b)
 }
 
-fn scattered(mut m: Bytes, all: List[(Int, Int)], b: Bytes, n: Int) -> Unit = {
+fn scattered(mut m: Buf, all: List[(Int, Int)], b: Span, n: Int) -> Unit = {
   var at = 0
   for (a, len) in all {
     let run = int.min(len, n - at)
@@ -287,7 +287,7 @@ fn scattered(mut m: Bytes, all: List[(Int, Int)], b: Bytes, n: Int) -> Unit = {
   }
 }
 
-effect fn read_vector(mut m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
+effect fn read_vector(mut m: Buf, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
   none => if n < 0 or n > 1024 then -22 else -14,
   some(all) => {
     var total = 0
@@ -306,7 +306,7 @@ effect fn read_vector(mut m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int =
   },
 }
 
-effect fn write_vector(m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
+effect fn write_vector(m: Span, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
   none => if n < 0 or n > 1024 then -22 else -14,
   some(all) => match all {
     [(a, len)] => write_all(state.desc_of(fd), m, a, len, at)!,
@@ -317,7 +317,7 @@ effect fn write_vector(m: Bytes, fd: Int, iov: Int, n: Int, at: Int) -> Int = ma
   },
 }
 
-fn dents(mut m: Bytes, fd: Int, buf: Int, room: Int) -> Int = {
+fn dents(mut m: Buf, fd: Int, buf: Int, room: Int) -> Int = {
   let d = state.desc_of(fd)
   let v0 = state.desc(d)
   if v0.kind < 0 then -9
@@ -325,7 +325,7 @@ fn dents(mut m: Bytes, fd: Int, buf: Int, room: Int) -> Int = {
   else {
     let v = if v0.at == 0 then { ...v0, names: [".", ".."] + vfs.names(v0.ino) } else v0
     let total = list.len(v.names)
-    var out = bytes.zeros(0)
+    var out = bytes.buf(0)
     var at = v.at
     var full = false
     while not full and at < total {
@@ -336,11 +336,11 @@ fn dents(mut m: Bytes, fd: Int, buf: Int, room: Int) -> Int = {
       if bytes.len(out) + len > room then full = true
       else {
         if ino != 0 then {
-          var rec = bytes.zeros(len)
-          bytes.put_i64_le(rec, 0, ino)
-          bytes.put_i64_le(rec, 8, at + 1)
-          bytes.put_u16_le(rec, 16, len)
-          bytes.put_u8(rec, 18, vfs.node(ino).kind / 4096)
+          var rec = bytes.buf(len)
+          bytes.put_int(rec, 0, ino, I64Le)
+          bytes.put_int(rec, 8, at + 1, I64Le)
+          bytes.put_int(rec, 16, len, U16Le)
+          bytes.put_int(rec, 18, vfs.node(ino).kind / 4096, U8)
           bytes.copy_from(rec, raw, 19, 0, bytes.len(raw))
           bytes.append_bytes(out, rec)
         }
@@ -395,7 +395,7 @@ effect fn copy_between(input: Int, output: Int, from_at: Int, to_at: Int, count:
   }
 }
 
-fn linked_text(m: Bytes, fd: Int, at: Int) -> Result[String, Int] =
+fn linked_text(m: Span, fd: Int, at: Int) -> Result[String, Int] =
   if user.cstring(m, at) == some("") and state.file(fd).kind == state.path_kind() then ok(vfs.node(state.file(fd).ino).link)
   else match found(m, fd, at, false) {
     err(e) => err(e),
@@ -425,7 +425,7 @@ effect fn duplicate_onto(old: Int, new: Int, closing: Bool) -> Int =
 
 fn overlaps(a: state.Lock, b: state.Lock) -> Bool = a.from < b.to and b.from < a.to
 
-fn range_lock(mut m: Bytes, fd: Int, at: Int, command: Int) -> Int = {
+fn range_lock(mut m: Buf, fd: Int, at: Int, command: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if not user.fits(m, at, 32) then -14
@@ -482,7 +482,7 @@ fn whole_lock(fd: Int, op: Int) -> Int = {
   }
 }
 
-effect fn control(mut m: Bytes, fd: Int, command: Int, arg: Int) -> Int = {
+effect fn control(mut m: Buf, fd: Int, command: Int, arg: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
   if v.kind < 0 then -9
@@ -515,7 +515,7 @@ effect fn control(mut m: Bytes, fd: Int, command: Int, arg: Int) -> Int = {
   }
 }
 
-fn device_control(mut m: Bytes, fd: Int, request: Int, at: Int) -> Int = {
+fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
   if v.kind < 0 then -9
@@ -540,14 +540,14 @@ fn device_control(mut m: Bytes, fd: Int, request: Int, at: Int) -> Int = {
   }
 }
 
-effect fn made_node(m: Bytes, fd: Int, at: Int, mode: Int, rdev: Int) -> Int = {
+effect fn made_node(m: Span, fd: Int, at: Int, mode: Int, rdev: Int) -> Int = {
   let kind = int.band(mode, 61440)
   if (kind == nodes.character() or kind == nodes.block()) and not capable() then -1
   else if kind == nodes.directory() then -1
   else added_name(m, fd, at, { ...nodes.blank(if kind == 0 then nodes.regular() else kind, int.band(mode, int.band(4095, int.bnot(state.us().umask)))), rdev: if kind == nodes.fifo() then 0 else rdev })!
 }
 
-effect fn added_name(m: Bytes, fd: Int, at: Int, n: nodes.Node) -> Int = match spot(m, fd, at) {
+effect fn added_name(m: Span, fd: Int, at: Int, n: nodes.Node) -> Int = match spot(m, fd, at) {
   err(e) => state.errno(e),
   ok(p) => if p.ino != 0 then -17
     else if p.slash and n.kind != nodes.directory() then -2
@@ -557,7 +557,7 @@ effect fn added_name(m: Bytes, fd: Int, at: Int, n: nodes.Node) -> Int = match s
     },
 }
 
-effect fn link_at(m: Bytes, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 1024) != 0) {
+effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 1024) != 0) {
   err(e) => state.errno(e),
   ok((ino, n)) => match spot(m, to_fd, to_at) {
     err(e) => state.errno(e),
@@ -576,10 +576,7 @@ effect fn link_at(m: Bytes, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int
   },
 }
 
-fn timed_change(m: Bytes, at: Int, had: Int) -> Int = {
-  let ns = user.long(m, at + 8)
-  if ns == 1073741822 then had else if ns == 1073741823 then state.now() else user.long(m, at) * 1000000000 + ns
-}
+fn timed_change(secs: Int, ns: Int, had: Int) -> Int = if ns == 1073741822 then had else if ns == 1073741823 then state.now() else secs * 1000000000 + ns
 
 fn become_user(real: Int, effective: Int, saved: Int) -> Int = {
   let p = state.us()
@@ -643,7 +640,7 @@ fn limit_of(p: state.Proc, which: Int) -> (Int, Int) = match which {
   _ => (-1, -1),
 }
 
-fn limited(mut m: Bytes, who: Int, which: Int, new: Int, old: Int) -> Int = {
+fn limited(mut m: Buf, who: Int, which: Int, new: Int, old: Int) -> Int = {
   let p = if who == 0 then state.us() else state.proc(who)
   let (soft, hard) = limit_of(p, which)
   if p.pid == 0 then -3
@@ -665,7 +662,7 @@ fn limited(mut m: Bytes, who: Int, which: Int, new: Int, old: Int) -> Int = {
   }
 }
 
-fn action(mut m: Bytes, sig: Int, act: Int, old: Int) -> Int = {
+fn action(mut m: Buf, sig: Int, act: Int, old: Int) -> Int = {
   let p = state.us()
   let current = map.get(p.handlers, sig) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }
   if sig < 1 or sig > 64 or ((sig == 9 or sig == 19) and act != 0) then -22
@@ -675,9 +672,9 @@ fn action(mut m: Bytes, sig: Int, act: Int, old: Int) -> Int = {
     if old != 0 and not user.give(m, old, user.longs([current.handler, current.flags, current.restorer, current.mask])) then -14
     else if act == 0 then 0
     else {
-      let handler = bytes.get_i64_le(a, 0) ?? 0
+      let handler = bytes.try_get_int(a, 0, I64Le) ?? 0
       let gone = if handler == 1 or (handler == 0 and list.contains([17, 18, 23, 28], sig)) then int.band(p.pending, int.bnot(state.sig_bit(sig))) else p.pending
-      state.put_proc({ ...p, pending: gone, handlers: map.set(p.handlers, sig, { handler: handler, flags: bytes.get_i64_le(a, 8) ?? 0, restorer: bytes.get_i64_le(a, 16) ?? 0, mask: bytes.get_i64_le(a, 24) ?? 0 }) })
+      state.put_proc({ ...p, pending: gone, handlers: map.set(p.handlers, sig, { handler: handler, flags: bytes.try_get_int(a, 8, I64Le) ?? 0, restorer: bytes.try_get_int(a, 16, I64Le) ?? 0, mask: bytes.try_get_int(a, 24, I64Le) ?? 0 }) })
       0
     }
   }
@@ -685,7 +682,7 @@ fn action(mut m: Bytes, sig: Int, act: Int, old: Int) -> Int = {
 
 fn unmaskable() -> Int = int.bnot(int.bor(state.sig_bit(9), state.sig_bit(19)))
 
-fn masked(mut m: Bytes, how: Int, set: Int, old: Int) -> Int = {
+fn masked(mut m: Buf, how: Int, set: Int, old: Int) -> Int = {
   let t = state.me()
   if set != 0 and not user.fits(m, set, 8) then -14
   else {
@@ -704,12 +701,12 @@ fn masked(mut m: Bytes, how: Int, set: Int, old: Int) -> Int = {
   }
 }
 
-fn swapped_mask(m: Bytes, at: Int) -> Unit = {
+fn swapped_mask(m: Span, at: Int) -> Unit = {
   let t = state.me()
   if at != 0 and t.restore < 0 then state.put_thread({ ...t, restore: t.mask, mask: int.band(user.long(m, at), unmaskable()) })
 }
 
-fn poll(mut m: Bytes, at: Int, n: Int, timeout: Int, mask: Int) -> Int =
+fn poll(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int) -> Int =
   if n < 0 or n > 1048576 then -22
   else if not user.fits(m, at, n * 8) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
   else {
@@ -730,16 +727,16 @@ fn poll(mut m: Bytes, at: Int, n: Int, timeout: Int, mask: Int) -> Int =
     }
   }
 
-fn moved_on(mut m: Bytes, at: Int, by: Int) -> Unit = {
+fn moved_on(mut m: Buf, at: Int, by: Int) -> Unit = {
   let was = user.long(m, at)
   user.set_i64(m, at, was + by)
 }
 
-fn asked(m: Bytes, a: Int, fd: Int) -> Bool = a != 0 and int.band(bits.byte(m, a + fd / 8), int.bshl(1, fd % 8)) != 0
+fn asked(m: Span, a: Int, fd: Int) -> Bool = a != 0 and int.band(bits.byte(m, a + fd / 8), int.bshl(1, fd % 8)) != 0
 
-fn unfit(m: Bytes, a: Int, size: Int) -> Bool = a != 0 and not user.fits(m, a, size)
+fn unfit(m: Span, a: Int, size: Int) -> Bool = a != 0 and not user.fits(m, a, size)
 
-fn select(mut m: Bytes, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = {
+fn select(mut m: Buf, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = {
   let size = (n + 63) / 64 * 8
   if n < 0 or n > 1048576 then -22
   else if unfit(m, r_at, size) or unfit(m, w_at, size) or unfit(m, e_at, size) then -14
@@ -747,8 +744,8 @@ fn select(mut m: Bytes, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, s
     if sig_at != 0 then swapped_mask(m, user.long(m, sig_at))
     var count = 0
     var bad = false
-    var r_out = bytes.zeros(size)
-    var w_out = bytes.zeros(size)
+    var r_out = bytes.buf(size)
+    var w_out = bytes.buf(size)
     for fd in 0..<n {
       let wants_in = asked(m, r_at, fd)
       let wants_out = asked(m, w_at, fd)
@@ -756,11 +753,11 @@ fn select(mut m: Bytes, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, s
         let r = files.readiness(state.desc_of(fd))
         if int.band(r, 32) != 0 then bad = true
         if wants_in and int.band(r, 25) != 0 then {
-          bytes.put_u8(r_out, fd / 8, int.bor(bits.byte(r_out, fd / 8), int.bshl(1, fd % 8)))
+          bytes.put_int(r_out, fd / 8, int.bor(bits.byte(r_out, fd / 8), int.bshl(1, fd % 8)), U8)
           count = count + 1
         }
         if wants_out and int.band(r, 12) != 0 then {
-          bytes.put_u8(w_out, fd / 8, int.bor(bits.byte(w_out, fd / 8), int.bshl(1, fd % 8)))
+          bytes.put_int(w_out, fd / 8, int.bor(bits.byte(w_out, fd / 8), int.bshl(1, fd % 8)), U8)
           count = count + 1
         }
       }
@@ -780,7 +777,7 @@ fn select(mut m: Bytes, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, s
   }
 }
 
-fn epoll_control(m: Bytes, epfd: Int, op: Int, fd: Int, at: Int) -> Int = {
+fn epoll_control(m: Span, epfd: Int, op: Int, fd: Int, at: Int) -> Int = {
   let e = state.file(epfd)
   let d = state.desc_of(fd)
   let all = state.watches(e.id)
@@ -809,7 +806,7 @@ fn epoll_control(m: Bytes, epfd: Int, op: Int, fd: Int, at: Int) -> Int = {
   }
 }
 
-fn epoll_wait(mut m: Bytes, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -> Int = {
+fn epoll_wait(mut m: Buf, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -> Int = {
   let e = state.file(epfd)
   if e.kind < 0 then -9
   else if e.kind != state.epoll_kind() or most <= 0 then -22
@@ -829,10 +826,10 @@ fn epoll_wait(mut m: Bytes, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -
   }
 }
 
-fn address_at(m: Bytes, at: Int, len: Int) -> Option[Bytes] = if len < 0 or len > 128 then none else if len == 0 then some(bytes.new()) else user.take(m, at, len)
+fn address_at(m: Span, at: Int, len: Int) -> Option[Bytes] = if len < 0 or len > 128 then none else if len == 0 then some(bytes.new()) else user.take(m, at, len)
 
-fn path_key(m: Bytes, a: Bytes) -> Result[String, Int] =
-  if bytes.get_u16_le(a, 0) != some(1) or bytes.len(a) <= 2 or bits.byte(a, 2) == 0 then ok("")
+fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
+  if bytes.try_get_int(a, 0, U16Le) != some(1) or bytes.len(a) <= 2 or bits.byte(a, 2) == 0 then ok("")
   else match from(-100) {
     err(e) => err(e),
     ok(dir) => match vfs.resolve(dir, vfs.text(a, 2, bytes.len(a) - 2), true) {
@@ -841,14 +838,14 @@ fn path_key(m: Bytes, a: Bytes) -> Result[String, Int] =
     },
   }
 
-effect fn bind(m: Bytes, fd: Int, at: Int, len: Int) -> Int = {
+effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if v.kind != state.socket_kind() then -88
   else match address_at(m, at, len) {
     none => -22,
     some(a) => if bytes.len(a) < 2 then -22
-      else if bytes.get_u16_le(a, 0) == some(1) and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
+      else if bytes.try_get_int(a, 0, U16Le) == some(1) and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
         err(e) => state.errno(e),
         ok(dir) => match vfs.place(dir, vfs.text(a, 2, bytes.len(a) - 2)) {
           err(e) => state.errno(e),
@@ -863,7 +860,7 @@ effect fn bind(m: Bytes, fd: Int, at: Int, len: Int) -> Int = {
   }
 }
 
-fn connect(m: Bytes, fd: Int, at: Int, len: Int) -> Int = {
+fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if v.kind != state.socket_kind() then -88
@@ -879,7 +876,7 @@ fn connect(m: Bytes, fd: Int, at: Int, len: Int) -> Int = {
   }
 }
 
-fn accept(mut m: Bytes, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
+fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if v.kind != state.socket_kind() then -88
@@ -898,7 +895,7 @@ fn accept(mut m: Bytes, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   }
 }
 
-fn give_address(mut m: Bytes, at: Int, len_at: Int, a: Bytes) -> Int =
+fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
   if not user.fits(m, len_at, 4) then -14
   else {
     let n = int.min(int.max(user.int32(m, len_at), 0), bytes.len(a))
@@ -922,7 +919,7 @@ fn new_socket(family: Int, kind: Int, proto: Int) -> Int = {
   else files.added({ ...state.no_desc(), kind: state.socket_kind(), id: socks.made(family, if family == 16 then 2 else base, proto), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }, int.band(kind, state.cloexec()) != 0)
 }
 
-fn socket_pair(mut m: Bytes, family: Int, kind: Int, at: Int) -> Int = {
+fn socket_pair(mut m: Buf, family: Int, kind: Int, at: Int) -> Int = {
   let base = int.band(kind, 15)
   if family != 1 then -95
   else if not user.fits(m, at, 8) then -14
@@ -941,7 +938,7 @@ fn socket_pair(mut m: Bytes, family: Int, kind: Int, at: Int) -> Int = {
   }
 }
 
-fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
+fn send(fd: Int, src: Span, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
   let v = state.file(fd)
   let id = socket_of(fd)
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
@@ -963,7 +960,7 @@ fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds:
   if id < 0 then id else answer
 }
 
-fn send_message(m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
+fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
   if not user.fits(m, at, 56) then -14
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
@@ -993,7 +990,7 @@ fn send_message(m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
     },
   }
 
-effect fn receive(mut m: Bytes, fd: Int, buf: Int, count: Int, flags: Int) -> (Int, socks.Got) = {
+effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int, socks.Got) = {
   let v = state.file(fd)
   let id = socket_of(fd)
   if id < 0 then (id, socks.nothing_got(id))
@@ -1021,7 +1018,7 @@ effect fn receive(mut m: Bytes, fd: Int, buf: Int, count: Int, flags: Int) -> (I
   }
 }
 
-effect fn receive_from(mut m: Bytes, fd: Int, buf: Int, count: Int, flags: Int, at: Int, len_at: Int) -> Int = {
+effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at: Int, len_at: Int) -> Int = {
   let (n, got) = receive(m, fd, buf, count, flags)!
   if n >= 0 and at != 0 and len_at != 0 then {
     let _ = give_address(m, at, len_at, if bytes.len(got.from) > 0 then got.from else if socks.get(state.file(fd).id).family == 1 then bytes.new() else socks.get(state.file(fd).id).peer)
@@ -1029,7 +1026,7 @@ effect fn receive_from(mut m: Bytes, fd: Int, buf: Int, count: Int, flags: Int, 
   n
 }
 
-effect fn receive_message(mut m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
+effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
   if not user.fits(m, at, 56) then -14
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
@@ -1039,7 +1036,7 @@ effect fn receive_message(mut m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
         [(p, len)] => receive(m, fd, p, len, flags)!,
         _ => {
           let id = socket_of(fd)
-          var b = bytes.zeros(total)
+          var b = bytes.buf(total)
           let waits = int.band(state.file(fd).flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
           let g = if id < 0 then socks.nothing_got(id) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
           if g.count > 0 then scattered(m, all, b, g.count)
@@ -1083,7 +1080,7 @@ effect fn receive_message(mut m: Bytes, fd: Int, at: Int, flags: Int) -> Int =
     },
   }
 
-effect fn many_messages(mut m: Bytes, fd: Int, vec: Int, count: Int, flags: Int, sending: Bool) -> Int = {
+effect fn many_messages(mut m: Buf, fd: Int, vec: Int, count: Int, flags: Int, sending: Bool) -> Int = {
   var done = 0
   var failed = 0
   for k in 0..<int.min(count, 1024) {
@@ -1100,7 +1097,7 @@ effect fn many_messages(mut m: Bytes, fd: Int, vec: Int, count: Int, flags: Int,
   if done > 0 then done else failed
 }
 
-fn watch_path(m: Bytes, fd: Int, at: Int, mask: Int) -> Int = {
+fn watch_path(m: Span, fd: Int, at: Int, mask: Int) -> Int = {
   let v = state.file(fd)
   if v.kind != state.notice_kind() then -22
   else match found(m, -100, at, int.band(mask, 33554432) == 0) {
@@ -1124,7 +1121,7 @@ fn watch_path(m: Bytes, fd: Int, at: Int, mask: Int) -> Int = {
   }
 }
 
-fn timer_set(mut m: Bytes, fd: Int, flags: Int, new: Int, old: Int) -> Int = {
+fn timer_set(mut m: Buf, fd: Int, flags: Int, new: Int, old: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if v.kind != state.timer_kind() then -22
@@ -1145,7 +1142,7 @@ fn timer_set(mut m: Bytes, fd: Int, flags: Int, new: Int, old: Int) -> Int = {
   }
 }
 
-fn interval(mut m: Bytes, new: Int, old: Int) -> Int = {
+fn interval(mut m: Buf, new: Int, old: Int) -> Int = {
   let t = state.alarm(state.pid())
   let left = if t.next == 0 then 0 else int.max(t.next - state.mono(), 1000)
   let shown = (ns: Int) => user.longs([ns / 1000000000, ns % 1000000000 / 1000])
@@ -1161,7 +1158,7 @@ fn interval(mut m: Bytes, new: Int, old: Int) -> Int = {
   }
 }
 
-fn sleep_until(m: Bytes, clock: Int, flags: Int, at: Int) -> Int = match user.time_at(m, at) {
+fn sleep_until(m: Span, clock: Int, flags: Int, at: Int) -> Int = match user.time_at(m, at) {
   none => if user.fits(m, at, 16) then -22 else -14,
   some(ns) => {
     let now = if clock == 0 or clock == 5 or clock == 11 then state.now() else state.mono()
@@ -1172,16 +1169,23 @@ fn sleep_until(m: Bytes, clock: Int, flags: Int, at: Int) -> Int = match user.ti
 
 fn ids_of(p: Int) -> state.Proc = if p == 0 then state.us() else state.proc(p)
 
-fn words_at(m: Bytes, at: Int, n: Int) -> List[Int] = list.range(0, n) |> list.map((k) => user.word(m, at + k * 4))
+fn words_at(m: Span, at: Int, n: Int) -> List[Int] = list.range(0, n) |> list.map((k) => user.word(m, at + k * 4))
 
-fn times_set(m: Bytes, a0: Int, a1: Int, a2: Int, a3: Int) -> Int = {
+fn times_set(m: Span, a0: Int, a1: Int, a2: Int, a3: Int) -> Int = {
   let who: Result[(Int, nodes.Node), Int] = if a1 == 0 then (if state.is_open(a0) then ok(files.node_of(state.desc_of(a0))) else err(9)) else target(m, a0, a1, a3, int.band(a3, 256) == 0)
   match who {
     err(e) => state.errno(e),
     ok((ino, n)) => if a2 != 0 and not user.fits(m, a2, 32) then -14
       else if frozen(ino) then -30
       else if not owner(n) and not (a2 == 0 and vfs.may(n, 2)) then -1
-      else changed(ino, (x) => { ...x, atime: if a2 == 0 then state.now() else timed_change(m, a2, x.atime), mtime: if a2 == 0 then state.now() else timed_change(m, a2 + 16, x.mtime) }),
+      else {
+        let now = 1073741823
+        let a_secs = if a2 == 0 then 0 else user.long(m, a2)
+        let a_ns = if a2 == 0 then now else user.long(m, a2 + 8)
+        let m_secs = if a2 == 0 then 0 else user.long(m, a2 + 16)
+        let m_ns = if a2 == 0 then now else user.long(m, a2 + 24)
+        changed(ino, (x) => { ...x, atime: timed_change(a_secs, a_ns, x.atime), mtime: timed_change(m_secs, m_ns, x.mtime) })
+      },
   }
 }
 
@@ -1207,7 +1211,7 @@ fn argument(nr: Int, k: Int, v: Int) -> Int =
   else if int.band(map.get(INTEGERS, nr) ?? 0, int.bshl(1, k)) != 0 then user.signed(v)
   else v
 
-effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int) -> Int = match nr {
+effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int) -> Int = match nr {
   17 => {
     let cwd = state.us().cwd
     if not procfs.is(cwd) and nodes.get(cwd).nlink <= 0 then -2
@@ -1421,9 +1425,9 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
     else if a1 == 0 then 0
     else {
       let caps = if capable() then 2818844155 else 0
-      var data = bytes.zeros(if version == 429392688 then 12 else 24)
-      bytes.put_u32_le(data, 0, caps)
-      bytes.put_u32_le(data, 4, if int.band(ids_of(user.int32(m, a0 + 4)).caps, 5) != 0 then 2818844155 else 0)
+      var data = bytes.buf(if version == 429392688 then 12 else 24)
+      bytes.put_int(data, 0, caps, U32Le)
+      bytes.put_int(data, 4, if int.band(ids_of(user.int32(m, a0 + 4)).caps, 5) != 0 then 2818844155 else 0, U32Le)
       if user.give(m, a1, data) then 0 else -14
     }
   },
@@ -1547,7 +1551,7 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
     0
   },
   160 => {
-    var b = bytes.zeros(390)
+    var b = bytes.buf(390)
     for (k, f) in list.enumerate(["Linux", "nautra", "6.12.0-nautra", "#1 SMP", "aarch64", "(none)"]) {
       bytes.copy_from(b, bytes.from_string(f), k * 65, 0, string.len(f))
     }
@@ -1588,13 +1592,13 @@ effect fn answer(mut m: Bytes, regs: Bytes, nr: Int, a0: Int, a1: Int, a2: Int, 
   177 => state.us().egid,
   178 => state.tid(),
   179 => {
-    var b = bytes.zeros(112)
+    var b = bytes.buf(112)
     let total = state.ours().size
-    bytes.put_i64_le(b, 0, state.mono() / 1000000000)
-    bytes.put_i64_le(b, 32, total)
-    bytes.put_i64_le(b, 40, int.max(total - procfs.resident(state.us()) * 1024, 0))
-    bytes.put_u16_le(b, 80, list.len(state.all_threads()))
-    bytes.put_u32_le(b, 104, 1)
+    bytes.put_int(b, 0, state.mono() / 1000000000, I64Le)
+    bytes.put_int(b, 32, total, I64Le)
+    bytes.put_int(b, 40, int.max(total - procfs.resident(state.us()) * 1024, 0), I64Le)
+    bytes.put_int(b, 80, list.len(state.all_threads()), U16Le)
+    bytes.put_int(b, 104, 1, U32Le)
     if user.give(m, a0, b) then 0 else -14
   },
   198 => new_socket(a0, a1, a2),
@@ -1751,7 +1755,7 @@ fn given_to(ino: Int, uid: Int, gid: Int) -> Int = {
   else changed(ino, (x) => { ...x, uid: if uid == -1 then x.uid else uid, gid: if gid == -1 then x.gid else gid, mode: if x.kind == nodes.regular() then int.band(x.mode, int.bnot(3072)) else x.mode })
 }
 
-fn allowed(m: Bytes, fd: Int, at: Int, want: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 256) == 0) {
+fn allowed(m: Span, fd: Int, at: Int, want: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 256) == 0) {
   err(e) => state.errno(e),
   ok((ino, n)) => {
     let p = state.us()
@@ -1766,13 +1770,13 @@ fn allowed(m: Bytes, fd: Int, at: Int, want: Int, flags: Int) -> Int = match tar
   },
 }
 
-effect fn moved(m: Bytes, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -> Int = match (spot(m, fd, at), spot(m, to_fd, to_at)) {
+effect fn moved(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -> Int = match (spot(m, fd, at), spot(m, to_fd, to_at)) {
   (ok(a), ok(b)) => state.errno(vfs.rename(a, b, flags, state.now())),
   (err(e), _) => state.errno(e),
   (_, err(e)) => state.errno(e),
 }
 
-fn personal(mut m: Bytes, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
+fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
   let p = state.us()
   match op {
     15 => match user.text_at(m, a1, 16) {
@@ -1789,7 +1793,7 @@ fn personal(mut m: Bytes, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
       },
     },
     16 => {
-      var name = bytes.zeros(16)
+      var name = bytes.buf(16)
       let shown = bytes.from_string(state.me().name)
       bytes.copy_from(name, shown, 0, 0, int.min(bytes.len(shown), 15))
       if user.give(m, a1, name) then 0 else -14
@@ -1813,7 +1817,7 @@ fn personal(mut m: Bytes, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
   }
 }
 
-fn strings(m: Bytes, at: Int) -> Option[List[Bytes]] =
+fn strings(m: Span, at: Int) -> Option[List[Bytes]] =
   if at == 0 then some([])
   else {
     var out: List[Bytes] = []
@@ -1881,7 +1885,7 @@ fn planned(ino: Int, path: String, args: List[Bytes], envs: List[Bytes], depth: 
   }
 }
 
-fn prepared(m: Bytes, fd: Int, path_at: Int, args_at: Int, envs_at: Int, flags: Int) -> Result[Exec, Int] = {
+fn prepared(m: Span, fd: Int, path_at: Int, args_at: Int, envs_at: Int, flags: Int) -> Result[Exec, Int] = {
   let where = if int.band(flags, 4096) != 0 and user.cstring(m, path_at) == some("") then (if state.file(fd).kind == state.file_kind() or state.file(fd).kind == state.path_kind() then ok(state.file(fd).ino) else err(9)) else found(m, fd, path_at, true)
   match where {
     err(e) => err(e),

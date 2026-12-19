@@ -1,7 +1,7 @@
 [package]
 name = "nautra"
 version = "0.8.0"
-almide = "0.72.0-rc3"
+almide = "0.72.0-rc4"
 description = "Build, ship and run WebAssembly workloads"
 license = "Apache-2.0"
 repository = "https://github.com/nautrahq/nautra"
@@ -38,8 +38,10 @@ porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", s
 # scheme of --auth (ADR-0004, src/auth_sigv4.almd).
 sigv4 = { git = "https://github.com/O6lvl4/sigv4", tag = "v0.1.0" }
 # Zstandard in pure Almide, for an image's layers compressed with it
-# (ADR-0010, src/linux.almd).
-zstd = { git = "https://github.com/almide/zstd", tag = "v0.1.0" }
+# (ADR-0010, src/linux.almd). Its main branch, pinned to a commit by
+# almide.lock: v0.1.0 does not build on Almide 0.72.0-rc4, and the
+# version that does (almide/zstd#3) has no tag yet.
+zstd = { git = "https://github.com/almide/zstd", branch = "main" }
 
 # Almide builds a dependency from outside github.com/almide only when its
 # owner is named here.

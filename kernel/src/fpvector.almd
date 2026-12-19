@@ -2,13 +2,13 @@ import self.bits
 import self.neon
 import self.simd
 
-fn execute(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn execute(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let class = int.band(i, 520093696)
   if bits.field(i, 30, 2) == 1 and (class == 503316480 or class == 520093696) then single(regs, i, flags)
   else lanes(regs, i, flags)
 }
 
-fn lanes(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn lanes(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let class = int.band(i, 520093696)
   if class == 234881024 and bits.bit(i, 31) == 0 and bits.bit(i, 21) == 1 and bits.bit(i, 10) == 1 and bits.field(i, 11, 5) >= 24 then same(regs, i, flags)
   else if class == 234881024 and bits.bit(i, 31) == 0 and bits.field(i, 17, 5) == 16 and bits.field(i, 10, 2) == 2 and estimating(i) then estimates(regs, i, flags)
@@ -24,7 +24,7 @@ fn same_known(u: Int, a: Int, opcode: Int) -> Bool = match (u, a) {
   _ => list.contains([24, 26, 28, 29, 30], opcode),
 }
 
-fn same(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn same(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let q = bits.bit(i, 30)
   let u = bits.bit(i, 29)
   let a = bits.bit(i, 23)
@@ -38,7 +38,7 @@ fn same(mut regs: Bytes, i: Int, flags: Int) -> Int = {
   let pairs = u == 1 and (opcode == 24 or opcode == 30 or (opcode == 26 and a == 0))
   if not same_known(u, a, opcode) or (double and q == 0) then -1
   else {
-    var out = bytes.zeros(16)
+    var out = bytes.buf(16)
     for k in list.range(0, count) {
       let v = if pairs then {
         let from = if k < count / 2 then n else mm
@@ -165,14 +165,14 @@ fn estimate(u: Int, opcode: Int, x: Int, double: Bool) -> Int = match (u, opcode
   _ => if bits.field(x, 30, 2) == 0 then bits.ones(32) else int.bshl(reciprocal_root(bits.field(x, 23, 9)), 23),
 }
 
-fn estimates(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn estimates(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let q = bits.bit(i, 30)
   let double = bits.bit(i, 22) == 1
   let eb = if double then 8 else 4
   let n = bits.field(i, 5, 5)
   if double and q == 0 then -1
   else {
-    var out = bytes.zeros(16)
+    var out = bytes.buf(16)
     for k in list.range(0, simd.lanes(eb, q)) {
       simd.put_lane(out, eb, k, estimate(bits.bit(i, 29), bits.field(i, 12, 5), simd.lane(regs, n, eb, k), double))
     }
@@ -181,7 +181,7 @@ fn estimates(mut regs: Bytes, i: Int, flags: Int) -> Int = {
   }
 }
 
-fn single(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn single(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let u = bits.bit(i, 29)
   let size = bits.field(i, 22, 2)
   let width = int.bshl(1, size)
@@ -259,7 +259,7 @@ fn single(mut regs: Bytes, i: Int, flags: Int) -> Int = {
   else simd.execute(regs, i, flags)
 }
 
-fn one_lane(mut regs: Bytes, i: Int, flags: Int, q: Int, width: Int) -> Int = {
+fn one_lane(mut regs: Buf, i: Int, flags: Int, q: Int, width: Int) -> Int = {
   let many = int.bor(int.band(i, int.bnot(1342177280)), int.bshl(q, 30))
   let done = lanes(regs, many, flags)
   if done < 0 then -1

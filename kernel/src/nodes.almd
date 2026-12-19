@@ -200,12 +200,12 @@ fn layer_bytes() -> Int = list.fold(LAYERS, 0, (acc, b) => acc + bytes.len(b))
 
 fn held(layer: Int) -> Int = list.get(HELD, layer) ?? -1
 
-fn take(mut out: Bytes, layer: Int, to: Int, from: Int, count: Int) -> Unit = {
+fn take(mut out: Buf, layer: Int, to: Int, from: Int, count: Int) -> Unit = {
   let h = held(layer)
   if count <= 0 then ()
   else if h < 0 then bytes.copy_from(out, list.get(LAYERS, layer) ?? bytes.new(), to, from, count)
   else {
-    bytes.put_u8(out, to, 0)
+    bytes.put_int(out, to, 0, U8)
     let got = int.max(host_layer_read(h, out, to, from, count), 0)
     if got < count then bytes.copy_from(out, bytes.zeros(count - got), to + got, 0, count - got)
   }
@@ -214,12 +214,12 @@ fn take(mut out: Bytes, layer: Int, to: Int, from: Int, count: Int) -> Unit = {
 fn piece(layer: Int, from: Int, count: Int) -> Bytes =
   if held(layer) < 0 then bytes.slice(list.get(LAYERS, layer) ?? bytes.new(), from, from + count)
   else {
-    var out = bytes.zeros(int.max(count, 0))
+    var out = bytes.buf(int.max(count, 0))
     take(out, layer, 0, from, count)
-    out
+    bytes.freeze(out)
   }
 
-fn fill(mut out: Bytes, ino: Int, at: Int, to: Int, count: Int) -> Int = {
+fn fill(mut out: Buf, ino: Int, at: Int, to: Int, count: Int) -> Int = {
   let n = get(ino)
   let left = if at >= n.size then 0 else int.min(count, n.size - at)
   var done = 0
@@ -246,9 +246,9 @@ fn read(ino: Int, at: Int, count: Int) -> Bytes = {
   let left = if at >= n.size or count <= 0 then 0 else int.min(count, n.size - at)
   if left > 0 and n.layer >= 0 and n.base >= at + left and untouched(ino, at, left) then piece(n.layer, n.at + at, left)
   else {
-    var out = bytes.zeros(left)
+    var out = bytes.buf(left)
     let _ = fill(out, ino, at, 0, left)
-    out
+    bytes.freeze(out)
   }
 }
 
@@ -260,10 +260,10 @@ fn contents(ino: Int) -> Bytes = read(ino, 0, get(ino).size)
 fn owned(ino: Int, n: Node, k: Int) -> Bytes = match map.get(CHUNKS, ino * 16777216 + k) {
   some(c) => c,
   none => {
-    var c = bytes.zeros(chunk())
+    var c = bytes.buf(chunk())
     let known = int.min(chunk(), int.max(n.base - k * chunk(), 0))
     take(c, n.layer, 0, n.at + k * chunk(), known)
-    c
+    bytes.freeze(c)
   },
 }
 
@@ -289,7 +289,7 @@ fn take_turned() -> List[Int] = {
   all
 }
 
-fn write(ino: Int, at: Int, src: Bytes, from: Int, count: Int, now: Int) -> Unit = {
+fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit = {
   let n = get(ino)
   var done = 0
   while done < count {
@@ -298,10 +298,10 @@ fn write(ino: Int, at: Int, src: Bytes, from: Int, count: Int, now: Int) -> Unit
     let off = here % chunk()
     let run = int.min(chunk() - off, count - done)
     let key = ino * 16777216 + k
-    var c = owned(ino, n, k)
+    var c = bytes.thaw(owned(ino, n, k))
     CHUNKS = map.remove(CHUNKS, key)
     bytes.copy_from(c, src, off, from + done, run)
-    CHUNKS[key] = c
+    CHUNKS[key] = bytes.to_bytes(c)
     done = done + run
   }
   NODES[ino] = { ...n, size: int.max(n.size, at + count), mtime: now, ctime: now }
@@ -316,10 +316,10 @@ fn resize(ino: Int, size: Int, now: Int) -> Unit = {
     let first = (size + chunk() - 1) / chunk()
     if edge != 0 and (map.contains(CHUNKS, ino * 16777216 + size / chunk()) or n.base > size) then {
       let key = ino * 16777216 + size / chunk()
-      var c = owned(ino, n, size / chunk())
+      var c = bytes.thaw(owned(ino, n, size / chunk()))
       CHUNKS = map.remove(CHUNKS, key)
       bytes.copy_from(c, bytes.zeros(chunk() - edge), edge, 0, chunk() - edge)
-      CHUNKS[key] = c
+      CHUNKS[key] = bytes.to_bytes(c)
     }
     drop_chunks(ino, first, n.size)
   }
