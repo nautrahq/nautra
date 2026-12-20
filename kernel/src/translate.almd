@@ -1700,7 +1700,7 @@ fn admits(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int,
   else list.fold(found, 0, (a, p) => a + p.len) < unit_budget()
 
 fn called(m: Span, p: Piece) -> List[Int] = {
-  let i = bytes.try_get_int(m, p.end - 4, U32Le) ?? 0
+  let i = code_at(m, p.end - 4)
   if bits.field(i, 26, 6) == 37 then [target(p.end - 4, bits.field(i, 0, 26), 26)] else []
 }
 
