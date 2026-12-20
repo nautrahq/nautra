@@ -1690,10 +1690,21 @@ fn most_far() -> Int = 8
 
 fn far(h: Int, start: Int) -> Bool = int.abs(h - start) >= reach()
 
+fn unit_budget() -> Int = 512
+
+fn calls_join() -> Bool = true
+
+
 fn admits(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, seen: List[Int], places: List[Int], found: List[Piece]) -> Bool =
   if list.contains(seen, h) or not readable(m, h) then false
-  else if far(h, start) then (near(h, places) or list.len(places) < most_places()) and list.len(list.filter(found, (p) => far(p.head, start))) < most_far()
-  else (h == start or not map.contains(done, h)) and list.len(list.filter(found, (p) => not far(p.head, start))) < most_blocks()
+  else if h != start and map.contains(done, h) then false
+  else if not near(h, places) and list.len(places) >= most_places() then false
+  else list.fold(found, 0, (a, p) => a + p.len) < unit_budget()
+
+fn called(m: Span, p: Piece) -> List[Int] = {
+  let i = code_at(m, p.end - 4)
+  if bits.field(i, 26, 6) == 37 then [target(p.end - 4, bits.field(i, 0, 26), 26)] else []
+}
 
 fn gather(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], queue: List[Int], later: List[Int], seen: List[Int], places: List[Int], found: List[Piece]) -> List[Piece] =
   match queue {
@@ -1709,11 +1720,11 @@ fn step(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, q
   else match block(m, h, bytes.zeros(48)) {
     none => gather(m, start, heat, done, queue, later, seen + [h], places, found),
     some(p) => {
-      let (out, inside) = list.partition(p.next, (t) => far(t, start))
-      let (first, rest) = list.partition(out, (t) => t == p.end or list.len(p.next) == 1)
-      let (warm, cold) = list.partition(out, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
-      let next = if far(h, start) then first + later + rest else warm + later + cold
-      gather(m, start, heat, done, queue + inside, next, seen + [h], placed(places + [h]), found + [p])
+      let callees = called(m, p)
+      let own = list.filter(p.next, (t) => not list.contains(callees, t))
+      let (warm, cold) = list.partition(own, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
+      let joined = if calls_join() then list.filter(callees, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1)) else []
+      gather(m, start, heat, done, queue + warm, later + cold + joined, seen + [h], placed(places + [h]), found + [p])
     },
   }
 
@@ -1909,7 +1920,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     g(code, l_xj())
     o(code, 124)
     o(code, 15)
-    some({ body: bytes.freeze(code), starts: list.filter(heads, (h) => not far(h, start)), spans: list.map(pieces, (p) => (p.head, p.end)), lo: lo, hi: ends, count: list.fold(pieces, 0, (a, p) => a + p.len) })
+    some({ body: bytes.freeze(code), starts: heads, spans: list.map(pieces, (p) => (p.head, p.end)), lo: lo, hi: ends, count: list.fold(pieces, 0, (a, p) => a + p.len) })
   }
 }
 
