@@ -1,3 +1,4 @@
+import self.frames
 import self.pages
 import self.pool
 
@@ -13,17 +14,17 @@ fn clear(mut m: Buf, from: Int, to: Int) -> Unit = pages.zero(m, int.max(from, 4
 // but has never been touched reads as zeros and is given a frame when it is written.
 fn byte_of(m: Span, a: Int) -> Int = {
   let at = pages.at(m, a)
-  if at < 0 then 0 else bytes.try_get_int(m, at, U8) ?? 0
+  if at < 0 then 0 else frames.u8(m, at)
 }
 
 fn little(m: Span, a: Int, n: Int) -> Int =
   if int.band(a, 65535) + n <= 65536 and pages.has(m, a) then {
     let at = pages.at(m, a)
     match n {
-      1 => bytes.try_get_int(m, at, U8) ?? 0,
-      2 => bytes.try_get_int(m, at, U16Le) ?? 0,
-      4 => bytes.try_get_int(m, at, U32Le) ?? 0,
-      _ => bytes.try_get_int(m, at, I64Le) ?? 0,
+      1 => frames.u8(m, at),
+      2 => frames.u16(m, at),
+      4 => frames.u32(m, at),
+      _ => frames.i64(m, at),
     }
   }
   else {
@@ -46,7 +47,7 @@ fn put_little(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
   for k in 0..<n {
     if pages.ready(m, a + k) then {
       let at = pages.at(m, a + k)
-      bytes.put_int(m, at, int.band(int.bshr(v, k * 8), 255), U8)
+      frames.set_u8(m, at, int.bshr(v, k * 8))
     }
   }
 
@@ -70,14 +71,14 @@ fn copy_in(mut m: Buf, a: Int, src: Span, from: Int, n: Int) -> Unit =
   for (lo, hi) in pages.spans(a, a + n) {
     if pages.ready(m, lo) then {
       let at = pages.at(m, lo)
-      bytes.copy_from(m, src, at, from + lo - a, hi - lo)
+      frames.write(m, at, src, from + lo - a, hi - lo)
     }
   }
 
 // n bytes of the guest at a, written to dst at at; a page with no frame gives zeros.
 fn copy_out(mut dst: Buf, at: Int, m: Span, a: Int, n: Int) -> Unit =
   for (lo, hi) in pages.spans(a, a + n) {
-    if pages.has(m, lo) then bytes.copy_from(dst, m, at + lo - a, pages.at(m, lo), hi - lo)
+    if pages.has(m, lo) then frames.read(dst, at + lo - a, m, pages.at(m, lo), hi - lo)
     else bytes.copy_from(dst, bytes.zeros(hi - lo), at + lo - a, 0, hi - lo)
   }
 

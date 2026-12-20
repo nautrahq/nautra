@@ -1,3 +1,4 @@
+import self.frames
 import self.bits
 import self.cpu
 import self.crypto
@@ -1637,7 +1638,7 @@ fn loaded_from(m: Span, pc: Int, n: Int, back: Int) -> List[Int] =
       if bits.bit(p, 31) == 1 and bits.field(p, 24, 5) == 16 and bits.field(p, 0, 5) == bits.field(i, 5, 5) then {
         let page = at - 4 - int.band(at - 4, 4095) + bits.sx(bits.field(p, 5, 19) * 4 + bits.field(p, 29, 2), 21) * 4096
         let slot = page + bits.field(i, 10, 12) * 8
-        let t = if pages.at(m, slot) < 0 then 0 else bytes.try_get_int(m, pages.at(m, slot), I64Le) ?? 0
+        let t = if pages.at(m, slot) < 0 then 0 else frames.i64(m, pages.at(m, slot))
         if readable(m, t) then [t] else []
       } else []
     } else loaded_from(m, pc, n, back + 1)
