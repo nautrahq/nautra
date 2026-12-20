@@ -365,7 +365,7 @@ fn pipe_write(v: state.Desc, src: Span, from: Int, count: Int) -> Int = {
     var data = bytes.thaw(p.data)
     state.put_pipe(v.id, { ...p, data: bytes.new() })
     bytes.append_bytes(data, bytes.slice(src, from, from + n))
-    state.put_pipe(v.id, { ...p, data: bytes.to_bytes(data) })
+    state.put_pipe(v.id, { ...p, data: bytes.freeze(data) })
     state.came(state.object(v))
     n
   }

@@ -95,7 +95,9 @@ fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
     let stack = int.band(base + highest + heap_room(cap) + 65535, int.bnot(65535))
     let at = stack + stack_room() + 65536
     let top = at + high - low
-    m = bytes.thaw(roomy(bytes.to_bytes(m), if top <= cap then top else 0, cap))
+    var out = bytes.new_buf()
+    bytes.swap(m, out)
+    m = bytes.thaw(roomy(bytes.freeze(out), if top <= cap then top else 0, cap))
     let ceiling = int.min(bytes.len(m), stack)
     let main = place_elf(m, ino, head, all, base, ceiling)
     user.set_u32(m, restorer(), 3531608424)

@@ -36,7 +36,7 @@ fn stored(m: Span, r: state.Region) -> Unit =
       var b = bytes.thaw(state.take_shared(r.object))
       let n = int.min(r.size, bytes.len(b) - r.off)
       if n > 0 then user.copy_out(b, r.off, m, r.at, n)
-      state.put_shared(r.object, bytes.to_bytes(b))
+      state.put_shared(r.object, bytes.freeze(b))
     }
     else if nodes.has(ino) then {
       let n = int.min(r.size, nodes.get(ino).size - r.off)
@@ -161,10 +161,9 @@ fn widened(mut m: Buf, s: state.Space, need: Int) -> Bool =
   else {
     var wide = bytes.thaw(pool.blank(pool.enough(bytes.len(m), need, reach())))
     copied_into(wide, m, s)
-    var old = bytes.thaw(bytes.to_bytes(m))
-    m = wide
-    wiped(old, s)
-    pool.spare(bytes.to_bytes(old))
+    bytes.swap(m, wide)
+    wiped(wide, s)
+    pool.spare(bytes.freeze(wide))
     true
   }
 

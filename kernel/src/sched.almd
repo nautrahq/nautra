@@ -360,7 +360,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
         if int.band(flags, 16777216) != 0 then {
           let _ = user.give_word(copy, child_at, id)
         }
-        store(space, bytes.to_bytes(copy))
+        store(space, bytes.freeze(copy))
         state.put_space(space, { ...s, users: 1 })
         state.share_code(p.space, space)
         maps.copied(space)
@@ -705,7 +705,7 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
       let code = if translating()! then state.new_code() else 0
       let heat = threshold()!
       let wrong = begun(m, regs, ex, vfs.located(f.cwd, ex.binary, 0), random.bytes(16), code, heat)
-      store(1, bytes.to_bytes(m))
+      store(1, bytes.freeze(m))
       if wrong != "" then err(wrong) else ok(bytes.freeze(regs))
     },
   }
@@ -823,7 +823,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if space != held then {
         if state.space(held).users > 0 then {
           maps.left(m, held)
-          store(held, bytes.to_bytes(m))
+          store(held, bytes.freeze(m))
         }
         m = bytes.new_buf()
         m = bytes.thaw(stored(space))
@@ -848,7 +848,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         let was = state.space(held)
         if end_process(m, died)! then {
           maps.wiped(m, was)
-          pool.spare(bytes.to_bytes(m))
+          pool.spare(bytes.freeze(m))
           m = bytes.new_buf()
         }
         if one then result = some(128 + int.band(died, 127))
@@ -914,7 +914,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let was = state.space(held)
             if end_process(m, int.bshl(int.band(a0, 255), 8))! then {
               maps.wiped(m, was)
-              pool.spare(bytes.to_bytes(m))
+              pool.spare(bytes.freeze(m))
               m = bytes.new_buf()
               held = 0
             }
@@ -949,7 +949,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   if v.users > 1 then {
                     state.put_space(held, { ...v, users: v.users - 1 })
                     maps.left(m, held)
-                    store(held, bytes.to_bytes(m))
+                    store(held, bytes.freeze(m))
                     held = state.new_id()
                     m = bytes.new_buf()
                     m = bytes.thaw(pool.blank(int.min(START, v.size)))

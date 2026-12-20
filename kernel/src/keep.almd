@@ -13,15 +13,17 @@ var AT: Int = 0
 fn mark() -> String = "nautra-kept-3"
 
 fn put(v: Int) -> Unit = {
-  var b = bytes.thaw(OUT)
+  let out = OUT
   OUT = bytes.new()
+  var b = bytes.thaw(out)
   bytes.append_int(b, v, I64Le)
   OUT = bytes.freeze(b)
 }
 
 fn put_raw(d: Span) -> Unit = {
-  var b = bytes.thaw(OUT)
+  let out = OUT
   OUT = bytes.new()
+  var b = bytes.thaw(out)
   bytes.append_bytes(b, d)
   OUT = bytes.freeze(b)
 }

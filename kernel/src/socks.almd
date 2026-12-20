@@ -395,7 +395,7 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, fd
         var kept = bytes.thaw(if o.head > 0 then bytes.slice(o.buf, o.head, bytes.len(o.buf)) else o.buf)
         SOCKS[s.other] = { ...o, buf: bytes.new(), head: 0, fds: if fds == [] then o.fds else o.fds + [fds] }
         bytes.append_bytes(kept, user.span(m, at, at + n))
-        SOCKS[s.other] = { ...get(s.other), buf: bytes.to_bytes(kept) }
+        SOCKS[s.other] = { ...get(s.other), buf: bytes.freeze(kept) }
         state.came(object(s.other))
         n
       }
