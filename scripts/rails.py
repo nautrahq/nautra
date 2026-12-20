@@ -14,7 +14,7 @@ parser.add_argument("--memory", default="3g")
 parser.add_argument("--limit", type=int, default=7200, help="seconds each engine may take to answer")
 args = parser.parse_args()
 nautra = str(pathlib.Path(args.nautra).resolve())
-env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": os.environ.get("NAUTRA_HOME") or tempfile.mkdtemp()}
+env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": os.environ.get("NAUTRA_HOME") or tempfile.mkdtemp(), **({"NAUTRA_KERNEL_WASM": os.environ["NAUTRA_KERNEL_WASM"]} if os.environ.get("NAUTRA_KERNEL_WASM") else {})}
 
 image = "mirror.gcr.io/library/ruby:3.4-alpine"
 rails = "8.1.4.1"
