@@ -40,11 +40,11 @@ let INVERSE = bytes.from_list([
 
 fn vat(n: Int) -> Int = 512 + n * 16
 
-fn byte_of(regs: Bytes, v: Int, k: Int) -> Int = bits.byte(regs, vat(v) + k)
+fn byte_of(regs: Span, v: Int, k: Int) -> Int = bits.byte(regs, vat(v) + k)
 
-fn word_of(regs: Bytes, v: Int, k: Int) -> Int = bytes.get_u32_le(regs, vat(v) + k * 4) ?? 0
+fn word_of(regs: Span, v: Int, k: Int) -> Int = bytes.try_get_int(regs, vat(v) + k * 4, U32Le) ?? 0
 
-fn long_of(regs: Bytes, v: Int, k: Int) -> Int = bytes.get_i64_le(regs, vat(v) + k * 8) ?? 0
+fn long_of(regs: Span, v: Int, k: Int) -> Int = bytes.try_get_int(regs, vat(v) + k * 8, I64Le) ?? 0
 
 fn xtime(b: Int) -> Int = int.band(int.bxor(int.bshl(b, 1), if int.band(b, 128) != 0 then 27 else 0), 255)
 
@@ -60,21 +60,21 @@ fn times(b: Int, k: Int) -> Int = {
   }
 }
 
-fn rounded(regs: Bytes, d: Int, n: Int, decrypt: Bool) -> Bytes = {
-  var out = bytes.zeros(16)
+fn rounded(regs: Span, d: Int, n: Int, decrypt: Bool) -> Bytes = {
+  var out = bytes.buf(16)
   let table = if decrypt then INVERSE else SBOX
   for k in 0..<16 {
     let r = k % 4
     let c = k / 4
     let from = if decrypt then r + 4 * ((c - r + 4) % 4) else r + 4 * ((c + r) % 4)
     let x = int.bxor(byte_of(regs, d, from), byte_of(regs, n, from))
-    bytes.put_u8(out, k, bits.byte(table, x))
+    bytes.put_int(out, k, bits.byte(table, x), U8)
   }
-  out
+  bytes.freeze(out)
 }
 
-fn mixed(regs: Bytes, n: Int, inverse: Bool) -> Bytes = {
-  var out = bytes.zeros(16)
+fn mixed(regs: Span, n: Int, inverse: Bool) -> Bytes = {
+  var out = bytes.buf(16)
   for c in 0..<4 {
     let a0 = byte_of(regs, n, 4 * c)
     let a1 = byte_of(regs, n, 4 * c + 1)
@@ -92,10 +92,10 @@ fn mixed(regs: Bytes, n: Int, inverse: Bool) -> Bytes = {
       int.bxor(int.bxor(int.bxor(xtime(a0), a0), a1), int.bxor(a2, xtime(a3))),
     ]
     for (r, v) in list.enumerate(column) {
-      bytes.put_u8(out, 4 * c + r, v)
+      bytes.put_int(out, 4 * c + r, v, U8)
     }
   }
-  out
+  bytes.freeze(out)
 }
 
 fn carryless(a: Int, b: Int) -> (Int, Int) = {
@@ -145,23 +145,23 @@ fn hashed(x0: List[Int], y0: List[Int], w: List[Int], first: Bool) -> List[Int] 
   if first then x else y
 }
 
-fn words(regs: Bytes, v: Int) -> List[Int] = [word_of(regs, v, 0), word_of(regs, v, 1), word_of(regs, v, 2), word_of(regs, v, 3)]
+fn words(regs: Span, v: Int) -> List[Int] = [word_of(regs, v, 0), word_of(regs, v, 1), word_of(regs, v, 2), word_of(regs, v, 3)]
 
 fn of_words(ws: List[Int]) -> Bytes = {
-  var out = bytes.zeros(16)
+  var out = bytes.buf(16)
   for (k, w) in list.enumerate(ws) {
-    bytes.put_u32_le(out, k * 4, w)
+    bytes.put_int(out, k * 4, w, U32Le)
   }
-  out
+  bytes.freeze(out)
 }
 
-fn schedule0(regs: Bytes, d: Int, n: Int) -> Bytes = {
+fn schedule0(regs: Span, d: Int, n: Int) -> Bytes = {
   let t = [word_of(regs, d, 1), word_of(regs, d, 2), word_of(regs, d, 3), word_of(regs, n, 0)]
   let w = [word_of(regs, d, 0), word_of(regs, d, 1), word_of(regs, d, 2), word_of(regs, d, 3)]
   of_words(list.range(0, 4) |> list.map((e) => add32(small_sigma0(list.get(t, e) ?? 0), list.get(w, e) ?? 0)))
 }
 
-fn schedule1(regs: Bytes, d: Int, n: Int, mm: Int) -> Bytes = {
+fn schedule1(regs: Span, d: Int, n: Int, mm: Int) -> Bytes = {
   let t0 = [word_of(regs, n, 1), word_of(regs, n, 2), word_of(regs, n, 3), word_of(regs, mm, 0)]
   let r0 = add32(add32(small_sigma1(word_of(regs, mm, 2)), word_of(regs, d, 0)), list.get(t0, 0) ?? 0)
   let r1 = add32(add32(small_sigma1(word_of(regs, mm, 3)), word_of(regs, d, 1)), list.get(t0, 1) ?? 0)
@@ -179,24 +179,24 @@ fn op_of(i: Int) -> Int =
   else if int.band(i, 4292934656) == 1577082880 then 9
   else -1
 
-fn result(regs: Bytes, op: Int, d: Int, n: Int, mm: Int) -> Bytes = match op {
+fn result(regs: Span, op: Int, d: Int, n: Int, mm: Int) -> Bytes = match op {
   0 => rounded(regs, d, n, false),
   1 => rounded(regs, d, n, true),
   2 => mixed(regs, n, false),
   3 => mixed(regs, n, true),
   4 => {
     let (lo, hi) = carryless(long_of(regs, n, 0), long_of(regs, mm, 0))
-    var out = bytes.zeros(16)
-    bytes.put_i64_le(out, 0, lo)
-    bytes.put_i64_le(out, 8, hi)
-    out
+    var out = bytes.buf(16)
+    bytes.put_int(out, 0, lo, I64Le)
+    bytes.put_int(out, 8, hi, I64Le)
+    bytes.freeze(out)
   },
   5 => {
     let (lo, hi) = carryless(long_of(regs, n, 1), long_of(regs, mm, 1))
-    var out = bytes.zeros(16)
-    bytes.put_i64_le(out, 0, lo)
-    bytes.put_i64_le(out, 8, hi)
-    out
+    var out = bytes.buf(16)
+    bytes.put_int(out, 0, lo, I64Le)
+    bytes.put_int(out, 8, hi, I64Le)
+    bytes.freeze(out)
   },
   6 => of_words(hashed(words(regs, d), words(regs, n), words(regs, mm), true)),
   7 => of_words(hashed(words(regs, n), words(regs, d), words(regs, mm), false)),
@@ -204,7 +204,7 @@ fn result(regs: Bytes, op: Int, d: Int, n: Int, mm: Int) -> Bytes = match op {
   _ => schedule1(regs, d, n, mm),
 }
 
-fn execute(mut regs: Bytes, i: Int, flags: Int) -> Int = {
+fn execute(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let op = op_of(i)
   if op < 0 then -1
   else {
@@ -214,9 +214,9 @@ fn execute(mut regs: Bytes, i: Int, flags: Int) -> Int = {
   }
 }
 
-fn put_vec(mut regs: Bytes, v: Int, b: Bytes) -> Unit = bytes.copy_from(regs, b, vat(v), 0, 16)
+fn put_vec(mut regs: Buf, v: Int, b: Span) -> Unit = bytes.copy_from(regs, b, vat(v), 0, 16)
 
-fn vec_of(regs: Bytes, v: Int) -> Bytes = bytes.slice(regs, vat(v), vat(v) + 16)
+fn vec_of(regs: Span, v: Int) -> Bytes = bytes.slice(regs, vat(v), vat(v) + 16)
 
 fn hex_bytes(s: String) -> Bytes =
   bytes.from_list(list.range(0, string.len(s) / 2) |> list.map((k) => int.parse_radix(string.slice(s, k * 2, k * 2 + 2), 16) ?? 0))
@@ -240,7 +240,7 @@ fn expand(key: Bytes) -> List[Bytes] = {
   list.range(0, 11) |> list.map((r) => bytes.from_list(list.slice(w, r * 16, r * 16 + 16)))
 }
 
-fn op(mut regs: Bytes, word: Int, d: Int, n: Int, mm: Int) -> Unit = {
+fn op(mut regs: Buf, word: Int, d: Int, n: Int, mm: Int) -> Unit = {
   let _ = execute(regs, int.bor(int.bor(word, d), int.bor(int.bshl(n, 5), int.bshl(mm, 16))), 0)
 }
 
@@ -248,7 +248,7 @@ fn xor16(a: Bytes, b: Bytes) -> Bytes = bytes.from_list(list.range(0, 16) |> lis
 
 test "AES-128 encrypts and decrypts the FIPS-197 example with AESE, AESMC, AESD and AESIMC" {
   let keys = expand(hex_bytes("000102030405060708090a0b0c0d0e0f"))
-  var regs = bytes.zeros(1024)
+  var regs = bytes.buf(1024)
   put_vec(regs, 0, hex_bytes("00112233445566778899aabbccddeeff"))
   for r in 0..<10 {
     put_vec(regs, 1, list.get(keys, r) ?? bytes.new())
@@ -274,7 +274,7 @@ test "AES-128 encrypts and decrypts the FIPS-197 example with AESE, AESMC, AESD 
 }
 
 test "MixColumns and its inverse follow the FIPS-197 column" {
-  var regs = bytes.zeros(1024)
+  var regs = bytes.buf(1024)
   put_vec(regs, 1, hex_bytes("db135345f20a225c01010101c6c6c6c6"))
   op(regs, 1311270912, 0, 1, 0)
   assert_eq(vec_of(regs, 0), hex_bytes("8e4da1bc9fdc589d01010101c6c6c6c6"))
@@ -283,11 +283,11 @@ test "MixColumns and its inverse follow the FIPS-197 column" {
 }
 
 test "PMULL and PMULL2 multiply without carries into 128 bits" {
-  var regs = bytes.zeros(1024)
-  bytes.put_i64_le(regs, vat(1), 135)
-  bytes.put_i64_le(regs, vat(2), 3)
-  bytes.put_i64_le(regs, vat(1) + 8, int.min_value())
-  bytes.put_i64_le(regs, vat(2) + 8, 6)
+  var regs = bytes.buf(1024)
+  bytes.put_int(regs, vat(1), 135, I64Le)
+  bytes.put_int(regs, vat(2), 3, I64Le)
+  bytes.put_int(regs, vat(1) + 8, int.min_value(), I64Le)
+  bytes.put_int(regs, vat(2) + 8, 6, I64Le)
   op(regs, 249618432, 0, 1, 2)
   assert_eq(long_of(regs, 0, 0), 393)
   assert_eq(long_of(regs, 0, 1), 0)
@@ -310,7 +310,7 @@ let K256 = [
 fn be_words(b: Bytes) -> Bytes = bytes.from_list(list.range(0, 16) |> list.map((k) => bits.byte(b, (k / 4) * 4 + 3 - k % 4)))
 
 test "SHA256H, SHA256H2, SHA256SU0 and SHA256SU1 hash abc" {
-  var regs = bytes.zeros(1024)
+  var regs = bytes.buf(1024)
   put_vec(regs, 0, of_words([1779033703, 3144134277, 1013904242, 2773480762]))
   put_vec(regs, 1, of_words([1359893119, 2600822924, 528734635, 1541459225]))
   let block = hex_bytes("61626380" + string.repeat("00", 59) + "18")
@@ -319,9 +319,9 @@ test "SHA256H, SHA256H2, SHA256SU0 and SHA256SU1 hash abc" {
   }
   for g in 0..<16 {
     let w = 4 + g % 4
-    var plus = bytes.zeros(16)
+    var plus = bytes.buf(16)
     for e in 0..<4 {
-      bytes.put_u32_le(plus, e * 4, add32(word_of(regs, w, e), list.get(K256, g * 4 + e) ?? 0))
+      bytes.put_int(plus, e * 4, add32(word_of(regs, w, e), list.get(K256, g * 4 + e) ?? 0), U32Le)
     }
     put_vec(regs, 8, plus)
     put_vec(regs, 2, vec_of(regs, 0))

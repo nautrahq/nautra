@@ -20,7 +20,7 @@ type Who = { uid: Int, gid: Int, home: String, name: String }
 
 effect fn layer_data(path: String) -> Result[Bytes, String] = {
   let raw = fs.read_bytes(path)!
-  ok(if bytes.get_u8(raw, 0) == some(31) and bytes.get_u8(raw, 1) == some(139) then zlib.gunzip(raw)! else raw)
+  ok(if bytes.try_get_int(raw, 0, U8) == some(31) and bytes.try_get_int(raw, 1, U8) == some(139) then zlib.gunzip(raw)! else raw)
 }
 
 effect fn layered(paths: List[String], parse: Bool) -> Result[Unit, String] = {

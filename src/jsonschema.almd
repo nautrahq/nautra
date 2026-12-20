@@ -296,7 +296,7 @@ local fn unpercent(raw: String) -> String = {
   else {
     let b = bytes.from_string(raw)
     let n = bytes.len(b)
-    var out = bytes.new()
+    var out = bytes.new_buf()
     var i = 0
     while i < n {
       let c = bytes.get(b, i) ?? 0

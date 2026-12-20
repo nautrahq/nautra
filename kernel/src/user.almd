@@ -6,9 +6,9 @@ let ZEROS = bytes.zeros(65536)
 @extern(wasm, "nautra_kernel", "vacate")
 fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
 
-fn vacated(m: Bytes, from: Int, to: Int) -> Bool = to - from >= 1048576 and host_vacate(m, from, to) == 1
+fn vacated(m: Span, from: Int, to: Int) -> Bool = to - from >= 1048576 and host_vacate(m, from, to) == 1
 
-fn clear(mut m: Bytes, from: Int, to: Int) -> Unit = {
+fn clear(mut m: Buf, from: Int, to: Int) -> Unit = {
   let end = int.min(to, bytes.len(m))
   var at = if vacated(m, from, end) then end else from
   while at < end {
@@ -20,42 +20,42 @@ fn clear(mut m: Bytes, from: Int, to: Int) -> Unit = {
 
 // Every read and write of a guest's memory made for a system call goes through these, so how
 // that memory is kept (one flat block today, a table of pages next, ADR-0013 §3) changes here alone.
-fn at_u8(m: Bytes, a: Int) -> Int = bytes.get_u8(m, a) ?? 0
+fn at_u8(m: Bytes, a: Int) -> Int = bytes.try_get_int(m, a, U8) ?? 0
 
-fn at_u16(m: Bytes, a: Int) -> Int = bytes.get_u16_le(m, a) ?? 0
+fn at_u16(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, U16Le) ?? 0
 
-fn at_u32(m: Bytes, a: Int) -> Int = bytes.get_u32_le(m, a) ?? 0
+fn at_u32(m: Bytes, a: Int) -> Int = bytes.try_get_int(m, a, U32Le) ?? 0
 
-fn at_i64(m: Bytes, a: Int) -> Int = bytes.get_i64_le(m, a) ?? 0
+fn at_i64(m: Bytes, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
 
-fn set_u8(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u8(m, a, v)
+fn set_u8(mut m: Buf, a: Int, v: Int) -> Unit = bytes.put_int(m, a, v, U8)
 
-fn set_u16(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u16_le(m, a, v)
+fn set_u16(mut m: Buf, a: Int, v: Int) -> Unit = bytes.put_int(m, a, v, U16Le)
 
-fn set_u32(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_u32_le(m, a, v)
+fn set_u32(mut m: Buf, a: Int, v: Int) -> Unit = bytes.put_int(m, a, v, U32Le)
 
-fn set_i64(mut m: Bytes, a: Int, v: Int) -> Unit = bytes.put_i64_le(m, a, v)
+fn set_i64(mut m: Buf, a: Int, v: Int) -> Unit = bytes.put_int(m, a, v, I64Le)
 
 // The guest's bytes from a up to end, as bytes of the kernel's own.
-fn span(m: Bytes, a: Int, end: Int) -> Bytes = bytes.slice(m, a, end)
+fn span(m: Span, a: Int, end: Int) -> Bytes = bytes.slice(m, a, end)
 
 // n bytes of src from from, written to the guest at a.
-fn copy_in(mut m: Bytes, a: Int, src: Bytes, from: Int, n: Int) -> Unit = bytes.copy_from(m, src, a, from, n)
+fn copy_in(mut m: Buf, a: Int, src: Span, from: Int, n: Int) -> Unit = bytes.copy_from(m, src, a, from, n)
 
 // n bytes of the guest at a, written to dst at at.
-fn copy_out(mut dst: Bytes, at: Int, m: Bytes, a: Int, n: Int) -> Unit = bytes.copy_from(dst, m, at, a, n)
+fn copy_out(mut dst: Buf, at: Int, m: Span, a: Int, n: Int) -> Unit = bytes.copy_from(dst, m, at, a, n)
 
-fn cstring(m: Bytes, a: Int) -> Option[String] = match text_at(m, a, 4096) {
+fn cstring(m: Span, a: Int) -> Option[String] = match text_at(m, a, 4096) {
   some(b) => some(bytes.to_string_lossy(b)),
   none => none,
 }
 
-fn text_at(m: Bytes, a: Int, most: Int) -> Option[Bytes] =
+fn text_at(m: Span, a: Int, most: Int) -> Option[Bytes] =
   if a < 4096 or a >= bytes.len(m) then none
   else {
     let limit = int.min(a + most, bytes.len(m))
     var end = a
-    while end < limit and (bytes.get_u8(m, end) ?? 0) != 0 {
+    while end < limit and (bytes.try_get_int(m, end, U8) ?? 0) != 0 {
       end = end + 1
     }
     if end == limit then none else some(bytes.slice(m, a, end))
@@ -63,57 +63,57 @@ fn text_at(m: Bytes, a: Int, most: Int) -> Option[Bytes] =
 
 // Nothing is read or written for a length of 0, so any address will do, as Linux's access_ok
 // has it: node writes a child's empty output with write(2, NULL, 0) and expects 0, not EFAULT.
-fn fits(m: Bytes, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and a <= bytes.len(m) - n)
+fn fits(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and a <= bytes.len(m) - n)
 
-fn give(mut m: Bytes, a: Int, b: Bytes) -> Bool =
+fn give(mut m: Buf, a: Int, b: Span) -> Bool =
   if not fits(m, a, bytes.len(b)) then false
   else {
     bytes.copy_from(m, b, a, 0, bytes.len(b))
     true
   }
 
-fn take(m: Bytes, a: Int, n: Int) -> Option[Bytes] = if fits(m, a, n) then some(bytes.slice(m, a, a + n)) else none
+fn take(m: Span, a: Int, n: Int) -> Option[Bytes] = if fits(m, a, n) then some(bytes.slice(m, a, a + n)) else none
 
-fn long(m: Bytes, a: Int) -> Int = if fits(m, a, 8) then bytes.get_i64_le(m, a) ?? 0 else 0
+fn long(m: Span, a: Int) -> Int = if fits(m, a, 8) then bytes.try_get_int(m, a, I64Le) ?? 0 else 0
 
-fn word(m: Bytes, a: Int) -> Int = if fits(m, a, 4) then bytes.get_u32_le(m, a) ?? 0 else 0
+fn word(m: Span, a: Int) -> Int = if fits(m, a, 4) then bytes.try_get_int(m, a, U32Le) ?? 0 else 0
 
-fn int32(m: Bytes, a: Int) -> Int = signed(word(m, a))
+fn int32(m: Span, a: Int) -> Int = signed(word(m, a))
 
 fn signed(v: Int) -> Int = {
   let low = int.band(v, 4294967295)
   if low >= 2147483648 then low - 4294967296 else low
 }
 
-fn give_word(mut m: Bytes, a: Int, v: Int) -> Bool =
+fn give_word(mut m: Buf, a: Int, v: Int) -> Bool =
   if fits(m, a, 4) then {
-    bytes.put_u32_le(m, a, int.band(v, 4294967295))
+    bytes.put_int(m, a, int.band(v, 4294967295), U32Le)
     true
   } else false
 
-fn give_long(mut m: Bytes, a: Int, v: Int) -> Bool =
+fn give_long(mut m: Buf, a: Int, v: Int) -> Bool =
   if fits(m, a, 8) then {
-    bytes.put_i64_le(m, a, v)
+    bytes.put_int(m, a, v, I64Le)
     true
   } else false
 
 fn longs(values: List[Int]) -> Bytes = {
-  var b = bytes.zeros(list.len(values) * 8)
+  var b = bytes.buf(list.len(values) * 8)
   for (k, v) in list.enumerate(values) {
-    bytes.put_i64_le(b, k * 8, v)
+    bytes.put_int(b, k * 8, v, I64Le)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn words(values: List[Int]) -> Bytes = {
-  var b = bytes.zeros(list.len(values) * 4)
+  var b = bytes.buf(list.len(values) * 4)
   for (k, v) in list.enumerate(values) {
-    bytes.put_u32_le(b, k * 4, int.band(v, 4294967295))
+    bytes.put_int(b, k * 4, int.band(v, 4294967295), U32Le)
   }
-  b
+  bytes.freeze(b)
 }
 
-fn time_at(m: Bytes, a: Int) -> Option[Int] =
+fn time_at(m: Span, a: Int) -> Option[Int] =
   if not fits(m, a, 16) then none
   else {
     let s = long(m, a)

@@ -6,13 +6,13 @@ import io
 fn spot(k: Int) -> Int = 65536 + k * 8
 
 fn state(nums: List[Int], at: Int) -> Bytes = {
-  var regs = cpu.fresh()
+  var regs = bytes.thaw(cpu.fresh())
   for k in list.range(0, 31) {
     cpu.set_x(regs, k, list.get(nums, 1 + k) ?? 0)
   }
   cpu.set_flags(regs, list.get(nums, 32) ?? 0)
   for k in list.range(0, 64) {
-    bytes.put_i64_le(regs, cpu.at_v() + k * 8, list.get(nums, 33 + k) ?? 0)
+    bytes.put_int(regs, cpu.at_v() + k * 8, list.get(nums, 33 + k) ?? 0, I64Le)
   }
   match list.get(nums, 97) {
     some(sp) => cpu.set_xs(regs, 31, sp),
@@ -23,13 +23,13 @@ fn state(nums: List[Int], at: Int) -> Bytes = {
     none => (),
   }
   cpu.set_pc(regs, at)
-  regs
+  bytes.freeze(regs)
 }
 
-fn shown(regs: Bytes) -> List[Int] =
+fn shown(regs: Span) -> List[Int] =
   (list.range(0, 31) |> list.map((k) => cpu.x(regs, k)))
     + [cpu.flags(regs), cpu.pc(regs), cpu.stop(regs), cpu.xs(regs, 31), cpu.word(regs, cpu.at_reserved())]
-    + (list.range(0, 64) |> list.map((k) => bytes.get_i64_le(regs, cpu.at_v() + k * 8) ?? 0))
+    + (list.range(0, 64) |> list.map((k) => bytes.try_get_int(regs, cpu.at_v() + k * 8, I64Le) ?? 0))
 
 fn label(k: Int) -> String =
   if k < 31 then "x${k}"
@@ -41,14 +41,14 @@ fn label(k: Int) -> String =
   else "v${(k - 36) / 2}.${if (k - 36) % 2 == 0 then "lo" else "hi"}"
 
 fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
-  var m = bytes.zeros(131072)
+  var m = bytes.buf(131072)
   for k in list.range(81920, 131072) {
-    bytes.put_u8(m, k, int.band(k * 2654435761 + space, 255))
+    bytes.put_int(m, k, int.band(k * 2654435761 + space, 255), U8)
   }
   for (k, nums) in list.enumerate(lines) {
-    bytes.put_u32_le(m, spot(k), list.get(nums, 0) ?? 0)
+    bytes.put_int(m, spot(k), list.get(nums, 0) ?? 0, U32Le)
   }
-  var theirs = bytes.slice(m, 0, bytes.len(m))
+  var theirs = bytes.thaw(bytes.slice(m, 0, bytes.len(m)))
   let cache = bytes.zeros(1048576)
   let others = list.range(0, list.len(lines)) |> list.fold(map.new(), (acc, k) => map.set(acc, spot(k), -1))
   let built = list.enumerate(lines) |> list.filter_map(((k, _)) => translate.region(m, spot(k), space, map.new(), others))
@@ -64,10 +64,10 @@ fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
   var translated = 0
   var differ: List[String] = []
   for (k, nums) in list.enumerate(lines) {
-    var expected = state(nums, spot(k))
-    var got = state(nums, spot(k))
-    bytes.put_u32_le(m, spot(k), list.get(nums, 0) ?? 0)
-    bytes.put_u32_le(theirs, spot(k), list.get(nums, 0) ?? 0)
+    var expected = bytes.thaw(state(nums, spot(k)))
+    var got = bytes.thaw(state(nums, spot(k)))
+    bytes.put_int(m, spot(k), list.get(nums, 0) ?? 0, U32Le)
+    bytes.put_int(theirs, spot(k), list.get(nums, 0) ?? 0, U32Le)
     cpu.step(m, expected)
     let ran = if base < 0 then 0 else jit.enter(space, theirs, got, cache, 1)
     if ran == 0 then cpu.step(theirs, got)

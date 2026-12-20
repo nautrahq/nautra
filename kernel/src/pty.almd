@@ -13,15 +13,15 @@ fn start() -> Unit = {
 }
 
 fn modes() -> Bytes = {
-  var b = bytes.zeros(36)
-  bytes.put_u32_le(b, 0, 1280)
-  bytes.put_u32_le(b, 4, 5)
-  bytes.put_u32_le(b, 8, 191)
-  bytes.put_u32_le(b, 12, 35387)
+  var b = bytes.buf(36)
+  bytes.put_int(b, 0, 1280, U32Le)
+  bytes.put_int(b, 4, 5, U32Le)
+  bytes.put_int(b, 8, 191, U32Le)
+  bytes.put_int(b, 12, 35387, U32Le)
   for (k, c) in list.enumerate([3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22]) {
-    bytes.put_u8(b, 17 + k, c)
+    bytes.put_int(b, 17 + k, c, U8)
   }
-  b
+  bytes.freeze(b)
 }
 
 fn get(n: Int) -> Pty = map.get(PTYS, n) ?? { typed: bytes.new(), line: bytes.new(), shown: bytes.new(), modes: modes(), size: bytes.zeros(8), masters: 0, slaves: 0, seen: false, group: 0 }
@@ -40,7 +40,7 @@ fn drop(n: Int) -> Unit = {
   PTYS = map.remove(PTYS, n)
 }
 
-fn flag(p: Pty, at: Int, bit: Int) -> Bool = int.band(bytes.get_u32_le(p.modes, at) ?? 0, bit) != 0
+fn flag(p: Pty, at: Int, bit: Int) -> Bool = int.band(bytes.try_get_int(p.modes, at, U32Le) ?? 0, bit) != 0
 
 fn master(n: Int) -> Int = state.master_kind() * 4294967296 + n
 
@@ -49,21 +49,21 @@ fn slave(n: Int) -> Int = state.slave_kind() * 4294967296 + n
 fn one(c: Int) -> Bytes = bytes.from_list([c])
 
 fn shown_as(p: Pty, b: Bytes) -> Bytes = {
-  var out = bytes.new()
+  var out = bytes.new_buf()
   for c in bytes.to_list(b) {
     if c == 10 and flag(p, 4, 1) and flag(p, 4, 4) then {
       bytes.push(out, 13)
       bytes.push(out, 10)
     } else bytes.push(out, c)
   }
-  out
+  bytes.freeze(out)
 }
 
 fn type_in(n: Int, b: Bytes) -> Int = {
   var p = get(n)
   for raw in bytes.to_list(b) {
     let c = if raw == 13 and flag(p, 0, 256) then 10 else raw
-    let cc = (k: Int) => bytes.get_u8(p.modes, 17 + k) ?? 0
+    let cc = (k: Int) => bytes.try_get_int(p.modes, 17 + k, U8) ?? 0
     let sig = if not flag(p, 12, 1) then 0 else if c == cc(0) then 2 else if c == cc(1) then 3 else if c == cc(10) then 20 else 0
     let echo = flag(p, 12, 8)
     if sig != 0 then {
@@ -101,7 +101,7 @@ fn print(n: Int, b: Bytes) -> Int = {
   }
 }
 
-fn read_master(n: Int, mut m: Bytes, at: Int, count: Int) -> Int = {
+fn read_master(n: Int, mut m: Buf, at: Int, count: Int) -> Int = {
   let p = get(n)
   if bytes.len(p.shown) == 0 then (if p.slaves <= 0 then -5 else -11)
   else {
@@ -113,9 +113,9 @@ fn read_master(n: Int, mut m: Bytes, at: Int, count: Int) -> Int = {
   }
 }
 
-fn line_end(b: Bytes, at: Int) -> Int = if at >= bytes.len(b) then at else if bytes.get_u8(b, at) == some(10) then at + 1 else line_end(b, at + 1)
+fn line_end(b: Bytes, at: Int) -> Int = if at >= bytes.len(b) then at else if bytes.try_get_int(b, at, U8) == some(10) then at + 1 else line_end(b, at + 1)
 
-fn read_slave(n: Int, mut m: Bytes, at: Int, count: Int) -> Int = {
+fn read_slave(n: Int, mut m: Buf, at: Int, count: Int) -> Int = {
   let p = get(n)
   if p.seen and bytes.len(p.typed) == 0 then {
     PTYS[n] = { ...p, seen: false }
@@ -137,7 +137,7 @@ fn ready(n: Int, is_master: Bool) -> Int = {
   else int.bor(if bytes.len(p.typed) > 0 or p.seen or p.masters <= 0 then 1 else 0, if p.masters <= 0 then 16 else 4)
 }
 
-fn control(mut m: Bytes, n: Int, request: Int, at: Int) -> Int = {
+fn control(mut m: Buf, n: Int, request: Int, at: Int) -> Int = {
   let p = get(n)
   match request {
     21505 => if user.give(m, at, p.modes) then 0 else -14,
@@ -176,7 +176,7 @@ fn control(mut m: Bytes, n: Int, request: Int, at: Int) -> Int = {
   }
 }
 
-fn set_modes(m: Bytes, n: Int, at: Int) -> Int = match user.take(m, at, 36) {
+fn set_modes(m: Span, n: Int, at: Int) -> Int = match user.take(m, at, 36) {
   some(b) => {
     PTYS[n] = { ...get(n), modes: b }
     0
