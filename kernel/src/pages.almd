@@ -144,14 +144,20 @@ fn fresh(least: Int) -> Bytes = {
 }
 
 // Room for n more bytes at the end of what is used, the block doubled when it
-// is short. Its old bytes are copied once, and given back to the host at
-// once, so the old block holds no memory after; it is never copied for a page.
+// is short. Its old bytes are copied once, a MiB at a time, each MiB given
+// back to the host as soon as it is copied, so the two blocks together hold
+// no more than the old one did; it is never copied for a page.
 fn roomy(mut m: Bytes, n: Int) -> Unit = {
   let next = word(m, next_at())
   if next + n > bytes.len(m) then {
     var wide = bytes.zeros(int.max(bytes.len(m) * 2, next + n + 16 * 65536))
-    bytes.copy_from(wide, m, 0, 0, next)
-    let _ = host_vacate(m, 0, next)
+    var k = 0
+    while k < next {
+      let piece = int.min(1048576, next - k)
+      bytes.copy_from(wide, m, k, k, piece)
+      let _ = host_vacate(m, k, k + piece)
+      k = k + piece
+    }
     m = wide
   }
 }
@@ -173,20 +179,23 @@ fn place(mut m: Bytes, a: Int) -> Bool =
     let f = if spare != 0 then {
       let after = word(m, spare)
       bytes.put_i64_le(m, spare_at(), after)
-      bytes.copy_from(m, bytes.zeros(65536), spare, 0, 65536)
+      bytes.put_i64_le(m, spare, 0)
       spare
     } else taken(m, 65536)
     bytes.put_i64_le(m, slot, f)
     true
   }
 
-// The page of a gives its frame back: it reads as zeros when next touched.
+// The page of a gives its frame back to the host, which makes it zeros that
+// hold no memory, and to the spare frames, linked through their first word:
+// so a frame placed again is zeros once that word is cleared.
 fn release(mut m: Bytes, a: Int) -> Unit =
   if has(m, a) then {
     let slot = slot_of(m, a)
     let f = word(m, slot)
     bytes.put_i64_le(m, slot, 0)
     forget(m, a)
+    if host_vacate(m, f, f + 65536) != 1 then bytes.copy_from(m, bytes.zeros(65536), f, 0, 65536)
     let spare = word(m, spare_at())
     bytes.put_i64_le(m, f, spare)
     bytes.put_i64_le(m, spare_at(), f)
