@@ -1,0 +1,2 @@
+nautra: the image declares what this run does not grant: --allow-net *  -i  -p PORT:PORT  Proc (no run can give it)
+nautra: each POST runs the workload: http://127.0.0.1:8095/invocations

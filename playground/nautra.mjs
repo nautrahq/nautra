@@ -3,6 +3,8 @@ import { run as sealed } from "./sealed.mjs";
 const SUCCESS = 0, BADF = 8, NOENT = 44, INVAL = 28, NOTDIR = 54, ROFS = 69;
 const PAYLOAD = 12;
 const AT_PC = 256, AT_STOP = 280, AT_CACHE = 400, CACHE_SLOTS = 65536;
+// The guest registers a translated region takes and passes on as arguments (kernel/src/translate.almd).
+const CARRIED = [0, 1, 2, 3, 19, 20, 21, 31];
 const enc = new TextEncoder();
 
 class Exit extends Error {
@@ -80,7 +82,7 @@ const tailCalls = !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent)
 //   none(pc) = -1                    what a region is given for find
 //   go(mem, size, regs, budget, done, cache, slot):
 //     loop
-//       total = code[slot](mem, size, regs, budget, done, regs.pc)
+//       total = code[slot](mem, size, regs, budget, done, regs.pc, the carried registers)
 //       if total <= done, return done;  done = total
 //       if done >= budget or regs.stop, return done
 //       slot = the cache's answer for regs.pc, or find(regs.pc);  if slot < 0, return done
@@ -94,7 +96,7 @@ const load = (offset) => [0x29, 3, ...uleb(offset)];
 const leave = [0x04, 0x40, ...get(4), 0x0f, 0x0b]; // if: return done
 const LOOP = new Uint8Array([
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-  ...section(1, [3, 0x60, 6, I32, I64, I32, I64, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
+  ...section(1, [3, 0x60, 14, I32, I64, I32, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
   ...section(2, [3, ...named("env"), ...named("memory"), 2, 0, 0, ...named("env"), ...named("code"), 1, 0x70, 0, 0, ...named("env"), ...named("find"), 0, 1]),
   ...section(3, [2, 1, 2]),
   ...section(7, [2, ...named("none"), 0, 1, ...named("go"), 0, 2]),
@@ -103,7 +105,7 @@ const LOOP = new Uint8Array([
     ...func([3, 1, I64, 1, I64, 1, I32], [
       0x03, 0x40,
       ...get(2), ...load(AT_PC), ...set(8),
-      ...get(0), ...get(1), ...get(2), ...get(3), ...get(4), ...get(8), ...get(6), 0x11, 0, 0, ...set(7),
+      ...get(0), ...get(1), ...get(2), ...get(3), ...get(4), ...get(8), ...CARRIED.flatMap((n) => [...get(2), ...load(n * 8)]), ...get(6), 0x11, 0, 0, ...set(7),
       ...get(7), ...get(4), 0x57, ...leave,
       ...get(7), ...set(4),
       ...get(4), ...get(3), 0x59, ...leave,
@@ -337,7 +339,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
         const slot = jit.entries.get(`${space}:${pc}`);
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
-        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done, pc);
+        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done, pc, ...CARRIED.map((n) => dv().getBigInt64(r.base + n * 8, true)));
         if (total <= done) break;
         done = total;
       }
