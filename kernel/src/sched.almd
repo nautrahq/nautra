@@ -951,6 +951,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     state.put_proc({ ...state.us(), space: held })
                   } else {
                     maps.emptied(m, held)
+                    pages.given_back(m)
                     m = bytes.new()
                     m = pages.fresh(0)
                   }

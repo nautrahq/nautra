@@ -1,12 +1,9 @@
 import self.pages
+import self.pool
 
 fn page(n: Int) -> Int = (n + 4095) / 4096 * 4096
 
-@extern(rs, "host", "nk_vacate")
-@extern(wasm, "nautra_kernel", "vacate")
-fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
-
-fn vacated(m: Bytes, from: Int, to: Int) -> Bool = to - from >= 1048576 and host_vacate(m, from, to) == 1
+fn vacated(m: Bytes, from: Int, to: Int) -> Bool = pool.vacated(m, from, to)
 
 // The guest's bytes from from up to to read as zeros; whole pages give their frames back.
 fn clear(mut m: Bytes, from: Int, to: Int) -> Unit = pages.zero(m, int.max(from, 4096), to)

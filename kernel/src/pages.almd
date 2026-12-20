@@ -17,6 +17,8 @@
 // A page with no frame has never been touched, or was given back: it reads as
 // zeros once it is given one.
 
+import self.pool
+
 @extern(rs, "host", "nk_vacate")
 @extern(wasm, "nautra_kernel", "vacate")
 fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
@@ -138,7 +140,7 @@ fn whole(m: Bytes, a: Int, n: Int) -> Bool = n >= 0 and int.band(a, 65535) + n <
 
 // A fresh space: no table but the top one, nothing to give back.
 fn fresh(least: Int) -> Bytes = {
-  var m = bytes.zeros(int.max(least, first() + 16 * 65536))
+  var m = pool.blank(int.max(least, first() + 16 * 65536))
   bytes.put_i64_le(m, next_at(), first())
   m
 }
@@ -150,15 +152,17 @@ fn fresh(least: Int) -> Bytes = {
 fn roomy(mut m: Bytes, n: Int) -> Unit = {
   let next = word(m, next_at())
   if next + n > bytes.len(m) then {
-    var wide = bytes.zeros(int.max(bytes.len(m) * 2, next + n + 16 * 65536))
+    var wide = pool.blank(int.max(bytes.len(m) * 2, next + n + 16 * 65536))
     var k = 0
     while k < next {
       let piece = int.min(1048576, next - k)
       bytes.copy_from(wide, m, k, k, piece)
-      let _ = host_vacate(m, k, k + piece)
+      pool.cleared(m, k, k + piece)
       k = k + piece
     }
+    let old = m
     m = wide
+    pool.spare(old)
   }
 }
 
@@ -208,7 +212,7 @@ fn used(m: Bytes) -> Int = word(m, next_at())
 // what is used is copied; the rest is zeros never touched, which hold no memory.
 fn copied(m: Bytes) -> Bytes = {
   let next = word(m, next_at())
-  var out = bytes.zeros(bytes.len(m))
+  var out = pool.blank(bytes.len(m))
   bytes.copy_from(out, m, 0, 0, next)
   out
 }
@@ -296,3 +300,11 @@ test "unmarked pages give their frames back and are no longer the guest's; zeroe
   unmark(m, 262144, 327680)
   assert(not mapped(m, 262200))
 }
+
+// A space no longer used: its block goes back to the pool, as zeros.
+fn given_back(mut m: Bytes) -> Unit =
+  if bytes.len(m) > 0 then {
+    let n = word(m, next_at())
+    pool.cleared(m, 0, n)
+    pool.spare(m)
+  }
