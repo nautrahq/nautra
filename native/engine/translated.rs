@@ -12,7 +12,8 @@ use wasmtime::{Caller, Error, Extern, Func, Linker, Memory, Module, Ref, RefType
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
 
-type Entry = TypedFunc<(i32, i64, i32, i64, i64, i64), i64>;
+type Carried = (i64, i64, i64, i64, i64, i64, i64, i64);
+type Entry = TypedFunc<(i32, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64), i64>;
 
 #[derive(Default, Clone, Copy)]
 struct Quick(u64);
@@ -361,7 +362,7 @@ impl Drop for Translated {
 impl Translated {
     pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool)) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join("translated-6"));
+        made.kept = dir.map(|dir| dir.join("translated-7"));
         made.flags = flags;
         made
     }
@@ -543,7 +544,7 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-const TYPES: [u8; 24] = [3, 96, 6, 127, 126, 127, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0];
+const TYPES: [u8; 32] = [3, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0];
 const IMPORTED_FUNCTIONS: usize = 2;
 
 fn imports() -> Vec<u8> {
@@ -761,7 +762,7 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         if slot >= caller.data().translated.modules.len() as u64 {
             continue;
         }
-        let run = instance.get_typed_func::<(i32, i64, i32, i64, i64, i64), i64>(&mut *caller, &k.to_string())?;
+        let run = instance.get_typed_func::<(i32, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64), i64>(&mut *caller, &k.to_string())?;
         table.set(&mut *caller, slot, Ref::Func(Some(*run.func())))?;
         caller.data_mut().translated.modules[slot as usize] = Some(run);
     }
@@ -830,7 +831,7 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    let (from, to) = (from.join("translated-6"), to.join("translated-6"));
+    let (from, to) = (from.join("translated-7"), to.join("translated-7"));
     if !to.exists() {
         if let Some(parent) = to.parent() {
             private_dir(parent);
@@ -1185,7 +1186,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                         run
                     }
                 };
-                let total = run.call_async(&mut caller, (mbase as u32 as i32, msize as i64, rbase as u32 as i32, budget, done, pc)).await?;
+                let c: Carried = {
+                    let data = memory.data(&caller);
+                    let r = |n: usize| long(data, rbase + n * 8).unwrap_or(0);
+                    (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
+                };
+                let total = run.call_async(&mut caller, (mbase as u32 as i32, msize as i64, rbase as u32 as i32, budget, done, pc, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
                 if total <= done {
                     probe(10);
                     break;

@@ -14,21 +14,39 @@ fn l_rb() -> Int = 2
 fn l_budget() -> Int = 3
 fn l_done() -> Int = 4
 fn l_pc() -> Int = 5
-fn l_a() -> Int = 6
-fn l_t() -> Int = 7
-fn l_u() -> Int = 8
-fn l_v() -> Int = 9
-fn l_w() -> Int = 10
-fn l_lim() -> Int = 11
-fn l_f() -> Int = 12
-fn l_s() -> Int = 13
-fn l_p() -> Int = 14
-fn l_q() -> Int = 15
-fn l_r1() -> Int = 16
-fn l_r2() -> Int = 17
-fn l_cache(n: Int) -> Int = 18 + n
-fn l_xp() -> Int = 51
-fn l_xj() -> Int = 52
+fn l_a() -> Int = 14
+fn l_t() -> Int = 15
+fn l_u() -> Int = 16
+fn l_v() -> Int = 17
+fn l_w() -> Int = 18
+fn l_lim() -> Int = 19
+fn l_f() -> Int = 20
+fn l_s() -> Int = 21
+fn l_p() -> Int = 22
+fn l_q() -> Int = 23
+fn l_r1() -> Int = 24
+fn l_r2() -> Int = 25
+fn carried_regs() -> List[Int] = [0, 1, 2, 3, 19, 20, 21, 31]
+
+fn carried_at(n: Int) -> Int = list.index_of(carried_regs(), n) ?? -1
+
+fn carried(n: Int) -> Bool = carried_at(n) >= 0
+
+fn l_cache(n: Int) -> Int = if carried(n) then 6 + carried_at(n) else 26 + n
+
+fn spill_carried(mut out: Bytes) -> Unit =
+  for n in carried_regs() {
+    g(out, l_rb())
+    g(out, l_cache(n))
+    wasm.access(out, 55, 3, home(n))
+  }
+
+fn pass_carried(mut out: Bytes) -> Unit =
+  for n in carried_regs() {
+    g(out, l_cache(n))
+  }
+fn l_xp() -> Int = 59
+fn l_xj() -> Int = 60
 fn extra_locals() -> Int = 47
 fn cached_flags() -> Int = 32
 
@@ -61,7 +79,7 @@ fn regstore(mut out: Bytes, at: Int) -> Unit = {
 fn home(n: Int) -> Int = if n == cached_flags() then 264 else n * 8
 
 fn cached(mut out: Bytes, n: Int) -> Unit =
-  if (bits.byte(out, n)) != 0 then g(out, l_cache(n))
+  if (bits.byte(out, n)) != 0 or carried(n) then g(out, l_cache(n))
   else {
     regload(out, home(n))
     wasm.tee(out, l_cache(n))
@@ -75,7 +93,7 @@ fn cache(mut out: Bytes, n: Int) -> Unit = {
 
 fn flush(mut out: Bytes, st: Bytes) -> Unit =
   for n in list.range(0, 33) {
-    if (bits.byte(st, n)) >= 3 then {
+    if (bits.byte(st, n)) >= 3 and not carried(n) then {
       g(out, l_rb())
       g(out, l_cache(n))
       wasm.access(out, 55, 3, home(n))
@@ -118,14 +136,16 @@ fn exit_depth(st: Bytes) -> Int = bits.byte(st, 40)
 
 fn state_size() -> Int = 48
 
-fn own_flush(mut out: Bytes) -> Unit =
+fn own_flush(mut out: Bytes) -> Unit = {
   for n in list.range(0, 33) {
-    if (bits.byte(out, n)) >= 3 then {
+    if (bits.byte(out, n)) >= 3 and not carried(n) then {
       g(out, l_rb())
       g(out, l_cache(n))
       wasm.access(out, 55, 3, home(n))
     }
   }
+  spill_carried(out)
+}
 
 fn leave(mut out: Bytes, pc: Int, j: Int) -> Unit = {
   mark(out, pc, j)
@@ -1615,7 +1635,7 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
       o(code, 2)
       o(code, 64)
       for r in list.range(0, 33) {
-        if (bits.byte(written, r)) == 3 then {
+        if (bits.byte(written, r)) == 3 and not carried(r) then {
           regload(code, home(r))
           s(code, l_cache(r))
         }
@@ -1702,6 +1722,7 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     o(code, 83)
     o(code, 4)
     o(code, 64)
+    spill_carried(code)
     g(code, l_done())
     o(code, 15)
     o(code, 11)
@@ -1711,6 +1732,7 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     g(code, l_budget())
     g(code, l_done())
     g(code, l_pc())
+    pass_carried(code)
     g(code, l_a())
     o(code, 167)
     o(code, 19)
@@ -1719,6 +1741,7 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     o(code, 11)
     o(code, 11)
     flush(code, preset)
+    spill_carried(code)
     g(code, l_rb())
     g(code, l_xp())
     wasm.access(code, 55, 3, 256)

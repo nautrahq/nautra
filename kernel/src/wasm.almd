@@ -85,7 +85,7 @@ fn section(mut out: Bytes, id: Int, body: Bytes) -> Unit = {
 fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0])
-  section(out, 1, bytes.from_list([3, 96, 6, 127, 126, 127, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0]))
+  section(out, 1, bytes.from_list([3, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0]))
   var imports = bytes.new()
   uleb(imports, 4)
   name(imports, "env")
