@@ -361,7 +361,7 @@ impl Drop for Translated {
 impl Translated {
     pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool)) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join("translated-6"));
+        made.kept = dir.map(|dir| dir.join("translated-7"));
         made.flags = flags;
         made
     }
@@ -866,7 +866,7 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    let (from, to) = (from.join("translated-6"), to.join("translated-6"));
+    let (from, to) = (from.join("translated-7"), to.join("translated-7"));
     if !to.exists() {
         if let Some(parent) = to.parent() {
             private_dir(parent);
