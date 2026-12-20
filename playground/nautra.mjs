@@ -80,7 +80,7 @@ const tailCalls = !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent)
 //   none(pc) = -1                    what a region is given for find
 //   go(mem, size, regs, budget, done, cache, slot):
 //     loop
-//       total = code[slot](mem, size, regs, budget, done)
+//       total = code[slot](mem, size, regs, budget, done, regs.pc)
 //       if total <= done, return done;  done = total
 //       if done >= budget or regs.stop, return done
 //       slot = the cache's answer for regs.pc, or find(regs.pc);  if slot < 0, return done
@@ -94,7 +94,7 @@ const load = (offset) => [0x29, 3, ...uleb(offset)];
 const leave = [0x04, 0x40, ...get(4), 0x0f, 0x0b]; // if: return done
 const LOOP = new Uint8Array([
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-  ...section(1, [3, 0x60, 5, I32, I64, I32, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
+  ...section(1, [3, 0x60, 6, I32, I64, I32, I64, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
   ...section(2, [3, ...named("env"), ...named("memory"), 2, 0, 0, ...named("env"), ...named("code"), 1, 0x70, 0, 0, ...named("env"), ...named("find"), 0, 1]),
   ...section(3, [2, 1, 2]),
   ...section(7, [2, ...named("none"), 0, 1, ...named("go"), 0, 2]),
@@ -102,7 +102,8 @@ const LOOP = new Uint8Array([
     ...func([0], [0x41, 0x7f]),
     ...func([3, 1, I64, 1, I64, 1, I32], [
       0x03, 0x40,
-      ...get(0), ...get(1), ...get(2), ...get(3), ...get(4), ...get(6), 0x11, 0, 0, ...set(7),
+      ...get(2), ...load(AT_PC), ...set(8),
+      ...get(0), ...get(1), ...get(2), ...get(3), ...get(4), ...get(8), ...get(6), 0x11, 0, 0, ...set(7),
       ...get(7), ...get(4), 0x57, ...leave,
       ...get(7), ...set(4),
       ...get(4), ...get(3), 0x59, ...leave,
@@ -332,10 +333,11 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       let done = 0n;
       while (done < budget) {
         if (dv().getBigInt64(r.base + AT_STOP, true) !== 0n) break;
-        const slot = jit.entries.get(`${space}:${dv().getBigInt64(r.base + AT_PC, true)}`);
+        const pc = dv().getBigInt64(r.base + AT_PC, true);
+        const slot = jit.entries.get(`${space}:${pc}`);
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
-        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done);
+        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done, pc);
         if (total <= done) break;
         done = total;
       }

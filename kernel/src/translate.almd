@@ -29,7 +29,7 @@ fn l_r2() -> Int = 17
 fn l_cache(n: Int) -> Int = 18 + n
 fn l_xp() -> Int = 51
 fn l_xj() -> Int = 52
-fn extra_locals() -> Int = 48
+fn extra_locals() -> Int = 47
 fn cached_flags() -> Int = 32
 
 fn most_blocks() -> Int = 64
@@ -1547,8 +1547,6 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     let index_of = list.enumerate(pieces) |> list.fold(map.new(), (acc, (idx, p)) => map.set(acc, p.head, idx))
     var preset = bytes.zeros(48)
     var code = bytes.new()
-    regload(code, 256)
-    s(code, l_pc())
     g(code, l_msize())
     k(code, 4096 + slack())
     o(code, 125)
@@ -1704,6 +1702,7 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     g(code, l_rb())
     g(code, l_budget())
     g(code, l_done())
+    g(code, l_pc())
     g(code, l_a())
     o(code, 167)
     o(code, 19)
