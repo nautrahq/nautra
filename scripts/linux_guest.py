@@ -301,6 +301,7 @@ early = ask("POST", "/early", b"u" * 1000); time.sleep(1); print("an answer to a
 code, out, err, took = run("--allow-net", f"evil.test:{evil}", "--allow-net", f"127.0.0.0/8:{evil}", "-e", f"EVIL=evil.test:{evil}", image, "python3", "-c", use)
 expect("a slow connection holds up no other, and none fills memory", out.split("\n")[:4] == ["during a stalled upload 401 quick", "the upload then ends 401", "a download nobody reads is whole once read 96", "an answer to a body nobody read is whole 8"], (code, out, err, took))
 expect(f"nautra held {peak} MiB at most meanwhile", 0 < peak < 256 + 200, held_by)
+print("     held by:", held_by, flush=True)
 big = "0123456789abcdef" * (12 << 16)
 code, out, err, _ = run("-i", image, "sh", "-c", "sleep 2; wc -c", stdin=big)
 expect("standard input larger than a window arrives whole", out.strip() == str(len(big)), (code, out, err))
