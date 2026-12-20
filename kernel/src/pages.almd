@@ -17,6 +17,10 @@
 // A page with no frame has never been touched, or was given back: it reads as
 // zeros once it is given one.
 
+@extern(rs, "host", "nk_vacate")
+@extern(wasm, "nautra_kernel", "vacate")
+fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
+
 fn size() -> Int = 65536
 
 fn top() -> Int = 65536
@@ -140,12 +144,14 @@ fn fresh(least: Int) -> Bytes = {
 }
 
 // Room for n more bytes at the end of what is used, the block doubled when it
-// is short. Its old bytes are copied once; it is never copied for a page.
+// is short. Its old bytes are copied once, and given back to the host at
+// once, so the old block holds no memory after; it is never copied for a page.
 fn roomy(mut m: Bytes, n: Int) -> Unit = {
   let next = word(m, next_at())
   if next + n > bytes.len(m) then {
     var wide = bytes.zeros(int.max(bytes.len(m) * 2, next + n + 16 * 65536))
     bytes.copy_from(wide, m, 0, 0, next)
+    let _ = host_vacate(m, 0, next)
     m = wide
   }
 }
@@ -189,8 +195,14 @@ fn release(mut m: Bytes, a: Int) -> Unit =
 // How many bytes of the block the table and frames take.
 fn used(m: Bytes) -> Int = word(m, next_at())
 
-// A copy of the whole space, for fork: the same table, the same frames.
-fn copied(m: Bytes) -> Bytes = bytes.slice(m, 0, bytes.len(m))
+// A copy of the whole space, for fork: the same table, the same frames. Only
+// what is used is copied; the rest is zeros never touched, which hold no memory.
+fn copied(m: Bytes) -> Bytes = {
+  let next = word(m, next_at())
+  var out = bytes.zeros(bytes.len(m))
+  bytes.copy_from(out, m, 0, 0, next)
+  out
+}
 
 // The pages from lo up to hi, each as (its first address, the first address past it in the range).
 fn spans(lo: Int, hi: Int) -> List[(Int, Int)] = {
