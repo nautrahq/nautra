@@ -86,10 +86,10 @@ fn section(mut out: Buf, id: Int, body: Span) -> Unit = {
 // i64, i64) -> i64, function 2, with one i64 local), then each body as
 // function 3 and on, exported by its number. A body has locals i64s and,
 // after them, one i32.
-fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes]) -> Bytes = {
+fn assemble(locals: Int, helper: Bytes, look: Bytes, bodies: List[Bytes]) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
-  section(out, 1, bytes.from_list([4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
+  section(out, 1, bytes.from_list([5, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126, 96, 2, 127, 126, 1, 126]))
   var imports = bytes.new_buf()
   uleb(imports, 4)
   name(imports, "env")
@@ -106,8 +106,9 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes]) -> Bytes = {
   bytes.append_bytes(imports, bytes.from_list([0, 2]))
   section(out, 2, imports)
   var funcs = bytes.new_buf()
-  uleb(funcs, n + 1)
+  uleb(funcs, n + 2)
   op(funcs, 3)
+  op(funcs, 4)
   for _ in bodies {
     op(funcs, 0)
   }
@@ -117,11 +118,11 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes]) -> Bytes = {
   for (k, _) in list.enumerate(bodies) {
     name(exports, int.to_string(k))
     op(exports, 0)
-    uleb(exports, k + 3)
+    uleb(exports, k + 4)
   }
   section(out, 7, exports)
   var codes = bytes.new_buf()
-  uleb(codes, n + 1)
+  uleb(codes, n + 2)
   var own = bytes.new_buf()
   uleb(own, 1)
   uleb(own, 1)
@@ -130,6 +131,14 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes]) -> Bytes = {
   op(own, 11)
   uleb(codes, bytes.len(own))
   bytes.append_bytes(codes, own)
+  var seek = bytes.new_buf()
+  uleb(seek, 1)
+  uleb(seek, 2)
+  op(seek, 126)
+  bytes.append_bytes(seek, look)
+  op(seek, 11)
+  uleb(codes, bytes.len(seek))
+  bytes.append_bytes(codes, seek)
   for code in bodies {
     var body = bytes.new_buf()
     uleb(body, 2)

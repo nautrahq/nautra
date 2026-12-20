@@ -239,6 +239,80 @@ fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
 // 4 GiB, each naming a lower table, one word for each 64 KiB page. A page
 // found takes its entry among those within() remembers, so the code each
 // access carries is only the call.
+fn look_fn() -> Int = 3
+
+fn look() -> Bytes = {
+  var out = bytes.new_buf()
+  g(out, 0)
+  wasm.access(out, 40, 2, 400)
+  o(out, 173)
+  s(out, 2)
+  g(out, 2)
+  g(out, 1)
+  k(out, 2)
+  o(out, 136)
+  k(out, 65535)
+  o(out, 131)
+  k(out, 4)
+  o(out, 134)
+  o(out, 124)
+  s(out, 3)
+  g(out, 2)
+  o(out, 80)
+  o(out, 69)
+  g(out, 3)
+  o(out, 167)
+  wasm.access(out, 41, 3, 0)
+  g(out, 1)
+  o(out, 81)
+  o(out, 113)
+  o(out, 4)
+  o(out, 126)
+  g(out, 3)
+  o(out, 167)
+  wasm.access(out, 41, 3, 8)
+  o(out, 5)
+  g(out, 1)
+  o(out, 16)
+  wasm.uleb(out, 0)
+  o(out, 172)
+  o(out, 11)
+  bytes.freeze(out)
+}
+
+fn leave_for(mut code: Buf, preset: Span) -> Unit = {
+  flush(code, preset)
+  g(code, l_rb())
+  g(code, l_pc())
+  wasm.access(code, 55, 3, 256)
+  g(code, l_rb())
+  g(code, l_pc())
+  o(code, 16)
+  wasm.uleb(code, look_fn())
+  s(code, l_a())
+  g(code, l_a())
+  k(code, 0)
+  o(code, 83)
+  o(code, 4)
+  o(code, 64)
+  spill_carried(code)
+  g(code, l_done())
+  o(code, 15)
+  o(code, 11)
+  g(code, l_mb())
+  g(code, l_msize())
+  g(code, l_rb())
+  g(code, l_budget())
+  g(code, l_done())
+  g(code, l_pc())
+  pass_carried(code)
+  g(code, l_a())
+  o(code, 167)
+  o(code, 19)
+  wasm.uleb(code, 0)
+  wasm.uleb(code, 0)
+}
+
 fn lookup() -> Bytes = {
   var out = bytes.new_buf()
   g(out, 1)
@@ -1839,7 +1913,10 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
             g(code, l_pc())
             k(code, t)
             o(code, 81)
-            wasm.br_if(code, n - idx)
+            o(code, 4)
+            o(code, 64)
+            leave_for(code, preset)
+            o(code, 11)
           }
         }
         wasm.br(code, n - idx + 1)
@@ -1938,7 +2015,7 @@ fn bundle(regions: List[Built]) -> (Bytes, Bytes, Bytes) = {
       bytes.append_int(spans, hi, I64Le)
     }
   }
-  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body)), bytes.freeze(heads), bytes.freeze(spans))
+  (wasm.assemble(extra_locals(), lookup(), look(), list.map(regions, (r) => r.body)), bytes.freeze(heads), bytes.freeze(spans))
 }
 
 fn vlo(mut out: Buf, n: Int) -> Unit = regload(out, vat(n))
