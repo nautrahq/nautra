@@ -208,23 +208,6 @@ fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
   k(out, 0)
   o(out, 83)
   exit_when(out, here, j, 1)
-  g(out, l_rb_e())
-  g(out, l_a())
-  k(out, -65536)
-  o(out, 131)
-  k(out, 32768)
-  o(out, 132)
-  k(out, 0)
-  g(out, l_a())
-  k(out, 65536)
-  o(out, 90)
-  o(out, 27)
-  wasm.access(out, 55, 3, pages.remembered())
-  g(out, l_rb_e())
-  g(out, l_ma())
-  g(out, l_a())
-  o(out, 125)
-  wasm.access(out, 55, 3, pages.remembered() + 8)
   o(out, 11)
 }
 
@@ -232,7 +215,9 @@ fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
 // bytes at the guest's address a are in m, or -1 if a is not the guest's,
 // they leave its page, or the page has no frame (the interpreter gives it
 // one). The table is pages.almd's: a top table at 65536, one word for each
-// 4 GiB, each naming a lower table, one word for each 64 KiB page.
+// 4 GiB, each naming a lower table, one word for each 64 KiB page. A page
+// found takes its entry among those within() remembers, so the code each
+// access carries is only the call.
 fn lookup() -> Bytes = {
   var out = bytes.new()
   g(out, 1)
@@ -283,7 +268,38 @@ fn lookup() -> Bytes = {
   k(out, 65535)
   o(out, 131)
   o(out, 124)
+  s(out, 3)
+  entry(out)
+  g(out, 1)
+  k(out, -65536)
+  o(out, 131)
+  k(out, 32768)
+  o(out, 132)
+  k(out, 0)
+  g(out, 1)
+  k(out, 65536)
+  o(out, 90)
+  o(out, 27)
+  wasm.access(out, 55, 3, pages.remembered())
+  entry(out)
+  g(out, 3)
+  g(out, 1)
+  o(out, 125)
+  wasm.access(out, 55, 3, pages.remembered() + 8)
+  g(out, 3)
   out
+}
+
+// In lookup(): where in m the entry for the page of a is, as within() finds it.
+fn entry(mut out: Bytes) -> Unit = {
+  g(out, 0)
+  g(out, 1)
+  k(out, 12)
+  o(out, 136)
+  k(out, 4080)
+  o(out, 131)
+  o(out, 167)
+  o(out, 106)
 }
 
 // Returns -1 from lookup() when the i32 on the stack is not zero.
