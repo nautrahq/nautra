@@ -1643,6 +1643,14 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
             wasm.br_if(code, jdx - idx)
           }
         }
+        for t in list.unique(p.next) {
+          if not map.contains(index_of, t) then {
+            g(code, l_pc())
+            k(code, t)
+            o(code, 81)
+            wasm.br_if(code, n - idx)
+          }
+        }
         wasm.br(code, n - idx + 1)
       }
       o(code, 11)
