@@ -1,0 +1,100 @@
+# ADR-0015: Translated code enters a region rarely
+
+- **Status**: Proposed, 2026-12-19. Step 4 is built (#193); the rest is not.
+- **Scope**: how `kernel/src/translate.almd` groups guest code into Wasm functions, and how one translated function passes control to another.
+- **Related**: ADR-0013 (Nautra is the guest's kernel), §2 and §10.
+
+## Context
+
+On a Linux arm64 host, a guest runs 20 to 40 times slower than the same program on the host itself. Measured on a GCE pd-arm (Neoverse-V2, 8 vCPU, Linux 7.0), nautra main at cb4d80d, `nautra run --linux python:3.13-alpine`, later runs, median in ms, every output compared with the program run natively in a chroot of the same image:
+
+| Work | native | nautra |
+| --- | --- | --- |
+| `echo x` | 1 | 17 |
+| `python3 -c pass` | 11 | 396 |
+| JSON round trips | 127 | 4,691 |
+| a loop of 1,000,000 | 101 | 2,720 |
+| SHA-256 of 64 MB | 53 | 1,159 |
+
+The loop executes about the same guest instructions in both: 1.41 billion natively (valgrind) and 1.50 billion in translated code (`NAUTRA_KERNEL_STATS`, `ran`), of which 0.9 million were interpreted. Each guest instruction costs about 27 times what it costs natively.
+
+### Where the time goes
+
+A profile of the loop (`perf`, `NAUTRA_PERFMAP=1`) puts 90% of the time in translated code, 1.3% in the interpreter and 1% in the kernel's services. Within translated code, 37% of the samples fall between a region function's first instruction and its entry dispatch (`br` on the jump table): saving callee-saved registers, the stack check, three dependent loads to reach the guest state, loading the pc from memory, and one shared jump table to pick the block.
+
+Counters added to a copy of the translator (state words 448 to 480) show why that part is hot:
+
+| Loop, 1.47 billion guest instructions | count |
+| --- | --- |
+| region entries | 89 to 103 million |
+| of them from another region | all but 8,000 |
+| of them returns (`pc == x30`) | 28.5 million |
+| passes through a region's own dispatcher | 190 to 222 million |
+
+A region is entered once every 14 to 17 guest instructions. Each entry pays the prologue, the pc through memory, the jump table, and a flush of the registers the block wrote on the way out.
+
+### What was tried
+
+Each was built as a kernel `.wasm` from main's `kernel/`, run with `NAUTRA_KERNEL_WASM` against the unmodified kernel built the same way, each in a fresh `NAUTRA_HOME`, outputs checked. Later runs, change in the median:
+
+| Change | loop | JSON | `python3 -c pass` | SHA-256 |
+| --- | --- | --- | --- | --- |
+| Flags kept as operands, packed only when read elsewhere | −2% | +6% | +2% | +1% |
+| Larger regions (256 blocks, 32 KB reach, 32 far, 16 places) | −9% | +3% | +3% | +2% |
+| Larger regions that may repeat blocks other regions hold | −10% | +22% | ×2 | +17% |
+| A region's registers kept in locals across its blocks | +6% | +8% | +5% | −3% |
+| One block per region | ×2.2 | ×2.4 | ×1.9 | ×1.7 |
+| A guest call to another region as a Wasm call, its return as a Wasm return (12.4 million paired) | ±0 | | | |
+
+Repeating blocks cut entries by 42% (103 to 60 million) and gained 10%. Pairing calls with returns changed which instruction enters a region, not the cost of entering. Every change that adds work at entry or exit, such as loading and flushing more registers, lost. One block per region, which multiplies entries, doubled the time.
+
+The cost is in entering a region, and regions are entered too often. Neither can be fixed by a parameter.
+
+### What the present design still gave
+
+PR #189 kept the design and changed two things: a memory check sets the pc and count only on its way out, against one limit for the region; and a register written before the block can leave is not loaded when it starts. Against main's kernel: loop 2,794 → 2,725 ms, JSON 4,851 → 4,539, `python3 -c pass` 396 → 379, SHA-256 1,150 → 1,072, with jitcheck `differ 0`.
+
+Measured side by side after #189, #193 and #195, three times with fresh homes, main against the first kernel: JSON −10 to −13%, SHA-256 −9%, `python3 -c pass` −7 to −8%, and the loop +1.5%, +0.7% and −8.6%. The loop spreads over about ±5% from one run to the next in the same home (2,600 to 2,800 ms with main's kernel, before and after background compilation alike), so a median of 5 to 7 runs does not tell a few percent apart: over the three, main is about 3% faster than the first kernel on it. Every loop figure on this page from a single set of runs has that spread in it, including the −10% reported for #195.
+
+Counters on the loop then showed 86 million region switches against 12 million backward branches inside a region, and only 0.3 million blocks that branch to themselves. A block that loops on itself, kept in a Wasm `loop` with its registers in locals, changed nothing measurable.
+
+Repeating blocks on top of these, measured after the background compilation of what was translated had finished (the first measurements were taken before it had, and showed the runs translating again each time): loop −4%, JSON +13%, `python3 -c pass` +35%, SHA-256 +14%, and the kept translations of the home grew from 422 MB to 1.6 GB. Larger regions without repeating blocks (256 blocks, 32 KB), after background compilation: loop 2,418 → 2,185 ms, the other three within 1%, but the first `python3 -c pass` 2,308 → 3,222 ms, almost all of it in Cranelift (register allocation alone about a fifth). Larger still (1,024 blocks, 128 KB) was slower everywhere, its first run 6,157 ms. Taking into a region only blocks the interpreter has run made every later run 40–60% slower: smaller regions, more of them, more switches.
+
+Branching back to a loop's head inside a region through a Wasm `loop` (each loop in the region's blocks nested as structured control, entries into the middle of a loop sorted out at its head) made every later run slower: loop +16%, JSON +17%, `python3 -c pass` +11%, SHA-256 +5%, with jitcheck `differ 0`. In the first version, which sorted entries at each loop's head with a jump table, the machine code of the kept translations grew by 48% (3.5 to 5.2 million instructions in 400 modules) and its loads and stores to the stack by 26%; the numbers above are from the second, which sorts them with a chain of comparisons and was no faster. Structured loops inside today's region functions give Cranelift more to hoist and more to spill; a unit of the redesign has to keep its control flow simple enough for Cranelift, or bring its own register allocation of guest registers.
+
+Flags were also taken out of the way, in an experiment: an `adds`/`subs` keeps its operands instead of packing NZCV, a condition in the same block is worked out from them directly, and a block whose successors all set the flags before reading them (scanned up to 12 instructions, unknown counts as read) does not store them at all. jitcheck `differ 0`, and every run within 1.3% of main's: loop 2,728 → 2,709 ms, JSON 4,475 → 4,444, `python3 -c pass` 372 → 367, SHA-256 1,043 → 1,039. Packing flags looks long in the machine code, but the processor does it alongside the rest; it is not where the time goes.
+
+After #193 and #195 (a block that leaves for a pc outside its region goes straight to the exit), entry and dispatch fell to 18% of the samples in translated code and block bodies rose to 79%. Of those, the largest share (27%) landed on loads from the state block: each block loads the guest registers it uses again, even when the block before has just stored them. Keeping them in locals across a region's blocks, with a run-time mask of which ones are loaded (an experiment), made every run slower (loop +16%, JSON +39%, `python3 -c pass` +25%, SHA-256 +28%) and the translated code 36% larger: a test and branch at each first use costs more than the load it saves, once Cranelift has to carry the mask and the locals through the region's dispatch loop.
+
+Copying a region's exit to each block that leaves (about −10% on the loop) made a JSON run's translated code 16% larger and pushed nautra over the 456 MiB ceiling of `linux-guest` (474 MiB); PR #189 shipped without it.
+
+More code per region costs more to load than it saves, so units have to grow without repeating code: step 1 below has to keep each guest block in one unit, or keep repeated code small.
+
+## Decision (proposed)
+
+Translate so that control stays inside one Wasm function for long stretches, make entering one cheap, and keep the code Cranelift is given no larger and no more tangled than today's.
+
+1. **A unit is a guest function, and each guest block is in one unit only.** From a hot head, follow direct branches to their targets wherever they lie, within a budget of guest instructions, and stop at a block another unit already holds. Repeating blocks was measured above: the code it adds costs more to load than the switches it saves.
+2. **Control inside a unit stays a single dispatch loop**, as today. Nesting a unit's loops as Wasm `loop`s made Cranelift spill more and every run slower.
+3. **Leaving a unit is predicted at each place it leaves from, without copying the exit.** The lookup in the space's cache moves to one small Wasm function that every unit imports; each place that leaves calls it and then makes its own `return_call_indirect`. This was built as an experiment (a host-made `look` function imported as `env.look`, with a new import layout) and measured against main built the same way: loop −6%, JSON +5%, `python3 -c pass` +5%, SHA-256 +2%, and the translated code of a first JSON run still 10% larger (16.2 → 17.7 MB). It is not worth it inside today's regions; whether it pays once units are larger and exits rarer is open.
+4. **Entering takes its pc as an argument** instead of loading it through the state block. Done in #193 (`translated-6`).
+5. **The first run is compiled cheaply and the later ones well.** Almost all of a first run's cost is Cranelift. A first tier compiled quickly, replaced by Cranelift's code in the background, would let units grow without the first run paying for it. Winch is not that tier today: with `NAUTRA_WINCH=1`, wasmtime 49 refuses to set up the engine ("the wasm_tail_call feature is not supported on this compiler configuration"), and translated code leaves every region by `return_call_indirect`. Winch's tail calls are still an open issue in wasmtime (bytecodealliance/wasmtime#9732, open, for x64; nothing found for arm64). Cranelift's single-pass register allocator (`NAUTRA_REGALLOC=single`) is not that tier either: its code made later runs about three times slower (JSON 4,481 → 13,292 ms, loop 2,868 → 8,345 ms), and first runs slower too. Leaving a region without a tail call already exists for WebKit (#174: `find` answers no next region and `enter` starts it), but that is not enough. The kernel itself uses tail calls: wasmtime 49 with the `winch` feature and tail calls off refuses the kernel at its function 97 ("tail calls support is not enabled (at offset 0x6820)"), and translated code is compiled by the kernel's engine because it shares the kernel's memory and table. A Winch tier needs either Winch's tail calls upstream or a kernel built without tail calls; neither exists today.
+6. **Guest registers in Wasm locals across a unit, written back only on the ways out**, comes last. It lost when entries came every 14 instructions; it is to be measured again once 1 to 4 have made them rarer, with the hottest guest registers given to a fixed set of locals so that Cranelift's register allocation has less to do.
+
+Each step is measured on its own against main, on later runs and on the first run, and kept only if neither gets worse.
+
+## What is kept
+
+- The interpreter stays the reference: every step is held to `kernel/check/translated.sh` (jitcheck, `differ 0`) on the `cpu.py` and `memory.py` lines, and to the CI jobs `kernel` and `kernel-cpu`.
+- The state block stays the guest's state between units and at every exit to the kernel; only what happens inside a unit changes.
+- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-6` since #193), so code of an older layout is never loaded.
+
+## What it costs
+
+- Larger units take longer to compile, which falls on the first run: 256-block regions made the first `python3 -c pass` 2,308 → 3,222 ms. Step 1 needs a budget that keeps the translation at pull (#156) within its 30 s, and step 5 is what would let it grow further.
+- Memory: `linux-guest` holds nautra under 456 MiB, and main is at 390–412 MiB there. Every step that adds translated code has to be measured against it.
+
+## Not measured
+
+- The macOS host. Every number above is from Linux arm64.
+- What each step gains. The measurements above are of what was tried; the gains of steps 1 to 6 are estimates until each is built.
