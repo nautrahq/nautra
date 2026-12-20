@@ -1,6 +1,6 @@
 # ADR-0015: Translated code enters a region rarely
 
-- **Status**: Proposed, 2026-12-19. Step 4 is built (#193), and part of step 6 (#197); the rest is not. Work on it paused on 2026-12-20.
+- **Status**: Proposed, 2026-12-19. Steps 1 (#203) and 4 (#193) are built, and part of step 6 (#197); the rest is not.
 - **Scope**: how `kernel/src/translate.almd` groups guest code into Wasm functions, and how one translated function passes control to another.
 - **Related**: ADR-0013 (Nautra is the guest's kernel), §2 and §10.
 
@@ -99,6 +99,23 @@ Translate so that control stays inside one Wasm function for long stretches, mak
 6. **Guest registers in Wasm locals across a unit, written back only on the ways out**, comes last. It lost when entries came every 14 instructions; it is to be measured again once 1 to 4 have made them rarer, with the hottest guest registers given to a fixed set of locals so that Cranelift's register allocation has less to do.
 
 Each step is measured on its own against main, on later runs and on the first run, and kept only if neither gets worse.
+
+### What step 1 gave (#203)
+
+A unit counts guest instructions against a budget (512) instead of near and far blocks against 64, 8 and 6 places; a block another unit holds is refused wherever it lies (far blocks were admitted again before, the one place blocks repeated); every block of a unit is one of its starts; and a callee is taken in only when its heat is at least half the start's.
+
+On pd-arm (nautra main 7809984 built `--release`, kernels from `kernel/` with Almide 0.72.0-rc5 passed by `NAUTRA_KERNEL_WASM`, runs alternated in fresh homes, outputs equal), median of 7 later runs, ms, first run in brackets:
+
+| Work | main | step 1 |
+| --- | --- | --- |
+| `python3 -c pass` | 469 (498) | 409 (432) |
+| JSON round trips | 16,694 (18,334) | 13,958 (16,508) |
+| a loop of 1,000,000 | 3,741 (3,745) | 3,504 (3,418) |
+| SHA-256 of 64 MB | 4,580 (4,588) | 4,598 (4,683) |
+
+On Apple silicon (nautra main c321ecd, the kernel swapped the same way, median of 5 later runs, instructions retired from `/usr/bin/time -l`): loop 1,734 → 1,481 ms (−15%) and 36.57 → 34.35 G instructions (−6%); JSON 5,859 → 5,473 ms (−7%), 115.49 → 113.25 G (−2%); `python3 -c pass` 204 → 192 ms (−6%), 3.28 → 3.20 G (−2%); SHA-256 2,330 → 2,318 ms, 70.64 → 70.16 G. Time fell more than instructions did: fewer switches between units, and branches that predict better.
+
+The callee rule was settled by measuring the others on pd-arm, later runs against main: taking in every callee kept SHA-256 (+1%) but gave JSON only −6%; taking in none gave JSON −18% and `python3 -c pass` −16% but SHA-256 ×1.8; taking in only leaf callees (no call, a `ret` within 256 instructions) left SHA-256 at ×1.7; repeating far blocks as before, on top of taking in none, left it at ×1.8 and gave back half of the rest. The VM's `perf` has no instruction counter, so the pd-arm figures are times only.
 
 ## What is kept
 
