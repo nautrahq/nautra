@@ -389,7 +389,7 @@ local effect fn network_of(request: Value, a: Audit) -> Network = {
     audit: a,
     mode: mode,
     reach: r,
-    outward: reach.with_hosts(net_doc, opened),
+    outward: reach.with_hosts(r, opened),
     rules: rules,
     binds: binds,
     placed: placed,
@@ -1283,7 +1283,11 @@ local effect fn guest(r: Ready) -> (wasmhost.GuestRun, State) = {
             none => match carry_out(n, asked, v, fields, false)! {
               Stopped(reply, _) => reply,
               Sending(addresses, headers, kept_fields) => {
-                st = { ...st, pending: st.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: 0 }] }
+                // What became of it is waited for only to be written in
+                // the audit.
+                if n.audit.path != "" then {
+                  st = { ...st, pending: st.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: 0 }] }
+                }
                 Forward(wasmhost.GuestForward { addresses: addresses, headers: headers, keep: false, replace: scrub })
               },
             },
@@ -1316,7 +1320,7 @@ local effect fn guest(r: Ready) -> (wasmhost.GuestRun, State) = {
         }
       }
     }
-    let sent: effect (wasmhost.GuestRequest, wasmhost.GuestSent) -> Unit = (asked, outcome) => {
+    let sent: effect (wasmhost.GuestRequest, wasmhost.GuestSent) -> Unit = (asked, outcome) => if not list.is_empty(st.pending) then {
       let key = request_key(asked)
       match list.find_index(st.pending, (p) => p.key == key) {
         none => (),

@@ -171,13 +171,12 @@ fn of(network: Value) -> Reach = {
   Reach { refused: refused, explicit: explicit, public: public }
 }
 
-/// As `of`, for outbound HTTP, with the hosts HTTP is opened to besides (a
-/// host a secret is bound to, a host named to authenticate to). One of them
-/// that is written as an address is that address granted as itself, on its
-/// port, as `--allow-net` would grant it; one that is a name is a name, and
-/// leads where a name may.
-fn with_hosts(network: Value, hosts: List[(String, Int)]) -> Reach = {
-  let r = of(network)
+/// `r`, the request's `net` read by `of`, for outbound HTTP, with the hosts
+/// HTTP is opened to besides (a host a secret is bound to, a host named to
+/// authenticate to). One of them that is written as an address is that
+/// address granted as itself, on its port, as `--allow-net` would grant it;
+/// one that is a name is a name, and leads where a name may.
+fn with_hosts(r: Reach, hosts: List[(String, Int)]) -> Reach = {
   let added = hosts |> list.filter_map(((host, port)) => match net.parse_ip(host) {
     ok(ip) => some(Rule { to: some(single(ip)), port: port, except: [] }),
     err(_) => none,
