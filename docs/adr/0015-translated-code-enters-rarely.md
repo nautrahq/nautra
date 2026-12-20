@@ -1,6 +1,6 @@
 # ADR-0015: Translated code enters a region rarely
 
-- **Status**: Proposed, 2026-12-19. Step 4 is built (#193); the rest is not.
+- **Status**: Proposed, 2026-12-19. Step 4 is built (#193), and part of step 6 (#197); the rest is not. Work on it paused on 2026-12-20.
 - **Scope**: how `kernel/src/translate.almd` groups guest code into Wasm functions, and how one translated function passes control to another.
 - **Related**: ADR-0013 (Nautra is the guest's kernel), §2 and §10.
 
@@ -68,6 +68,23 @@ After #193 and #195 (a block that leaves for a pc outside its region goes straig
 
 Copying a region's exit to each block that leaves (about −10% on the loop) made a JSON run's translated code 16% larger and pushed nautra over the 456 MiB ceiling of `linux-guest` (474 MiB); PR #189 shipped without it.
 
+#197 carries eight guest registers, x0 to x3, x19 to x21 and sp, from region to region as arguments. These are the ones libpython's code names most often. A block never loads or stores them, and a region writes them to the state block only when it returns. The loop was 5 to 12% faster in each of three fresh homes, the other work within 1.5%, and the translated code 8% smaller. Eleven registers (adding x4, x5 and x22) gave nothing more: the loop −1%, JSON +3.7%.
+
+### How far Wasm itself allows
+
+CPython built for WASI (brettcannon/cpython-wasi-build v3.13.17, clang from wasi-sdk 24), run by the same nautra and wasmtime, against CPython on the processor and nautra's Linux kernel with #197. Later runs, median of 7, ms; every output was the same:
+
+| Work | the processor | CPython built for Wasm | nautra, Linux |
+| --- | --- | --- | --- |
+| a loop of 1,000,000 | 101 | 345 | 2,606 |
+| JSON round trips | 127 | 455 | 4,143 |
+| SHA-256 of 64 MB | 52 | 441 | 1,015 |
+| `python3 -c pass` | 10 | 144 | 341 |
+
+Wasm runs CPython's loop and JSON at 3.4 to 3.6 times the processor's time; translated code takes about 7 to 9 times longer again. SHA-256 is the exception: the processor has instructions for it, and both Wasm runs compute it with ordinary ones.
+
+Samples of translated code, attributed through each region's first head to libpython's exported symbols (libpython is loaded at 0x2d03000 in the guest, and its other symbols are stripped), fall in the same parts of libpython as on the processor: frame creation, dict lookups and stores, int allocation and freeing. No part stands out. The gap is spread over all translated code, which points at the shape of the translation (a dispatch every few instructions, guest state through memory at block edges, memory checks) rather than at any instruction.
+
 More code per region costs more to load than it saves, so units have to grow without repeating code: step 1 below has to keep each guest block in one unit, or keep repeated code small.
 
 ## Decision (proposed)
@@ -77,7 +94,7 @@ Translate so that control stays inside one Wasm function for long stretches, mak
 1. **A unit is a guest function, and each guest block is in one unit only.** From a hot head, follow direct branches to their targets wherever they lie, within a budget of guest instructions, and stop at a block another unit already holds. Repeating blocks was measured above: the code it adds costs more to load than the switches it saves.
 2. **Control inside a unit stays a single dispatch loop**, as today. Nesting a unit's loops as Wasm `loop`s made Cranelift spill more and every run slower.
 3. **Leaving a unit is predicted at each place it leaves from, without copying the exit.** The lookup in the space's cache moves to one small Wasm function that every unit imports; each place that leaves calls it and then makes its own `return_call_indirect`. This was built as an experiment (a host-made `look` function imported as `env.look`, with a new import layout) and measured against main built the same way: loop −6%, JSON +5%, `python3 -c pass` +5%, SHA-256 +2%, and the translated code of a first JSON run still 10% larger (16.2 → 17.7 MB). It is not worth it inside today's regions; whether it pays once units are larger and exits rarer is open.
-4. **Entering takes its pc as an argument** instead of loading it through the state block. Done in #193 (`translated-6`).
+4. **Entering takes its pc as an argument** instead of loading it through the state block. Done in #193.
 5. **The first run is compiled cheaply and the later ones well.** Almost all of a first run's cost is Cranelift. A first tier compiled quickly, replaced by Cranelift's code in the background, would let units grow without the first run paying for it. Winch is not that tier today: with `NAUTRA_WINCH=1`, wasmtime 49 refuses to set up the engine ("the wasm_tail_call feature is not supported on this compiler configuration"), and translated code leaves every region by `return_call_indirect`. Winch's tail calls are still an open issue in wasmtime (bytecodealliance/wasmtime#9732, open, for x64; nothing found for arm64). Cranelift's single-pass register allocator (`NAUTRA_REGALLOC=single`) is not that tier either: its code made later runs about three times slower (JSON 4,481 → 13,292 ms, loop 2,868 → 8,345 ms), and first runs slower too. Leaving a region without a tail call already exists for WebKit (#174: `find` answers no next region and `enter` starts it), but that is not enough. The kernel itself uses tail calls: wasmtime 49 with the `winch` feature and tail calls off refuses the kernel at its function 97 ("tail calls support is not enabled (at offset 0x6820)"), and translated code is compiled by the kernel's engine because it shares the kernel's memory and table. A Winch tier needs either Winch's tail calls upstream or a kernel built without tail calls; neither exists today.
 6. **Guest registers in Wasm locals across a unit, written back only on the ways out**, comes last. It lost when entries came every 14 instructions; it is to be measured again once 1 to 4 have made them rarer, with the hottest guest registers given to a fixed set of locals so that Cranelift's register allocation has less to do.
 
@@ -87,7 +104,7 @@ Each step is measured on its own against main, on later runs and on the first ru
 
 - The interpreter stays the reference: every step is held to `kernel/check/translated.sh` (jitcheck, `differ 0`) on the `cpu.py` and `memory.py` lines, and to the CI jobs `kernel` and `kernel-cpu`.
 - The state block stays the guest's state between units and at every exit to the kernel; only what happens inside a unit changes.
-- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-6` since #193), so code of an older layout is never loaded.
+- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-7` since #197), so code of an older layout is never loaded.
 
 ## What it costs
 

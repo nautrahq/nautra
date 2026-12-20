@@ -25,38 +25,38 @@ fn code_written() -> Int = 7
 
 fn fresh() -> Bytes = bytes.zeros(size())
 
-fn word(regs: Bytes, at: Int) -> Int = bytes.get_i64_le(regs, at) ?? 0
+fn word(regs: Span, at: Int) -> Int = bytes.try_get_int(regs, at, I64Le) ?? 0
 
-fn put(mut regs: Bytes, at: Int, v: Int) -> Unit = bytes.put_i64_le(regs, at, v)
+fn put(mut regs: Buf, at: Int, v: Int) -> Unit = bytes.put_int(regs, at, v, I64Le)
 
-fn x(regs: Bytes, n: Int) -> Int = if n == 31 then 0 else word(regs, n * 8)
+fn x(regs: Span, n: Int) -> Int = if n == 31 then 0 else word(regs, n * 8)
 
-fn xs(regs: Bytes, n: Int) -> Int = word(regs, n * 8)
+fn xs(regs: Span, n: Int) -> Int = word(regs, n * 8)
 
-fn set_x(mut regs: Bytes, n: Int, v: Int) -> Unit = if n != 31 then put(regs, n * 8, v)
+fn set_x(mut regs: Buf, n: Int, v: Int) -> Unit = if n != 31 then put(regs, n * 8, v)
 
-fn set_xs(mut regs: Bytes, n: Int, v: Int) -> Unit = put(regs, n * 8, v)
+fn set_xs(mut regs: Buf, n: Int, v: Int) -> Unit = put(regs, n * 8, v)
 
-fn xv(regs: Bytes, n: Int, sf: Int) -> Int = bits.fit(x(regs, n), sf)
+fn xv(regs: Span, n: Int, sf: Int) -> Int = bits.fit(x(regs, n), sf)
 
-fn pc(regs: Bytes) -> Int = word(regs, at_pc())
+fn pc(regs: Span) -> Int = word(regs, at_pc())
 
-fn set_pc(mut regs: Bytes, v: Int) -> Unit = put(regs, at_pc(), v)
+fn set_pc(mut regs: Buf, v: Int) -> Unit = put(regs, at_pc(), v)
 
-fn flags(regs: Bytes) -> Int = word(regs, at_flags())
+fn flags(regs: Span) -> Int = word(regs, at_flags())
 
-fn set_flags(mut regs: Bytes, f: Int) -> Unit = put(regs, at_flags(), f)
+fn set_flags(mut regs: Buf, f: Int) -> Unit = put(regs, at_flags(), f)
 
-fn stop(regs: Bytes) -> Int = word(regs, at_stop())
+fn stop(regs: Span) -> Int = word(regs, at_stop())
 
-fn detail(regs: Bytes) -> Int = word(regs, at_detail())
+fn detail(regs: Span) -> Int = word(regs, at_detail())
 
-fn halt(mut regs: Bytes, why: Int, what: Int) -> Unit = {
+fn halt(mut regs: Buf, why: Int, what: Int) -> Unit = {
   put(regs, at_stop(), why)
   put(regs, at_detail(), what)
 }
 
-fn resume(mut regs: Bytes) -> Unit = put(regs, at_stop(), running())
+fn resume(mut regs: Buf) -> Unit = put(regs, at_stop(), running())
 
 fn vat(n: Int) -> Int = at_v() + n * 16
 
@@ -64,35 +64,35 @@ fn vat(n: Int) -> Int = at_v() + n * 16
 // peek, store, vload, vstore, zeroed, fetch and the register copies; each looks its address up in
 // the space's table of pages (pages.almd). The registers below 1024 are the kernel's own.
 // n bytes at a are the guest's and have frames.
-fn inside(m: Bytes, a: Int, n: Int) -> Bool =
+fn inside(m: Span, a: Int, n: Int) -> Bool =
   a >= 4096 and n >= 0 and (n == 0 or (pages.has(m, a) and (one_page(a, n) or pages.has(m, a + n - 1))))
 
 // n bytes at a have frames, given now to pages that are the guest's; false if any is not.
 // Most accesses find their frame already there, which costs one look in the table.
-fn ready(mut m: Bytes, a: Int, n: Int) -> Bool =
+fn ready(mut m: Buf, a: Int, n: Int) -> Bool =
   inside(m, a, n) or (a >= 4096 and n >= 0 and pages.ready(m, a) and pages.ready(m, a + n - 1))
 
 // Where the byte at a is in m, after giving its page a frame if it is the guest's; -1 if it is not.
-fn placed_at(mut m: Bytes, a: Int) -> Int = {
+fn placed_at(mut m: Buf, a: Int) -> Int = {
   let at = pages.at(m, a)
   if at >= 0 then at else if pages.ready(m, a) then pages.at(m, a) else -1
 }
 
-fn touch(mut m: Bytes, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
 
 fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 
-fn byte_at(m: Bytes, a: Int) -> Int = bytes.get_u8(m, pages.at(m, a)) ?? 0
+fn byte_at(m: Span, a: Int) -> Int = bytes.try_get_int(m, pages.at(m, a), U8) ?? 0
 
-fn peek(m: Bytes, a: Int, n: Int) -> Int =
+fn peek(m: Span, a: Int, n: Int) -> Int =
   if one_page(a, n) and n > 0 then {
     let at = pages.at(m, a)
     if at < 0 then 0
     else match n {
       1 => bits.byte(m, at),
-      2 => bytes.get_u16_le(m, at) ?? 0,
-      4 => bytes.get_u32_le(m, at) ?? 0,
-      _ => bytes.get_i64_le(m, at) ?? 0,
+      2 => bytes.try_get_int(m, at, U16Le) ?? 0,
+      4 => bytes.try_get_int(m, at, U32Le) ?? 0,
+      _ => bytes.try_get_int(m, at, I64Le) ?? 0,
     }
   }
   else if not inside(m, a, n) then 0
@@ -104,36 +104,36 @@ fn peek(m: Bytes, a: Int, n: Int) -> Int =
     v
   }
 
-fn store(mut m: Bytes, a: Int, n: Int, v: Int) -> Unit =
+fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
   if one_page(a, n) and n > 0 then {
     let found = pages.at(m, a)
     let at = if found >= 0 then found else placed_at(m, a)
     if at < 0 then halt(m, bad_address(), a)
     else match n {
-      1 => bytes.put_u8(m, at, int.band(v, 255)),
-      2 => bytes.put_u16_le(m, at, int.band(v, 65535)),
-      4 => bytes.put_u32_le(m, at, bits.lo32(v)),
-      _ => bytes.put_i64_le(m, at, v),
+      1 => bytes.put_int(m, at, int.band(v, 255), U8),
+      2 => bytes.put_int(m, at, int.band(v, 65535), U16Le),
+      4 => bytes.put_int(m, at, bits.lo32(v), U32Le),
+      _ => bytes.put_int(m, at, v, I64Le),
     }
   }
   else if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else for k in 0..<n {
     let at = pages.at(m, a + k)
-    bytes.put_u8(m, at, int.band(int.bshr(v, k * 8), 255))
+    bytes.put_int(m, at, int.band(int.bshr(v, k * 8), 255), U8)
   }
 
 // n bytes of the guest at a into the registers at r, and back; the caller has made them ready.
-fn into_register(mut m: Bytes, a: Int, n: Int, r: Int) -> Unit =
+fn into_register(mut m: Buf, a: Int, n: Int, r: Int) -> Unit =
   if one_page(a, n) then {
     let at = pages.at(m, a)
     bytes.copy_within(m, at, at + n, r)
   }
   else for k in 0..<n {
     let v = byte_at(m, a + k)
-    bytes.put_u8(m, r + k, v)
+    bytes.put_int(m, r + k, v, U8)
   }
 
-fn from_register(mut m: Bytes, r: Int, n: Int, a: Int) -> Unit =
+fn from_register(mut m: Buf, r: Int, n: Int, a: Int) -> Unit =
   if one_page(a, n) then {
     let at = pages.at(m, a)
     bytes.copy_within(m, r, r + n, at)
@@ -141,10 +141,10 @@ fn from_register(mut m: Bytes, r: Int, n: Int, a: Int) -> Unit =
   else for k in 0..<n {
     let at = pages.at(m, a + k)
     let v = bits.byte(m, r + k)
-    bytes.put_u8(m, at, v)
+    bytes.put_int(m, at, v, U8)
   }
 
-fn vload(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
+fn vload(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
   if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else {
     put(m, vat(t), 0)
@@ -152,46 +152,46 @@ fn vload(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
     into_register(m, a, n, vat(t))
   }
 
-fn vstore(mut m: Bytes, t: Int, a: Int, n: Int) -> Unit =
+fn vstore(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
   if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else from_register(m, vat(t), n, a)
 
 // The instruction at pc, which advance has made ready; an instruction never lies across two pages.
-fn fetch(m: Bytes, pc: Int) -> Int = bytes.get_u32_le(m, pages.at(m, pc)) ?? 0
+fn fetch(m: Span, pc: Int) -> Int = bytes.try_get_int(m, pages.at(m, pc), U32Le) ?? 0
 
-fn zeroed(mut m: Bytes, a: Int, n: Int) -> Unit =
+fn zeroed(mut m: Buf, a: Int, n: Int) -> Unit =
   if (inside(m, a, n) or ready(m, a, n)) and one_page(a, n) then {
     let at = pages.at(m, a)
     bytes.copy_from(m, bytes.zeros(n), at, 0, n)
   } else halt(m, bad_address(), a)
 
-fn vlo(regs: Bytes, n: Int) -> Int = word(regs, vat(n))
+fn vlo(regs: Span, n: Int) -> Int = word(regs, vat(n))
 
-fn vhi(regs: Bytes, n: Int) -> Int = word(regs, vat(n) + 8)
+fn vhi(regs: Span, n: Int) -> Int = word(regs, vat(n) + 8)
 
-fn set_v(mut regs: Bytes, n: Int, lo: Int, hi: Int) -> Unit = {
+fn set_v(mut regs: Buf, n: Int, lo: Int, hi: Int) -> Unit = {
   put(regs, vat(n), lo)
   put(regs, vat(n) + 8, hi)
 }
 
-fn undefined(mut regs: Bytes, i: Int) -> Unit = halt(regs, bad_instruction(), i)
+fn undefined(mut regs: Buf, i: Int) -> Unit = halt(regs, bad_instruction(), i)
 
-fn step(mut m: Bytes, mut regs: Bytes) -> Unit = {
+fn step(mut m: Buf, mut regs: Buf) -> Unit = {
   bytes.copy_from(m, regs, 0, 0, size())
   advance(m)
   bytes.copy_from(regs, m, 0, 0, size())
 }
 
-fn advance(mut m: Bytes) -> Unit = {
-  let here = bytes.get_i64_le(m, at_pc()) ?? 0
+fn advance(mut m: Buf) -> Unit = {
+  let here = bytes.try_get_int(m, at_pc(), I64Le) ?? 0
   let found = pages.at(m, here)
   let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here) else -1
   if at < 0 then halt(m, bad_address(), here)
-  else if (bytes.get_i64_le(m, at_stop()) ?? 0) == running() then {
-    let i = bytes.get_u32_le(m, at) ?? 0
-    bytes.put_i64_le(m, at_pc(), here + 4)
-    let count = (bytes.get_i64_le(m, at_count()) ?? 0) + 1
-    bytes.put_i64_le(m, at_count(), count)
+  else if (bytes.try_get_int(m, at_stop(), I64Le) ?? 0) == running() then {
+    let i = bytes.try_get_int(m, at, U32Le) ?? 0
+    bytes.put_int(m, at_pc(), here + 4, I64Le)
+    let count = (bytes.try_get_int(m, at_count(), I64Le) ?? 0) + 1
+    bytes.put_int(m, at_count(), count, I64Le)
     match bits.field(i, 25, 4) {
       8 => immediate(m, i, here),
       9 => immediate(m, i, here),
@@ -210,7 +210,7 @@ fn advance(mut m: Bytes) -> Unit = {
   }
 }
 
-fn immediate(mut regs: Bytes, i: Int, here: Int) -> Unit = {
+fn immediate(mut regs: Buf, i: Int, here: Int) -> Unit = {
   let sf = bits.bit(i, 31)
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
@@ -273,14 +273,14 @@ fn immediate(mut regs: Bytes, i: Int, here: Int) -> Unit = {
   }
 }
 
-fn relative(mut regs: Bytes, i: Int, here: Int) -> Unit = {
+fn relative(mut regs: Buf, i: Int, here: Int) -> Unit = {
   let imm = bits.sx(int.bor(int.bshl(bits.field(i, 5, 19), 2), bits.field(i, 29, 2)), 21)
   let d = bits.field(i, 0, 5)
   if bits.bit(i, 31) == 1 then set_x(regs, d, bits.add(int.band(here, int.bnot(4095)), int.bshl(imm, 12)))
   else set_x(regs, d, bits.add(here, imm))
 }
 
-fn branch(mut m: Bytes, i: Int, here: Int) -> Unit = {
+fn branch(mut m: Buf, i: Int, here: Int) -> Unit = {
   let top = bits.field(i, 26, 6)
   if top == 5 then set_pc(m, bits.add(here, bits.sx(bits.field(i, 0, 26), 26) * 4))
   else if top == 37 then {
@@ -318,13 +318,13 @@ fn branch(mut m: Bytes, i: Int, here: Int) -> Unit = {
   else undefined(m, i)
 }
 
-fn exception(mut regs: Bytes, i: Int) -> Unit = match (bits.field(i, 21, 3), bits.field(i, 0, 5)) {
+fn exception(mut regs: Buf, i: Int) -> Unit = match (bits.field(i, 21, 3), bits.field(i, 0, 5)) {
   (0, 1) => halt(regs, system_call(), 0),
   (1, 0) => halt(regs, breakpoint(), bits.field(i, 5, 16)),
   _ => undefined(regs, i),
 }
 
-fn system(mut m: Bytes, i: Int) -> Unit = {
+fn system(mut m: Buf, i: Int) -> Unit = {
   let read = bits.bit(i, 21) == 1
   let op0 = bits.field(i, 19, 2)
   let op1 = bits.field(i, 16, 3)
@@ -364,7 +364,7 @@ fn system(mut m: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn memory(mut m: Bytes, i: Int, here: Int) -> Unit =
+fn memory(mut m: Buf, i: Int, here: Int) -> Unit =
   if bits.field(i, 27, 3) == 3 and bits.field(i, 24, 2) == 0 then literal(m, i, here)
   else if bits.field(i, 24, 6) == 8 then exclusive(m, i)
   else if bits.field(i, 27, 3) == 5 then pair(m, i)
@@ -373,7 +373,7 @@ fn memory(mut m: Bytes, i: Int, here: Int) -> Unit =
   else if bits.bit(i, 31) == 0 and bits.field(i, 24, 6) == 13 then lane(m, i)
   else undefined(m, i)
 
-fn literal(mut m: Bytes, i: Int, here: Int) -> Unit = {
+fn literal(mut m: Buf, i: Int, here: Int) -> Unit = {
   let a = bits.add(here, bits.sx(bits.field(i, 5, 19), 19) * 4)
   let t = bits.field(i, 0, 5)
   let opc = bits.field(i, 30, 2)
@@ -399,9 +399,9 @@ fn literal(mut m: Bytes, i: Int, here: Int) -> Unit = {
   }
 }
 
-fn release(mut m: Bytes) -> Unit = put(m, at_reserved(), 0)
+fn release(mut m: Buf) -> Unit = put(m, at_reserved(), 0)
 
-fn exclusive(mut m: Bytes, i: Int) -> Unit = {
+fn exclusive(mut m: Buf, i: Int) -> Unit = {
   let n = int.bshl(1, bits.field(i, 30, 2))
   let acquire_release = bits.bit(i, 23) == 1
   let loading = bits.bit(i, 22) == 1
@@ -453,7 +453,7 @@ fn exclusive(mut m: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn pair(mut m: Bytes, i: Int) -> Unit = {
+fn pair(mut m: Buf, i: Int) -> Unit = {
   let opc = bits.field(i, 30, 2)
   let vector = bits.bit(i, 26) == 1
   let mode = bits.field(i, 23, 2)
@@ -494,7 +494,7 @@ fn pair(mut m: Bytes, i: Int) -> Unit = {
   if mode == 1 or mode == 3 then set_xs(m, n, bits.add(base, off))
 }
 
-fn single(mut m: Bytes, i: Int) -> Unit = {
+fn single(mut m: Buf, i: Int) -> Unit = {
   let sz = bits.field(i, 30, 2)
   let vector = bits.bit(i, 26) == 1
   let opc = bits.field(i, 22, 2)
@@ -543,7 +543,7 @@ fn single(mut m: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn atomic(mut m: Bytes, i: Int, a: Int) -> Unit = {
+fn atomic(mut m: Buf, i: Int, a: Int) -> Unit = {
   let n = int.bshl(1, bits.field(i, 30, 2))
   let s = bits.field(i, 16, 5)
   let t = bits.field(i, 0, 5)
@@ -574,7 +574,7 @@ fn atomic(mut m: Bytes, i: Int, a: Int) -> Unit = {
   }
 }
 
-fn structures(mut m: Bytes, i: Int) -> Unit = {
+fn structures(mut m: Buf, i: Int) -> Unit = {
   let q = bits.bit(i, 30)
   let loading = bits.bit(i, 22) == 1
   let post = bits.bit(i, 23) == 1
@@ -605,8 +605,8 @@ fn structures(mut m: Bytes, i: Int) -> Unit = {
     } else {
       let lanes = w / eb
       if loading then for k in list.range(0, regs_count) {
-        bytes.put_i64_le(m, vat(int.band(t + k, 31)), 0)
-        bytes.put_i64_le(m, vat(int.band(t + k, 31)) + 8, 0)
+        bytes.put_int(m, vat(int.band(t + k, 31)), 0, I64Le)
+        bytes.put_int(m, vat(int.band(t + k, 31)) + 8, 0, I64Le)
       }
       for e in list.range(0, lanes) {
         for k in list.range(0, interleave) {
@@ -624,7 +624,7 @@ fn structures(mut m: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn lane(mut m: Bytes, i: Int) -> Unit = {
+fn lane(mut m: Buf, i: Int) -> Unit = {
   let q = bits.bit(i, 30)
   let loading = bits.bit(i, 22) == 1
   let post = bits.bit(i, 23) == 1
@@ -650,13 +650,13 @@ fn lane(mut m: Bytes, i: Int) -> Unit = {
       let a = base + j * eb
       if kind == 3 then {
         let v = peek(m, a, eb)
-        var out = bytes.zeros(16)
+        var out = bytes.buf(16)
         for k in list.range(0, (if q == 1 then 16 else 8) / eb) {
           match eb {
-            1 => bytes.put_u8(out, k, v),
-            2 => bytes.put_u16_le(out, k * 2, v),
-            4 => bytes.put_u32_le(out, k * 4, v),
-            _ => bytes.put_i64_le(out, k * 8, v),
+            1 => bytes.put_int(out, k, v, U8),
+            2 => bytes.put_int(out, k * 2, v, U16Le),
+            4 => bytes.put_int(out, k * 4, v, U32Le),
+            _ => bytes.put_int(out, k * 8, v, I64Le),
           }
         }
         bytes.copy_from(m, out, vat(r), 0, 16)
@@ -671,7 +671,7 @@ fn lane(mut m: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn register(mut regs: Bytes, i: Int) -> Unit = {
+fn register(mut regs: Buf, i: Int) -> Unit = {
   let sf = bits.bit(i, 31)
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
@@ -736,7 +736,7 @@ fn register(mut regs: Bytes, i: Int) -> Unit = {
   }
 }
 
-fn two_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit = {
+fn two_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit = {
   let a = xv(regs, n, sf)
   let b = xv(regs, mm, sf)
   let amount = int.band(b, bits.width(sf) - 1)
@@ -751,7 +751,7 @@ fn two_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit
   }
 }
 
-fn one_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int) -> Unit = {
+fn one_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int) -> Unit = {
   let a = xv(regs, n, sf)
   let swapped = int.byte_swap(a)
   match bits.field(i, 10, 6) {
@@ -772,7 +772,7 @@ fn one_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int) -> Unit = {
   }
 }
 
-fn three_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit = {
+fn three_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit = {
   let ra = bits.field(i, 10, 5)
   let minus = bits.bit(i, 15) == 1
   let acc = x(regs, ra)
@@ -787,20 +787,20 @@ fn three_source(mut regs: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Un
   }
 }
 
-fn floating(mut regs: Bytes, i: Int) -> Unit = {
+fn floating(mut regs: Buf, i: Int) -> Unit = {
   let f = fpvector.execute(regs, i, flags(regs))
   if f < 0 then undefined(regs, i) else set_flags(regs, f)
 }
 
 // A space for the tests below: its first 1 MiB is the guest's.
 fn test_memory() -> Bytes = {
-  var m = pages.fresh(0)
+  var m = bytes.thaw(pages.fresh(0))
   pages.mark(m, 4096, 1048576)
-  m
+  bytes.freeze(m)
 }
 
 test "IC IVAU stops with the cache line whose code was written, after the instruction" {
-  var m = test_memory()
+  var m = bytes.thaw(test_memory())
   set_pc(m, 8192)
   set_x(m, 3, 12345)
   store(m, 8192, 4, 3574297891)
@@ -811,7 +811,7 @@ test "IC IVAU stops with the cache line whose code was written, after the instru
 }
 
 test "LD4R loads four structures and copies each into every lane of its register" {
-  var m = test_memory()
+  var m = bytes.thaw(test_memory())
   set_xs(m, 10, 8192)
   store(m, 8192, 4, 11)
   store(m, 8196, 4, 22)
@@ -829,7 +829,7 @@ test "LD4R loads four structures and copies each into every lane of its register
 }
 
 test "LD2R of bytes fills the low half, clears the high half, wraps from v31 to v0 and moves the base" {
-  var m = test_memory()
+  var m = bytes.thaw(test_memory())
   set_xs(m, 1, 9000)
   store(m, 9000, 1, 90)
   store(m, 9001, 1, 165)
@@ -845,7 +845,7 @@ test "LD2R of bytes fills the low half, clears the high half, wraps from v31 to 
 }
 
 test "LD3 and ST4 to one lane move one element per register and leave the other lanes" {
-  var m = test_memory()
+  var m = bytes.thaw(test_memory())
   set_xs(m, 2, 12000)
   store(m, 12000, 2, 4369)
   store(m, 12002, 2, 8738)
@@ -870,7 +870,7 @@ test "LD3 and ST4 to one lane move one element per register and leave the other 
 }
 
 test "ST2 to one lane moves the base by a register, and an unallocated lane form is undefined" {
-  var m = test_memory()
+  var m = bytes.thaw(test_memory())
   set_xs(m, 3, 11000)
   set_xs(m, 9, 100)
   set_v(m, 7, 0, int.bshl(77, 32))

@@ -14,7 +14,7 @@ fn vacated(m: Bytes, from: Int, to: Int) -> Bool = to - from >= 1048576 and host
 
 // The bytes from from up to to become zeros: given back to the host when it
 // can take them, and written with zeros when it cannot (the native kernel).
-fn cleared(mut m: Bytes, from: Int, to: Int) -> Unit =
+fn cleared(mut m: Buf, from: Int, to: Int) -> Unit =
   if from < to and host_vacate(m, from, to) != 1 then {
     let chunk = bytes.zeros(int.min(1048576, to - from))
     var k = from

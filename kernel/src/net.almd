@@ -125,9 +125,9 @@ fn trust() -> Bytes = {
 
 fn open(name: String, port: Int) -> Int = host_open(bytes.from_string(name), port)
 
-fn send(id: Int, m: Bytes, at: Int, count: Int) -> Int = host_send(id, m, at, count)
+fn send(id: Int, m: Span, at: Int, count: Int) -> Int = host_send(id, m, at, count)
 
-fn recv(id: Int, m: Bytes, at: Int, count: Int, wait: Bool) -> Int = host_recv(id, m, at, count, if wait then 1 else 0)
+fn recv(id: Int, m: Span, at: Int, count: Int, wait: Bool) -> Int = host_recv(id, m, at, count, if wait then 1 else 0)
 
 fn ready(id: Int) -> Int = host_ready(id)
 
@@ -139,7 +139,7 @@ fn listen(port: Int) -> Int = host_listen(port)
 
 fn asked_at(turn: Int) -> Bool = turn >= 0 and ASKED
 
-fn input(m: Bytes, at: Int, count: Int) -> Int = {
+fn input(m: Span, at: Int, count: Int) -> Int = {
   let n = host_input(m, at, count)
   ASKED = n == -11
   n
@@ -172,10 +172,10 @@ fn labels(q: Bytes, at: Int, acc: List[String]) -> List[String] = {
 }
 
 fn be16(v: Int) -> Bytes = {
-  var b = bytes.zeros(2)
-  bytes.put_u8(b, 0, int.band(int.bshr(v, 8), 255))
-  bytes.put_u8(b, 1, int.band(v, 255))
-  b
+  var b = bytes.buf(2)
+  bytes.put_int(b, 0, int.band(int.bshr(v, 8), 255), U8)
+  bytes.put_int(b, 1, int.band(v, 255), U8)
+  bytes.freeze(b)
 }
 
 fn be32(v: Int) -> Bytes = be16(int.band(int.bshr(v, 16), 65535)) + be16(int.band(v, 65535))
