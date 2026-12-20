@@ -1,3 +1,4 @@
+import self.frames
 import self.bits
 import self.fpvector
 import self.pages
@@ -82,17 +83,17 @@ fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not re
 
 fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 
-fn byte_at(m: Span, a: Int) -> Int = bytes.try_get_int(m, pages.at(m, a), U8) ?? 0
+fn byte_at(m: Span, a: Int) -> Int = frames.u8(m, pages.at(m, a))
 
 fn peek(m: Span, a: Int, n: Int) -> Int =
   if one_page(a, n) and n > 0 then {
     let at = pages.at(m, a)
     if at < 0 then 0
     else match n {
-      1 => bits.byte(m, at),
-      2 => bytes.try_get_int(m, at, U16Le) ?? 0,
-      4 => bytes.try_get_int(m, at, U32Le) ?? 0,
-      _ => bytes.try_get_int(m, at, I64Le) ?? 0,
+      1 => frames.u8(m, at),
+      2 => frames.u16(m, at),
+      4 => frames.u32(m, at),
+      _ => frames.i64(m, at),
     }
   }
   else if not inside(m, a, n) then 0
@@ -110,23 +111,23 @@ fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
     let at = if found >= 0 then found else placed_at(m, a)
     if at < 0 then halt(m, bad_address(), a)
     else match n {
-      1 => bytes.put_int(m, at, int.band(v, 255), U8),
-      2 => bytes.put_int(m, at, int.band(v, 65535), U16Le),
-      4 => bytes.put_int(m, at, bits.lo32(v), U32Le),
-      _ => bytes.put_int(m, at, v, I64Le),
+      1 => frames.set_u8(m, at, v),
+      2 => frames.set_u16(m, at, v),
+      4 => frames.set_u32(m, at, v),
+      _ => frames.set_i64(m, at, v),
     }
   }
   else if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else for k in 0..<n {
     let at = pages.at(m, a + k)
-    bytes.put_int(m, at, int.band(int.bshr(v, k * 8), 255), U8)
+    frames.set_u8(m, at, int.bshr(v, k * 8))
   }
 
 // n bytes of the guest at a into the registers at r, and back; the caller has made them ready.
 fn into_register(mut m: Buf, a: Int, n: Int, r: Int) -> Unit =
   if one_page(a, n) then {
     let at = pages.at(m, a)
-    bytes.copy_within(m, at, at + n, r)
+    frames.to_registers(m, at, n, r)
   }
   else for k in 0..<n {
     let v = byte_at(m, a + k)
@@ -136,12 +137,12 @@ fn into_register(mut m: Buf, a: Int, n: Int, r: Int) -> Unit =
 fn from_register(mut m: Buf, r: Int, n: Int, a: Int) -> Unit =
   if one_page(a, n) then {
     let at = pages.at(m, a)
-    bytes.copy_within(m, r, r + n, at)
+    frames.from_registers(m, r, n, at)
   }
   else for k in 0..<n {
     let at = pages.at(m, a + k)
     let v = bits.byte(m, r + k)
-    bytes.put_int(m, at, v, U8)
+    frames.set_u8(m, at, v)
   }
 
 fn vload(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
@@ -157,12 +158,12 @@ fn vstore(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
   else from_register(m, vat(t), n, a)
 
 // The instruction at pc, which advance has made ready; an instruction never lies across two pages.
-fn fetch(m: Span, pc: Int) -> Int = bytes.try_get_int(m, pages.at(m, pc), U32Le) ?? 0
+fn fetch(m: Span, pc: Int) -> Int = frames.u32(m, pages.at(m, pc))
 
 fn zeroed(mut m: Buf, a: Int, n: Int) -> Unit =
   if (inside(m, a, n) or ready(m, a, n)) and one_page(a, n) then {
     let at = pages.at(m, a)
-    bytes.copy_from(m, bytes.zeros(n), at, 0, n)
+    frames.zero(m, at, n)
   } else halt(m, bad_address(), a)
 
 fn vlo(regs: Span, n: Int) -> Int = word(regs, vat(n))
@@ -188,7 +189,7 @@ fn advance(mut m: Buf) -> Unit = {
   let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here) else -1
   if at < 0 then halt(m, bad_address(), here)
   else if (bytes.try_get_int(m, at_stop(), I64Le) ?? 0) == running() then {
-    let i = bytes.try_get_int(m, at, U32Le) ?? 0
+    let i = frames.u32(m, at)
     bytes.put_int(m, at_pc(), here + 4, I64Le)
     let count = (bytes.try_get_int(m, at_count(), I64Le) ?? 0) + 1
     bytes.put_int(m, at_count(), count, I64Le)

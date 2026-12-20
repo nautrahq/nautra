@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Every read and write of a guest page's bytes, wherever its frame is. `at`
+// is where pages.at put the byte: today an offset in the space's own block m,
+// which also holds the CPU's registers and the space's tables. The frames are
+// to move to a memory of their own (Almide's Mem, then a 64-bit one), and
+// only this file is to change with them.
+
+fn u8(m: Span, at: Int) -> Int = bytes.try_get_int(m, at, U8) ?? 0
+
+fn u16(m: Span, at: Int) -> Int = bytes.try_get_int(m, at, U16Le) ?? 0
+
+fn u32(m: Span, at: Int) -> Int = bytes.try_get_int(m, at, U32Le) ?? 0
+
+fn i64(m: Span, at: Int) -> Int = bytes.try_get_int(m, at, I64Le) ?? 0
+
+fn set_u8(mut m: Buf, at: Int, v: Int) -> Unit = bytes.put_int(m, at, int.band(v, 255), U8)
+
+fn set_u16(mut m: Buf, at: Int, v: Int) -> Unit = bytes.put_int(m, at, int.band(v, 65535), U16Le)
+
+fn set_u32(mut m: Buf, at: Int, v: Int) -> Unit = bytes.put_int(m, at, int.band(v, 4294967295), U32Le)
+
+fn set_i64(mut m: Buf, at: Int, v: Int) -> Unit = bytes.put_int(m, at, v, I64Le)
+
+// n bytes of src from from, into the frame at at.
+fn write(mut m: Buf, at: Int, src: Span, from: Int, n: Int) -> Unit = bytes.copy_from(m, src, at, from, n)
+
+// n bytes of the frame at at, into dst at to.
+fn read(mut dst: Buf, to: Int, m: Span, at: Int, n: Int) -> Unit = bytes.copy_from(dst, m, to, at, n)
+
+// n bytes of the frame at at into the CPU's registers at r, and back.
+fn to_registers(mut m: Buf, at: Int, n: Int, r: Int) -> Unit = bytes.copy_within(m, at, at + n, r)
+
+fn from_registers(mut m: Buf, r: Int, n: Int, at: Int) -> Unit = bytes.copy_within(m, r, r + n, at)
+
+fn zero(mut m: Buf, at: Int, n: Int) -> Unit = bytes.copy_from(m, bytes.zeros(n), at, 0, n)
