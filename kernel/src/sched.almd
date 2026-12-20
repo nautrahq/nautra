@@ -845,6 +845,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         let one = state.pid() == 1
         let was = state.space(held)
         if end_process(m, died)! then {
+          pages.given_back(m)
           m = bytes.new()
         }
         if one then result = some(128 + int.band(died, 127))
@@ -909,6 +910,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if counting and one then report()!
             let was = state.space(held)
             if end_process(m, int.bshl(int.band(a0, 255), 8))! then {
+              pages.given_back(m)
               m = bytes.new()
               held = 0
             }
