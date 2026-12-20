@@ -1,5 +1,4 @@
 import self.bits
-import self.neon
 import self.simd
 
 fn execute(mut regs: Buf, i: Int, flags: Int) -> Int = {

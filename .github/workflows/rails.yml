@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# A Rails application made and served on nautra's kernel, beside the same on
+# arm64 Linux. It takes about an hour, so it runs when it or its script
+# changes, each week, and when started by hand.
+name: rails
+
+on:
+  pull_request:
+    paths:
+      - scripts/rails.py
+      - .github/workflows/rails.yml
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rails:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The musl target and its C compiler
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      - name: Built as a release is
+        run: .tools/almide/almide build src/main.almd --release --target-cpu portable --target linux-musl -o target/nautra
+      - name: Rails made and served, on Linux and on nautra
+        run: python3 scripts/rails.py target/nautra --limit 14400

@@ -128,7 +128,7 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
         }
       }
       if exited then {
-        let word = bytes.try_get_int(m, here, U32Le) ?? 0
+        let word = cpu.fetch(m, here)
         MISSED[word] = (map.get(MISSED, word) ?? 0) + 1
       }
       exited = false

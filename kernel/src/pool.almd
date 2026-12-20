@@ -1,4 +1,29 @@
-import self.user
+// SPDX-License-Identifier: Apache-2.0
+// Blocks of memory for guests' spaces. A block given back is kept here and
+// used again as it is, so it is never filled with zeros again, which would
+// make all of it memory: it was given back to the host as zeros. A new block
+// comes from memory never used, whose zeros hold no memory.
+
+@extern(rs, "host", "nk_vacate")
+@extern(wasm, "nautra_kernel", "vacate")
+fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
+
+// The bytes from from up to to are given back to the host as zeros that hold
+// no memory; only a stretch of 1 MiB or more is.
+fn vacated(m: Bytes, from: Int, to: Int) -> Bool = to - from >= 1048576 and host_vacate(m, from, to) == 1
+
+// The bytes from from up to to become zeros: given back to the host when it
+// can take them, and written with zeros when it cannot (the native kernel).
+fn cleared(mut m: Buf, from: Int, to: Int) -> Unit =
+  if from < to and host_vacate(m, from, to) != 1 then {
+    let chunk = bytes.zeros(int.min(1048576, to - from))
+    var k = from
+    while k < to {
+      let piece = int.min(1048576, to - k)
+      bytes.copy_from(m, chunk, k, 0, piece)
+      k = k + piece
+    }
+  }
 
 var SPARE: List[Bytes] = []
 
@@ -40,7 +65,7 @@ fn blank(size: Int) -> Bytes = {
   } else {
     FRONT = FRONT + size
     var b = bytes.zeros(size)
-    let _ = user.vacated(b, 0, size)
+    let _ = vacated(b, 0, size)
     b
   }
 }

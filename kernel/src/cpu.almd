@@ -1,5 +1,6 @@
 import self.bits
 import self.fpvector
+import self.pages
 
 fn at_pc() -> Int = 256
 fn at_flags() -> Int = 264
@@ -59,39 +60,110 @@ fn resume(mut regs: Buf) -> Unit = put(regs, at_stop(), running())
 
 fn vat(n: Int) -> Int = at_v() + n * 16
 
-fn inside(m: Span, a: Int, n: Int) -> Bool = a >= 4096 and a <= bytes.len(m) - n
+// Every read and write the interpreter makes of the guest's memory goes through inside, touch,
+// peek, store, vload, vstore, zeroed, fetch and the register copies; each looks its address up in
+// the space's table of pages (pages.almd). The registers below 1024 are the kernel's own.
+// n bytes at a are the guest's and have frames.
+fn inside(m: Span, a: Int, n: Int) -> Bool =
+  a >= 4096 and n >= 0 and (n == 0 or (pages.has(m, a) and (one_page(a, n) or pages.has(m, a + n - 1))))
 
-fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) then halt(m, bad_address(), a)
+// n bytes at a have frames, given now to pages that are the guest's; false if any is not.
+// Most accesses find their frame already there, which costs one look in the table.
+fn ready(mut m: Buf, a: Int, n: Int) -> Bool =
+  inside(m, a, n) or (a >= 4096 and n >= 0 and pages.ready(m, a) and pages.ready(m, a + n - 1))
+
+// Where the byte at a is in m, after giving its page a frame if it is the guest's; -1 if it is not.
+fn placed_at(mut m: Buf, a: Int) -> Int = {
+  let at = pages.at(m, a)
+  if at >= 0 then at else if pages.ready(m, a) then pages.at(m, a) else -1
+}
+
+fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+
+fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
+
+fn byte_at(m: Span, a: Int) -> Int = bytes.try_get_int(m, pages.at(m, a), U8) ?? 0
 
 fn peek(m: Span, a: Int, n: Int) -> Int =
-  if not inside(m, a, n) then 0
-  else match n {
-    1 => bits.byte(m, a),
-    2 => bytes.try_get_int(m, a, U16Le) ?? 0,
-    4 => bytes.try_get_int(m, a, U32Le) ?? 0,
-    _ => bytes.try_get_int(m, a, I64Le) ?? 0,
+  if one_page(a, n) and n > 0 then {
+    let at = pages.at(m, a)
+    if at < 0 then 0
+    else match n {
+      1 => bits.byte(m, at),
+      2 => bytes.try_get_int(m, at, U16Le) ?? 0,
+      4 => bytes.try_get_int(m, at, U32Le) ?? 0,
+      _ => bytes.try_get_int(m, at, I64Le) ?? 0,
+    }
+  }
+  else if not inside(m, a, n) then 0
+  else {
+    var v = 0
+    for k in 0..<n {
+      v = int.bor(v, int.bshl(byte_at(m, a + k), k * 8))
+    }
+    v
   }
 
 fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
-  if not inside(m, a, n) then halt(m, bad_address(), a)
-  else match n {
-    1 => bytes.put_int(m, a, int.band(v, 255), U8),
-    2 => bytes.put_int(m, a, int.band(v, 65535), U16Le),
-    4 => bytes.put_int(m, a, bits.lo32(v), U32Le),
-    _ => bytes.put_int(m, a, v, I64Le),
+  if one_page(a, n) and n > 0 then {
+    let found = pages.at(m, a)
+    let at = if found >= 0 then found else placed_at(m, a)
+    if at < 0 then halt(m, bad_address(), a)
+    else match n {
+      1 => bytes.put_int(m, at, int.band(v, 255), U8),
+      2 => bytes.put_int(m, at, int.band(v, 65535), U16Le),
+      4 => bytes.put_int(m, at, bits.lo32(v), U32Le),
+      _ => bytes.put_int(m, at, v, I64Le),
+    }
+  }
+  else if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+  else for k in 0..<n {
+    let at = pages.at(m, a + k)
+    bytes.put_int(m, at, int.band(int.bshr(v, k * 8), 255), U8)
+  }
+
+// n bytes of the guest at a into the registers at r, and back; the caller has made them ready.
+fn into_register(mut m: Buf, a: Int, n: Int, r: Int) -> Unit =
+  if one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_within(m, at, at + n, r)
+  }
+  else for k in 0..<n {
+    let v = byte_at(m, a + k)
+    bytes.put_int(m, r + k, v, U8)
+  }
+
+fn from_register(mut m: Buf, r: Int, n: Int, a: Int) -> Unit =
+  if one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_within(m, r, r + n, at)
+  }
+  else for k in 0..<n {
+    let at = pages.at(m, a + k)
+    let v = bits.byte(m, r + k)
+    bytes.put_int(m, at, v, U8)
   }
 
 fn vload(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
-  if not inside(m, a, n) then halt(m, bad_address(), a)
+  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
   else {
     put(m, vat(t), 0)
     put(m, vat(t) + 8, 0)
-    bytes.copy_within(m, a, a + n, vat(t))
+    into_register(m, a, n, vat(t))
   }
 
 fn vstore(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
-  if not inside(m, a, n) then halt(m, bad_address(), a)
-  else bytes.copy_within(m, vat(t), vat(t) + n, a)
+  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+  else from_register(m, vat(t), n, a)
+
+// The instruction at pc, which advance has made ready; an instruction never lies across two pages.
+fn fetch(m: Span, pc: Int) -> Int = bytes.try_get_int(m, pages.at(m, pc), U32Le) ?? 0
+
+fn zeroed(mut m: Buf, a: Int, n: Int) -> Unit =
+  if (inside(m, a, n) or ready(m, a, n)) and one_page(a, n) then {
+    let at = pages.at(m, a)
+    bytes.copy_from(m, bytes.zeros(n), at, 0, n)
+  } else halt(m, bad_address(), a)
 
 fn vlo(regs: Span, n: Int) -> Int = word(regs, vat(n))
 
@@ -112,11 +184,14 @@ fn step(mut m: Buf, mut regs: Buf) -> Unit = {
 
 fn advance(mut m: Buf) -> Unit = {
   let here = bytes.try_get_int(m, at_pc(), I64Le) ?? 0
-  if not inside(m, here, 4) then halt(m, bad_address(), here)
+  let found = pages.at(m, here)
+  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here) else -1
+  if at < 0 then halt(m, bad_address(), here)
   else if (bytes.try_get_int(m, at_stop(), I64Le) ?? 0) == running() then {
-    let i = bytes.try_get_int(m, here, U32Le) ?? 0
+    let i = bytes.try_get_int(m, at, U32Le) ?? 0
     bytes.put_int(m, at_pc(), here + 4, I64Le)
-    bytes.put_int(m, at_count(), (bytes.try_get_int(m, at_count(), I64Le) ?? 0) + 1, I64Le)
+    let count = (bytes.try_get_int(m, at_count(), I64Le) ?? 0) + 1
+    bytes.put_int(m, at_count(), count, I64Le)
     match bits.field(i, 25, 4) {
       8 => immediate(m, i, here),
       9 => immediate(m, i, here),
@@ -263,7 +338,7 @@ fn system(mut m: Buf, i: Int) -> Unit = {
   else if op0 == 1 then {
     if not read and op1 == 3 and crn == 7 and crm == 4 and op2 == 1 then {
       let a = int.band(x(m, t), int.bnot(63))
-      if inside(m, a, 64) then bytes.copy_from(m, bytes.zeros(64), a, 0, 64) else halt(m, bad_address(), a)
+      zeroed(m, a, 64)
     }
     else if not read and op1 == 3 and crn == 7 and crm == 5 and op2 == 1 then halt(m, code_written(), int.band(x(m, t), int.bnot(63)))
   }
@@ -307,15 +382,18 @@ fn literal(mut m: Buf, i: Int, here: Int) -> Unit = {
   } else match opc {
     0 => {
       touch(m, a, 4)
-      set_x(m, t, peek(m, a, 4))
+      let got = peek(m, a, 4)
+      set_x(m, t, got)
     },
     1 => {
       touch(m, a, 8)
-      set_x(m, t, peek(m, a, 8))
+      let got = peek(m, a, 8)
+      set_x(m, t, got)
     },
     2 => {
       touch(m, a, 4)
-      set_x(m, t, bits.sx(peek(m, a, 4), 32))
+      let got = bits.sx(peek(m, a, 4), 32)
+      set_x(m, t, got)
     },
     _ => (),
   }
@@ -353,14 +431,20 @@ fn exclusive(mut m: Buf, i: Int) -> Unit = {
     set_x(m, t, v)
     if two then set_x(m, t2, v2)
   }
-  else if acquire_release then store(m, a, n, x(m, t))
+  else if acquire_release then {
+    let v = x(m, t)
+    store(m, a, n, v)
+  }
   else {
     touch(m, a, if two then n * 2 else n)
     if stop(m) == running() then {
       let held = word(m, at_reserved()) == a
       release(m)
       if held then {
-        store(m, a, n, x(m, t))
+        {
+          let v = x(m, t)
+          store(m, a, n, v)
+        }
         let second = x(m, t2)
         if two then store(m, a + n, n, second)
       }
@@ -398,8 +482,14 @@ fn pair(mut m: Buf, i: Int) -> Unit = {
     set_x(m, t, if opc == 1 then bits.sx(v1, 32) else v1)
     set_x(m, t2, if opc == 1 then bits.sx(v2, 32) else v2)
   } else {
-    store(m, a, w, x(m, t))
-    store(m, a + w, w, x(m, t2))
+    {
+      let v = x(m, t)
+      store(m, a, w, v)
+    }
+    {
+      let v = x(m, t2)
+      store(m, a + w, w, v)
+    }
   }
   if mode == 1 or mode == 3 then set_xs(m, n, bits.add(base, off))
 }
@@ -429,18 +519,24 @@ fn single(mut m: Buf, i: Int) -> Unit = {
     if vector then {
       if bits.bit(i, 22) == 1 then vload(m, t, a, w) else vstore(m, t, a, w)
     } else match opc {
-      0 => store(m, a, w, x(m, t)),
+      0 => {
+        let v = x(m, t)
+        store(m, a, w, v)
+      },
       1 => {
         touch(m, a, w)
-        set_x(m, t, peek(m, a, w))
+        let got = peek(m, a, w)
+        set_x(m, t, got)
       },
       2 => if sz != 3 then {
         touch(m, a, w)
-        set_x(m, t, bits.sx(peek(m, a, w), w * 8))
+        let got = bits.sx(peek(m, a, w), w * 8)
+        set_x(m, t, got)
       },
       _ => if sz == 2 then undefined(m, i) else {
         touch(m, a, w)
-        set_x(m, t, bits.lo32(bits.sx(peek(m, a, w), w * 8)))
+        let got = bits.lo32(bits.sx(peek(m, a, w), w * 8))
+        set_x(m, t, got)
       },
     }
     if kind == 1 or kind == 3 then set_xs(m, n, bits.add(base, imm9))
@@ -499,7 +595,7 @@ fn structures(mut m: Buf, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = regs_count * w
   if regs_count == 0 or (interleave > 1 and eb == 8 and q == 0) then undefined(m, i)
-  else if not inside(m, base, total) then halt(m, bad_address(), base)
+  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
   else {
     if interleave == 1 then {
       for k in list.range(0, regs_count) {
@@ -516,8 +612,8 @@ fn structures(mut m: Buf, i: Int) -> Unit = {
         for k in list.range(0, interleave) {
           let reg = int.band(t + k, 31)
           let at = base + (e * interleave + k) * eb
-          if loading then bytes.copy_within(m, at, at + eb, vat(reg) + e * eb)
-          else bytes.copy_within(m, vat(reg) + e * eb, vat(reg) + e * eb + eb, at)
+          if loading then into_register(m, at, eb, vat(reg) + e * eb)
+          else from_register(m, vat(reg) + e * eb, eb, at)
         }
       }
     }
@@ -547,7 +643,7 @@ fn lane(mut m: Buf, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = selem * eb
   if index < 0 then undefined(m, i)
-  else if not inside(m, base, total) then halt(m, bad_address(), base)
+  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
   else {
     for j in list.range(0, selem) {
       let r = int.band(t + j, 31)
@@ -565,8 +661,8 @@ fn lane(mut m: Buf, i: Int) -> Unit = {
         }
         bytes.copy_from(m, out, vat(r), 0, 16)
       }
-      else if loading then bytes.copy_within(m, a, a + eb, vat(r) + index * eb)
-      else bytes.copy_within(m, vat(r) + index * eb, vat(r) + index * eb + eb, a)
+      else if loading then into_register(m, a, eb, vat(r) + index * eb)
+      else from_register(m, vat(r) + index * eb, eb, a)
     }
     if post then {
       let mm = bits.field(i, 16, 5)
@@ -696,11 +792,18 @@ fn floating(mut regs: Buf, i: Int) -> Unit = {
   if f < 0 then undefined(regs, i) else set_flags(regs, f)
 }
 
+// A space for the tests below: its first 1 MiB is the guest's.
+fn test_memory() -> Bytes = {
+  var m = bytes.thaw(pages.fresh(0))
+  pages.mark(m, 4096, 1048576)
+  bytes.freeze(m)
+}
+
 test "IC IVAU stops with the cache line whose code was written, after the instruction" {
-  var m = bytes.buf(65536)
+  var m = bytes.thaw(test_memory())
   set_pc(m, 8192)
   set_x(m, 3, 12345)
-  bytes.put_int(m, 8192, 3574297891, U32Le)
+  store(m, 8192, 4, 3574297891)
   advance(m)
   assert_eq(stop(m), code_written())
   assert_eq(detail(m), 12288)
@@ -708,14 +811,14 @@ test "IC IVAU stops with the cache line whose code was written, after the instru
 }
 
 test "LD4R loads four structures and copies each into every lane of its register" {
-  var m = bytes.buf(65536)
+  var m = bytes.thaw(test_memory())
   set_xs(m, 10, 8192)
-  bytes.put_int(m, 8192, 11, U32Le)
-  bytes.put_int(m, 8196, 22, U32Le)
-  bytes.put_int(m, 8200, 33, U32Le)
-  bytes.put_int(m, 8204, 44, U32Le)
+  store(m, 8192, 4, 11)
+  store(m, 8196, 4, 22)
+  store(m, 8200, 4, 33)
+  store(m, 8204, 4, 44)
   set_pc(m, 4096)
-  bytes.put_int(m, 4096, 1298196800, U32Le)
+  store(m, 4096, 4, 1298196800)
   advance(m)
   assert_eq(stop(m), running())
   assert_eq(vlo(m, 0), 11 + int.bshl(11, 32))
@@ -726,13 +829,13 @@ test "LD4R loads four structures and copies each into every lane of its register
 }
 
 test "LD2R of bytes fills the low half, clears the high half, wraps from v31 to v0 and moves the base" {
-  var m = bytes.buf(65536)
+  var m = bytes.thaw(test_memory())
   set_xs(m, 1, 9000)
-  bytes.put_int(m, 9000, 90, U8)
-  bytes.put_int(m, 9001, 165, U8)
+  store(m, 9000, 1, 90)
+  store(m, 9001, 1, 165)
   set_v(m, 31, 7, 7)
   set_pc(m, 4096)
-  bytes.put_int(m, 4096, 234864702, U32Le)
+  store(m, 4096, 4, 234864702)
   advance(m)
   assert_eq(vlo(m, 30), 6510615555426900570)
   assert_eq(vhi(m, 30), 0)
@@ -742,14 +845,14 @@ test "LD2R of bytes fills the low half, clears the high half, wraps from v31 to 
 }
 
 test "LD3 and ST4 to one lane move one element per register and leave the other lanes" {
-  var m = bytes.buf(65536)
+  var m = bytes.thaw(test_memory())
   set_xs(m, 2, 12000)
-  bytes.put_int(m, 12000, 4369, U16Le)
-  bytes.put_int(m, 12002, 8738, U16Le)
-  bytes.put_int(m, 12004, 13107, U16Le)
+  store(m, 12000, 2, 4369)
+  store(m, 12002, 2, 8738)
+  store(m, 12004, 2, 13107)
   set_v(m, 4, 5, 6)
   set_pc(m, 4096)
-  bytes.put_int(m, 4096, 1296070724, U32Le)
+  store(m, 4096, 4, 1296070724)
   advance(m)
   assert_eq(vlo(m, 4), 5)
   assert_eq(vhi(m, 4), 6 + int.bshl(4369, 48))
@@ -760,26 +863,26 @@ test "LD3 and ST4 to one lane move one element per register and leave the other 
   set_v(m, 1, 0, 3)
   set_v(m, 2, 0, 4)
   set_pc(m, 4100)
-  bytes.put_int(m, 4100, 1293984959, U32Le)
+  store(m, 4100, 4, 1293984959)
   advance(m)
-  assert_eq(bytes.try_get_int(m, 10000, I64Le) ?? 0, 1)
-  assert_eq(bytes.try_get_int(m, 10024, I64Le) ?? 0, 4)
+  assert_eq(peek(m, 10000, 8), 1)
+  assert_eq(peek(m, 10024, 8), 4)
 }
 
 test "ST2 to one lane moves the base by a register, and an unallocated lane form is undefined" {
-  var m = bytes.buf(65536)
+  var m = bytes.thaw(test_memory())
   set_xs(m, 3, 11000)
   set_xs(m, 9, 100)
   set_v(m, 7, 0, int.bshl(77, 32))
   set_v(m, 8, 0, int.bshl(88, 32))
   set_pc(m, 4096)
-  bytes.put_int(m, 4096, 1302958183, U32Le)
+  store(m, 4096, 4, 1302958183)
   advance(m)
-  assert_eq(bytes.try_get_int(m, 11000, U32Le) ?? 0, 77)
-  assert_eq(bytes.try_get_int(m, 11004, U32Le) ?? 0, 88)
+  assert_eq(peek(m, 11000, 4), 77)
+  assert_eq(peek(m, 11004, 4), 88)
   assert_eq(xs(m, 3), 11100)
   set_pc(m, 4100)
-  bytes.put_int(m, 4100, 222315588, U32Le)
+  store(m, 4100, 4, 222315588)
   advance(m)
   assert_eq(stop(m), bad_instruction())
 }

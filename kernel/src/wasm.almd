@@ -82,10 +82,14 @@ fn section(mut out: Buf, id: Int, body: Span) -> Unit = {
   bytes.append_bytes(out, body)
 }
 
-fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
+// The module of translated regions: the imports, then helper (type 3, (i32,
+// i64, i64) -> i64, function 2, with one i64 local), then each body as
+// function 3 and on, exported by its number. A body has locals i64s and,
+// after them, one i32.
+fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes]) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
-  section(out, 1, bytes.from_list([3, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0]))
+  section(out, 1, bytes.from_list([4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
   var imports = bytes.new_buf()
   uleb(imports, 4)
   name(imports, "env")
@@ -102,7 +106,8 @@ fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
   bytes.append_bytes(imports, bytes.from_list([0, 2]))
   section(out, 2, imports)
   var funcs = bytes.new_buf()
-  uleb(funcs, n)
+  uleb(funcs, n + 1)
+  op(funcs, 3)
   for _ in bodies {
     op(funcs, 0)
   }
@@ -112,16 +117,26 @@ fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
   for (k, _) in list.enumerate(bodies) {
     name(exports, int.to_string(k))
     op(exports, 0)
-    uleb(exports, k + 2)
+    uleb(exports, k + 3)
   }
   section(out, 7, exports)
   var codes = bytes.new_buf()
-  uleb(codes, n)
+  uleb(codes, n + 1)
+  var own = bytes.new_buf()
+  uleb(own, 1)
+  uleb(own, 1)
+  op(own, 126)
+  bytes.append_bytes(own, helper)
+  op(own, 11)
+  uleb(codes, bytes.len(own))
+  bytes.append_bytes(codes, own)
   for code in bodies {
     var body = bytes.new_buf()
-    uleb(body, 1)
+    uleb(body, 2)
     uleb(body, locals)
     op(body, 126)
+    uleb(body, 1)
+    op(body, 127)
     bytes.append_bytes(body, code)
     op(body, 11)
     uleb(codes, bytes.len(body))

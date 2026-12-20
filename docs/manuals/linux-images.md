@@ -64,7 +64,8 @@ nautra run --linux \
   directory and environment are used.
 - **Memory.** A guest starts small and is given more as it asks, up to 1 GiB
   in all, or what `-m` says. A program that asks for more than that is told
-  there is none, as Linux tells it.
+  there is none, as Linux tells it. Memory a program reserves and never
+  touches costs nothing, and memory it gives back is used again.
 - **Signals.** Control-C and `nautra stop` reach the program's first process
   as they would under any container engine.
 
@@ -142,6 +143,11 @@ with nothing but the default settings. `scripts/soak.py` keeps redis and a
 Python server under load for an hour each, and they have to answer every
 request rightly without growing. Those runs have been started by hand: a daily
 schedule is set, but GitHub has not started a run from it yet.
+
+`scripts/rails.py` installs Rails in `ruby:3.4-alpine`, building its C
+extensions, makes an application with a scaffold, migrates its database and
+asks the server to list, make and show a record, on nautra and on Linux. It
+takes about an hour, so it runs each week and when it changes.
 
 ## Measured
 
