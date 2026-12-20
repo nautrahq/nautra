@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use hyper::body::{Bytes, Incoming};
 use serde_json::{json, Value};
-use wasmtime::component::{Component, GuestTaskId, Linker};
+use wasmtime::component::{Component, Linker, TaskGroupId};
 use wasmtime::{Engine, Store, StoreContextMut};
 use wasmtime_wasi_http::handler::{
     HandlerState, Instance, ProxyHandler, ProxyPre, ShouldAccept, WorkerExpiration, WorkerState, WorkerStatus,
@@ -173,7 +173,7 @@ impl WorkerState for Worker {
         &self,
         _store: StoreContextMut<'_, ComponentCtx>,
         _data: (),
-        _task: GuestTaskId,
+        _task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static + Send + Sync>> {
         match self.deadline {
             Some(limit) => Box::pin(tokio::time::sleep(limit)),
