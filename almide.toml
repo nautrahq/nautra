@@ -39,7 +39,7 @@ env = ["*"]
 [dependencies]
 # Almide's wasm host, on wasmtime: a Wasm run that ends (ADR-0006 step 3,
 # src/host.almd). Its main branch, pinned to a commit by almide.lock, until
-# v0.2.0 is tagged.
+# v0.2.0 is tagged (ADR-0006 §6: a step merges on a tagged wasmhost).
 wasmhost = { git = "https://github.com/almide/wasmhost", branch = "main" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
