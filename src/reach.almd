@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+// Where a run may connect, and where a granted name may lead.
+//
+// A destination granted by name is reached at whatever the name resolves to,
+// and that answer is somebody else's: a name can point at this machine, at
+// the network around it, or at the link-local address where a cloud keeps
+// its instance credentials. So every address a name resolves to is checked
+// against the ranges the request refuses (`net.refused`, which is
+// `grants.NOT_PUBLIC`) before anything is connected to it, and what is
+// connected to is that checked address: the name is never handed to code
+// that would look it up again, so a second answer (DNS rebinding) reaches
+// nothing that was not checked. An address in a refused range is reached
+// only when the run grants it as itself: the address, or a range written
+// out that holds it (`0.0.0.0/0` and `::/0` among them). `public`, and `*`,
+// which is `public`, reach any address outside the refused ranges, by name
+// or as written, and none inside.
+//
+// For tests only, `NAUTRA_TEST_RESOLVE` answers for names instead of the
+// system's resolver (see `hooked`). It is read from nautra's own
+// environment, which a workload never sets, and what it answers is checked
+// like any other answer, so it can open nothing a real answer could not.
+
+import env
+import kv
+import net
+
+// A range of addresses as a request writes it: `10.0.0.0/8`, `fc00::/7`.
+// `text` is how it is written back in a message.
+type Range = { base: net.IpAddr, bits: Int, text: String }
+
+// Addresses a guest may connect to: `to` (none: any address) on `port` (0:
+// any port), less the ranges in `except`.
+type Rule = { to: Range?, port: Int, except: List[Range] }
+
+// What the addresses a destination leads to are held to: the ranges a name,
+// `public` and `*` may not lead into; the grants written as addresses (an
+// address, a range), which reach into those all the same; and the ports
+// `public` is granted on (0: every port).
+type Reach = { refused: List[Range], explicit: List[Rule], public: List[Int] }
+
+/// An IPv4 address written as IPv6 (`::ffff:10.0.0.1`) is the IPv4 address
+/// it reaches.
+fn canonical(ip: net.IpAddr) -> net.IpAddr = match ip {
+  V6(groups) => match groups {
+    [0, 0, 0, 0, 0, 65535, high, low] => V4(high / 256, high % 256, low / 256, low % 256),
+    _ => ip,
+  },
+  _ => ip,
+}
+
+/// An address as text, as Rust's standard library writes it: an IPv4
+/// address written as IPv6 keeps its dotted tail.
+fn ip_text(ip: net.IpAddr) -> String = match ip {
+  V6(groups) => match groups {
+    [0, 0, 0, 0, 0, 65535, _, _] => "::ffff:${net.ip_to_string(canonical(ip))}",
+    _ => net.ip_to_string(ip),
+  },
+  _ => net.ip_to_string(ip),
+}
+
+fn is_v6(ip: net.IpAddr) -> Bool = match ip {
+  V6(_) => true,
+  _ => false,
+}
+
+/// An address written out, with or without the brackets of a URL.
+fn literal(host: String) -> net.IpAddr? = {
+  let opened = string.strip_prefix(host, "[") ?? host
+  let bare = string.strip_suffix(opened, "]") ?? opened
+  net.parse_ip(bare)?
+}
+
+/// A name as it is compared: without case, and without the root's dot.
+fn plain(name: String) -> String = {
+  var rest = name
+  while string.ends_with(rest, ".") {
+    rest = string.drop_end(rest, 1)
+  }
+  string.to_lower(rest)
+}
+
+fn range_of(text: String) -> Range! = {
+  let malformed = "'${text}' is not an address range"
+  let (base_text, bits_text) = string.split_once(text, "/") |> option.to_result(malformed)!
+  let base = net.parse_ip(base_text) |> result.map_err((_) => malformed)!
+  let bits = int.parse(bits_text) |> result.map_err((_) => malformed)!
+  guard bits >= 0 and bits <= (if is_v6(base) then 128 else 32) else err(malformed)!
+  Range { base: base, bits: bits, text: "${ip_text(base)}/${bits}" }
+}
+
+/// One address, as a range that holds it alone.
+fn single(ip: net.IpAddr) -> Range = {
+  let reached = canonical(ip)
+  let bits = if is_v6(reached) then 128 else 32
+  Range { base: reached, bits: bits, text: "${ip_text(reached)}/${bits}" }
+}
+
+local fn groups_of(ip: net.IpAddr) -> List[Int] = match ip {
+  V4(a, b, c, d) => [a, b, c, d],
+  V6(groups) => groups,
+}
+
+// Whether the first `bits` bits of `a` and `b` agree, each a list of groups
+// `width` bits wide.
+local fn same_prefix(a: List[Int], b: List[Int], width: Int, bits: Int) -> Bool = {
+  let whole = bits / width
+  let rest = bits % width
+  let full = list.range(0, whole) |> list.all((i) => list.get(a, i) == list.get(b, i))
+  full and (rest == 0 or int.bshr(list.get(a, whole) ?? 0, width - rest) == int.bshr(list.get(b, whole) ?? 0, width - rest))
+}
+
+fn holds(r: Range, ip: net.IpAddr) -> Bool = match (r.base, ip) {
+  (V4(_, _, _, _), V4(_, _, _, _)) => same_prefix(groups_of(r.base), groups_of(ip), 8, r.bits),
+  (V6(_), V6(_)) => same_prefix(groups_of(r.base), groups_of(ip), 16, r.bits),
+  _ => false,
+}
+
+/// Whether `ip` is among the rule's addresses, on `port` (none: on any port
+/// the rule opens).
+fn covers(rule: Rule, ip: net.IpAddr, port: Int?) -> Bool = {
+  let reached = canonical(ip)
+  let to = match rule.to {
+    some(r) => holds(r, reached),
+    none => true,
+  }
+  let on = match port {
+    some(p) => rule.port == 0 or rule.port == p,
+    none => true,
+  }
+  to and on and not list.any(rule.except, (r) => holds(r, reached))
+}
+
+/// A grant's port as a rule holds it: 0 is any.
+fn rule_port(entry: Value) -> Int! = {
+  let port = value.get_int(entry, "port") ?? 0
+  guard port >= 0 and port <= 65535 else err("port ${port} is out of range")!
+  port
+}
+
+/// An `allow` entry written as addresses — one address, or a range such as
+/// `10.0.0.0/8` or `0.0.0.0/0` — as its rule; none for a name.
+fn address_rule(entry: Value) -> Rule?! = {
+  let host = value.get_string(entry, "host") ?? ""
+  let port = rule_port(entry)!
+  match literal_only(host) {
+    some(ip) => some(Rule { to: some(single(ip)), port: port, except: [] }),
+    none => if string.contains(host, "/") then some(Rule { to: some(range_of(host)!), port: port, except: [] }) else none,
+  }
+}
+
+// An address exactly as written, without brackets.
+local fn literal_only(host: String) -> net.IpAddr? = net.parse_ip(host)?
+
+/// Every address on `port` (0 is any) outside the ranges `except` lists.
+fn range_rule(entry: Value) -> Rule! = {
+  let port = rule_port(entry)!
+  var except: List[Range] = []
+  for written in value.get_array(entry, "except") ?? [] {
+    except = except + [range_of(value.as_string(written) ?? "")!]
+  }
+  Rule { to: none, port: port, except: except }
+}
+
+/// From the request's `net`. An entry that cannot be read opens nothing; the
+/// run was already refused for it when its sockets were set up.
+fn of(network: Value) -> Reach = {
+  let listed = value.get_string(network, "mode") == some("list")
+  let explicit = if listed then (value.get_array(network, "allow") ?? []) |> list.filter_map((entry) => (address_rule(entry) ?? none)) else []
+  let public = if listed then (value.get_array(network, "ranges") ?? []) |> list.filter_map((entry) => rule_port(entry)?) else []
+  let refused = (value.get_array(network, "refused") ?? []) |> list.filter_map((written) => range_of(value.as_string(written) ?? "")?)
+  Reach { refused: refused, explicit: explicit, public: public }
+}
+
+/// As `of`, for outbound HTTP, with the hosts HTTP is opened to besides (a
+/// host a secret is bound to, a host named to authenticate to). One of them
+/// that is written as an address is that address granted as itself, on its
+/// port, as `--allow-net` would grant it; one that is a name is a name, and
+/// leads where a name may.
+fn with_hosts(network: Value, hosts: List[(String, Int)]) -> Reach = {
+  let r = of(network)
+  let added = hosts |> list.filter_map(((host, port)) => match net.parse_ip(host) {
+    ok(ip) => some(Rule { to: some(single(ip)), port: port, except: [] }),
+    err(_) => none,
+  })
+  { ...r, explicit: r.explicit + added }
+}
+
+/// The refused range `ip` is in, if it is in one.
+fn refusing(r: Reach, ip: net.IpAddr) -> Range? = {
+  let reached = canonical(ip)
+  list.find(r.refused, (range) => holds(range, reached))
+}
+
+/// Whether a name may lead to `ip` on `port` (none: on some port): it is
+/// outside every refused range, or a grant names it as an address.
+fn admits(r: Reach, ip: net.IpAddr, port: Int?) -> Bool =
+  refusing(r, ip) == none or list.any(r.explicit, (rule) => covers(rule, ip, port))
+
+/// Whether `public` is granted on `port`.
+fn public_on(r: Reach, port: Int) -> Bool = list.any(r.public, (granted) => granted == 0 or granted == port)
+
+/// Whether a request to a host no grant names may go out on `port`, to be
+/// held by the addresses it leads to: `public` is granted there, or a range
+/// of every address (`0.0.0.0/0`, `::/0`) is.
+fn opens_any_host(r: Reach, port: Int) -> Bool =
+  public_on(r, port) or list.any(r.explicit, (rule) => match rule.to {
+    some(range) => range.bits == 0 and (rule.port == 0 or rule.port == port),
+    none => false,
+  })
+
+/// Whether a destination reached on `port` may lead to `ip`. `named`: the
+/// destination was granted by its name, which leads where `public` would.
+/// Otherwise `ip` itself has to be granted: by `public`, outside the refused
+/// ranges, or by an address or a range that holds it.
+fn reaches(r: Reach, ip: net.IpAddr, port: Int, named: Bool) -> Bool =
+  list.any(r.explicit, (rule) => covers(rule, ip, some(port))) or (refusing(r, ip) == none and (named or public_on(r, port)))
+
+/// How to reach `ip` on `port` when it is in `range`, refused to a name and
+/// to `public`: the grants that would open it, as they are written on `run`.
+fn how_to_reach(ip: net.IpAddr, port: Int?, range: Range) -> String = {
+  let reached = canonical(ip)
+  let address = if is_v6(reached) then "[${ip_text(reached)}]" else ip_text(reached)
+  let on = match port {
+    some(p) => "${p}",
+    none => "PORT",
+  }
+  "grant the address itself, --allow-net ${address}:${on}, or a range that holds it, such as --allow-net ${range.text}:${on}"
+}
+
+// What this process has already been told about, and how many times the
+// test hook has answered for each name: both for the whole process, every
+// run in it included, as a tool's run is.
+let TOLD = kv.store("nautra-told")
+let ASKED = kv.store("nautra-asked")
+
+/// Says once, on stderr, that `*` or `public` left `ip:port` out and how to
+/// reach it. A run that relied on `*` reaching this machine or a private
+/// network is told what changed, not only that it was refused: the guest
+/// sees a refusal with no words of the host's in it.
+effect fn tell_inward(ip: net.IpAddr, port: Int, range: Range) -> Unit = {
+  let reached = canonical(ip)
+  let addr = if is_v6(reached) then "[${ip_text(reached)}]:${port}" else "${ip_text(reached)}:${port}"
+  if (kv.incr(TOLD, addr, 1) ?? 1) == 1 then {
+    eprintln("nautra: ${addr} is in ${range.text}, not on the public internet, and * and public reach only the public internet: to reach it, ${how_to_reach(ip, some(port), range)}")
+  }
+}
+
+// The hook's answers for `name`, in the order they are given, when it has
+// any. An entry with an address that does not parse answers nothing.
+local effect fn answers(name: String) -> List[List[net.IpAddr]]? = {
+  let written = env.get("NAUTRA_TEST_RESOLVE") ?? ""
+  string.split(written, ";") |> list.find_map((entry) => {
+    match string.split_once(entry, "=") {
+      some((named, said)) if plain(named) == name => {
+        let sequence = string.split(said, "|") |> list.map((answer) => string.split(answer, ",") |> list.map((ip) => net.parse_ip(string.trim(ip))?))
+        if list.is_empty(sequence) or list.any(sequence, (answer) => list.any(answer, (ip) => ip == none)) then none
+        else some(sequence |> list.map((answer) => answer |> list.filter_map((ip) => ip)))
+      },
+      _ => none,
+    }
+  })
+}
+
+/// Test hook. `NAUTRA_TEST_RESOLVE=NAME=ANSWER[|ANSWER…][;NAME=…]`, each
+/// ANSWER a comma-separated list of addresses, answers for NAME in place of
+/// the system's resolver: the first lookup of NAME in this process gets the
+/// first ANSWER, the next the next, and the last repeats. It exists so that
+/// the integration suite can make a name resolve to loopback, a private
+/// address, cloud metadata or a changing answer without any DNS; it is not a
+/// setting, and nothing but a test sets it.
+effect fn hooked(name: String) -> List[net.IpAddr]? = {
+  let key = plain(name)
+  match answers(key)! {
+    none => none,
+    some(sequence) => {
+      let count = (kv.incr(ASKED, key, 1) ?? 1) - 1
+      list.get(sequence, int.min(count, list.len(sequence) - 1))
+    },
+  }
+}
+
+/// Every address `host` resolves to, now.
+effect fn resolve(host: String) -> List[net.IpAddr]! = match literal(host) {
+  some(ip) => [ip],
+  none => match hooked(host)! {
+    some(answer) => answer,
+    none => net.lookup_host(host)!,
+  },
+}
+
+test "a range holds the addresses its prefix covers, and no other family" {
+  let ten = range_of("10.0.0.0/8")!
+  assert(holds(ten, net.parse_ip("10.1.2.3")!))
+  assert(not holds(ten, net.parse_ip("11.0.0.1")!))
+  let wide = range_of("8000::/1")!
+  assert(holds(wide, net.parse_ip("fe80::1")!))
+  assert(not holds(wide, net.parse_ip("2001:db8::1")!))
+  assert(not holds(ten, net.parse_ip("::1")!))
+  assert(holds(range_of("0.0.0.0/0")!, net.parse_ip("1.1.1.1")!))
+  assert(holds(range_of("172.16.0.0/12")!, net.parse_ip("172.31.255.255")!))
+  assert(not holds(range_of("172.16.0.0/12")!, net.parse_ip("172.32.0.0")!))
+  assert(result.is_err(range_of("10.0.0.0/33")))
+  assert(result.is_err(range_of("nowhere")))
+}
+
+test "an IPv4 address written as IPv6 is the address it reaches, written as Rust writes it" {
+  let mapped = net.parse_ip("::ffff:127.0.0.1")!
+  assert_eq(canonical(mapped), net.parse_ip("127.0.0.1")!)
+  assert_eq(ip_text(mapped), "::ffff:127.0.0.1")
+  assert_eq(ip_text(net.parse_ip("fd00:ec2::254")!), "fd00:ec2::254")
+  let r = Reach { refused: [range_of("127.0.0.0/8")!], explicit: [], public: [0] }
+  assert_eq(refusing(r, mapped) |> option.map((range) => range.text), some("127.0.0.0/8"))
+}
+
+test "a refusal says which grant would reach the address" {
+  let range = range_of("::/3")!
+  assert_eq(how_to_reach(net.parse_ip("::1")!, some(80), range), "grant the address itself, --allow-net [::1]:80, or a range that holds it, such as --allow-net ::/3:80")
+  assert_eq(how_to_reach(net.parse_ip("10.0.0.1")!, none, range_of("10.0.0.0/8")!), "grant the address itself, --allow-net 10.0.0.1:PORT, or a range that holds it, such as --allow-net 10.0.0.0/8:PORT")
+}
