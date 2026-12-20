@@ -163,7 +163,8 @@ fn exit_when(mut out: Bytes, here: Int, j: Int, extra: Int) -> Unit = {
 // at an address that is a multiple of n (of 8 for a pair or a vector, which is
 // also held to the page's end) so it cannot leave the page, is a few masks, a
 // comparison and an addition. Any other calls lookup(), and its page takes
-// that entry.
+// that entry. Page 0 is never remembered (its entry is 0, no key), so an
+// address below 4096, which is never the guest's, is always looked up.
 fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
   let aligned = int.min(n, 8)
   g(out, l_mb())
@@ -213,6 +214,11 @@ fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 131)
   k(out, 32768)
   o(out, 132)
+  k(out, 0)
+  g(out, l_a())
+  k(out, 65536)
+  o(out, 90)
+  o(out, 27)
   wasm.access(out, 55, 3, pages.remembered())
   g(out, l_rb_e())
   g(out, l_ma())
