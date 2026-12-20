@@ -107,7 +107,7 @@ for wl in echo hash; do
   nautra run -f "/tmp/invoke-nt-p3-$wl.toml" > "$R/nautra-invoke-p3-notimeout-$wl.log" 2>&1 & P_IP3N=$!
   nautra run -f "/tmp/invoke-p2-$wl.toml" > "$R/nautra-invoke-p2-$wl.log" 2>&1 & P_IP2=$!
   nautra run -f "/tmp/invoke-nt-p2-$wl.toml" > "$R/nautra-invoke-p2-notimeout-$wl.log" 2>&1 & P_IP2N=$!
-  nautra run -p 127.0.0.1:8081 "$W/web_$wl.wasm" > "$R/nautra-p-$wl.log" 2>&1 & P_NP=$!
+  nautra run -p 8081:80 "$W/web_$wl.wasm" > "$R/nautra-p-$wl.log" 2>&1 & P_NP=$!
   # A fresh instance for every request, as [invoke] does.
   wasmtime serve -Scli --addr 127.0.0.1:8090 --max-instance-reuse-count 1 "$W/web_$wl.wasm" > "$R/wasmtime-fresh-$wl.log" 2>&1 & P_WF=$!
   # The same with the deadline invoke.toml gives Nautra: -W timeout compiles
