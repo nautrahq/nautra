@@ -55,9 +55,9 @@ owners = ["github.com/o6lvl4", "github.com/aid-on"]
 # carries, named here because outbound HTTP connects to the address it
 # checked rather than to a name (native/engine/resolve.rs).
 [native-deps]
-wasmtime = "49.0.4"
-wasmtime-wasi = "49.0.4"
-wasmtime-wasi-http = { version = "49.0.4", features = ["component-model-async"] }
+wasmtime = "51.0.1"
+wasmtime-wasi = "51.0.1"
+wasmtime-wasi-http = { version = "51.0.1", features = ["component-model-async"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
