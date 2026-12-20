@@ -90,6 +90,23 @@ The latency at each runner's best concurrency, and the requests a second at ever
 
 Nautra's `[invoke]`, with a fresh instance per request, serves about as many echo requests as `wasmtime serve` keeping its instances (44,801 against 45,955 on Arm, 69,742 against 67,313 on Intel).
 
+### Before judgment moves from Rust into Almide (a415158)
+
+The point that later changes under ADR-0006 are compared against. Measured on 2026-12-20 on the same two VMs with main at a415158 (nautra 0.8.0), built on each VM as the release is (static, musl, `--release --target-cpu portable`) with the Almide it pins, 0.72.0-rc3, which also built every guest. All four parts of `baselines.sh`, 5 repetitions. Results: `results-gce-arm-a415158/`, `results-gce-intel-a415158/`.
+
+| Runner | Arm, hash | Arm, echo | Intel, hash | Intel, echo |
+| --- | --- | --- | --- | --- |
+| Nautra `[invoke]`, 25 s deadline | 5,011 (4,847..5,058), c=16 | 73,759 (68,098..75,456), c=32 | 2,999 (2,969..3,016), c=16 | 84,245 (82,990..84,814), c=32 |
+| `wasmtime serve`, fresh, 25 s deadline | 3,513 (3,454..3,534), c=32 | 13,042 (10,406..13,166), c=16 | 2,209 (2,204..2,215), c=8 | 15,166 (15,047..15,309), c=16 |
+| `wasmtime serve`, fresh, 25 s deadline, Nautra's pool settings | 4,315 (4,171..4,364), c=32 | 22,913 (18,157..24,070), c=16 | 2,507 (2,496..2,517), c=16 | 22,013 (21,832..22,163), c=32 |
+| Nautra `[invoke]`, no deadline | 5,876 (5,807..5,910), c=32 | 63,253 (60,889..68,138), c=32 | 4,078 (4,067..4,097), c=16 | 88,031 (86,389..88,567), c=32 |
+| `wasmtime serve`, fresh, no deadline | 4,017 (3,997..4,042), c=32 | 12,568 (10,767..13,347), c=16 | 2,913 (2,887..2,932), c=32 | 15,463 (15,327..15,596), c=16 |
+| `wasmtime serve`, fresh, no deadline, Nautra's pool settings | 5,074 (4,861..5,125), c=32 | 24,408 (20,018..24,711), c=16 | 3,412 (3,335..3,436), c=32 | 22,735 (22,527..22,861), c=32 |
+
+One request at a time, hash, p50 / p99 (ms): Nautra `[invoke]` with the deadline 1.48 / 1.62 on Arm and 1.50 / 1.67 on Intel, `wasmtime serve` with it 1.87 / 2.04 and 2.12 / 2.34. The start, compute, memory, component and container numbers are in each folder's `summary.md`. On Arm, echo varied more than usual between repetitions (up to 26% between the lowest and the highest for `wasmtime serve`, 12% for Nautra): compare a later Arm echo number against the range, not the median alone.
+
+`baselines.sh` now publishes `nautra run -p` as `-p 8081:80`: since c0e3e5a the run line takes this machine's port and then the workload's own, as Docker's does, and the old `-p 127.0.0.1:8081` is refused.
+
 ### Against wasmtime serve, like for like (e479721)
 
 The tables above are main at f9c050c. Measured again on the same two VMs on 2026-12-08 with e479721, which keeps the pool's memory resident between runs and runs a request with no deadline on one of a set of threads, one per core (see below). `wasmtime serve` (49.0.4) was run four ways: as before; with `-W timeout=25s`, the deadline `invoke.toml` gives Nautra, which compiles the same epoch checks into the guest and arms the deadline for each request; and both of those again with the pool settings Nautra now uses (`-O pooling-memory-keep-resident=1048576 -O pooling-table-keep-resident=65536 -O pooling-pagemap-scan=auto`). Only the HTTP runners were measured (`SECTIONS=3 CONTAINERS=0`). Results: `results-gce-arm-e479721/`, `results-gce-intel-e479721/`.
@@ -182,6 +199,8 @@ For the comparison with every runner, on the VM: install `crun runc hyperfine wr
 
 | Folder | Machine | Nautra |
 | --- | --- | --- |
+| `results-gce-arm-a415158/` | GCE t2a-standard-8 | a415158 with Almide 0.72.0-rc3, before judgment moves into Almide (ADR-0006): all four parts |
+| `results-gce-intel-a415158/` | GCE n2-standard-8 | a415158 with Almide 0.72.0-rc3, before judgment moves into Almide (ADR-0006): all four parts |
 | `results-gce-arm-dc6d6b6/` | GCE t2a-standard-8 | dc6d6b6, echo and hash also as WASI 0.2 and 0.3 command components under `[invoke]` |
 | `results-gce-intel-dc6d6b6/` | GCE n2-standard-8 | dc6d6b6, echo and hash also as WASI 0.2 and 0.3 command components under `[invoke]` |
 | `results-gce-arm-e479721/` | GCE t2a-standard-8 | e479721, the HTTP runners only, with `wasmtime serve` given the same deadline and the same pool settings |

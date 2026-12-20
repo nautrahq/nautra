@@ -1,0 +1,25 @@
+{"rep": 1, "kind": "nautra", "n": 50, "process_rss_mib": 709, "up_s": 0.06, "used_mib": 140}
+{"rep": 1, "kind": "wasmtime", "n": 50, "process_rss_mib": 940, "up_s": 0.073, "used_mib": 105}
+{"rep": 1, "kind": "crun", "n": 50, "process_rss_mib": 171, "up_s": 0.067, "used_mib": 11}
+{"rep": 1, "kind": "runc", "n": 50, "process_rss_mib": 674, "up_s": 0.07, "used_mib": 237}
+{"rep": 1, "kind": "docker", "n": 50, "up_s": 16.249, "used_mib": 183}
+{"rep": 2, "kind": "nautra", "n": 50, "process_rss_mib": 615, "up_s": 0.033, "used_mib": 30}
+{"rep": 2, "kind": "wasmtime", "n": 50, "process_rss_mib": 876, "up_s": 0.049, "used_mib": 87}
+{"rep": 2, "kind": "crun", "n": 50, "process_rss_mib": 171, "up_s": 0.06, "used_mib": 12}
+{"rep": 2, "kind": "runc", "n": 50, "process_rss_mib": 672, "up_s": 0.184, "used_mib": 142}
+{"rep": 2, "kind": "docker", "n": 50, "up_s": 16.165, "used_mib": 229}
+{"rep": 3, "kind": "nautra", "n": 50, "process_rss_mib": 615, "up_s": 0.03, "used_mib": 32}
+{"rep": 3, "kind": "wasmtime", "n": 50, "process_rss_mib": 876, "up_s": 0.047, "used_mib": 94}
+{"rep": 3, "kind": "crun", "n": 50, "process_rss_mib": 171, "up_s": 0.064, "used_mib": 12}
+{"rep": 3, "kind": "runc", "n": 50, "process_rss_mib": 673, "up_s": 0.17, "used_mib": 160}
+{"rep": 3, "kind": "docker", "n": 50, "up_s": 16.123, "used_mib": 187}
+{"rep": 4, "kind": "nautra", "n": 50, "process_rss_mib": 615, "up_s": 0.032, "used_mib": 44}
+{"rep": 4, "kind": "wasmtime", "n": 50, "process_rss_mib": 877, "up_s": 0.052, "used_mib": 102}
+{"rep": 4, "kind": "crun", "n": 50, "process_rss_mib": 171, "up_s": 0.059, "used_mib": 2}
+{"rep": 4, "kind": "runc", "n": 50, "process_rss_mib": 672, "up_s": 0.164, "used_mib": 147}
+{"rep": 4, "kind": "docker", "n": 50, "up_s": 16.313, "used_mib": 207}
+{"rep": 5, "kind": "nautra", "n": 50, "process_rss_mib": 615, "up_s": 0.032, "used_mib": 39}
+{"rep": 5, "kind": "wasmtime", "n": 50, "process_rss_mib": 876, "up_s": 0.051, "used_mib": 97}
+{"rep": 5, "kind": "crun", "n": 50, "process_rss_mib": 171, "up_s": 0.063, "used_mib": 25}
+{"rep": 5, "kind": "runc", "n": 50, "process_rss_mib": 673, "up_s": 0.168, "used_mib": 163}
+{"rep": 5, "kind": "docker", "n": 50, "up_s": 16.157, "used_mib": 210}
