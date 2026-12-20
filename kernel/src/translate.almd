@@ -1693,6 +1693,18 @@ fn unit_budget() -> Int = 512
 
 fn calls_join() -> Bool = true
 
+fn leaf_reach() -> Int = 256
+
+fn leaf(m: Span, pc: Int, n: Int) -> Bool =
+  if n >= leaf_reach() or not readable(m, pc) then false
+  else {
+    let i = code_at(m, pc)
+    if i == 3596551104 then true
+    else if bits.field(i, 26, 6) == 37 then false
+    else if bits.field(i, 25, 7) == 107 then false
+    else leaf(m, pc + 4, n + 1)
+  }
+
 fn admits(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, seen: List[Int], places: List[Int], found: List[Piece]) -> Bool =
   if list.contains(seen, h) or not readable(m, h) then false
   else if h != start and map.contains(done, h) then false
@@ -1721,7 +1733,7 @@ fn step(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, q
       let callees = called(m, p)
       let own = list.filter(p.next, (t) => not list.contains(callees, t))
       let (warm, cold) = list.partition(own, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
-      let joined = if calls_join() then callees else []
+      let joined = if calls_join() then list.filter(callees, (t) => leaf(m, t, 0)) else []
       gather(m, start, heat, done, queue + warm, later + cold + joined, seen + [h], placed(places + [h]), found + [p])
     },
   }
