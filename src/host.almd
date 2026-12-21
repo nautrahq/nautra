@@ -1591,7 +1591,10 @@ test "how a guest's ending is reported" {
   assert_eq(report_of(PastDeadline, 50, 0), Report { exit_code: 124, error: "stopped: the run passed its 50 ms deadline", replayed: 0 })
   assert_eq(report_of(OutOfFuel, 0, 9), Report { exit_code: 137, error: "stopped: the run used up its fuel (9)", replayed: 0 })
   assert_eq(report_of(Trapped("wasm trap: unreachable"), 0, 0).error, "trapped: wasm trap: unreachable")
-  assert_eq(not_started("wasmhost.run_with: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.start_with: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.run: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.invoke_stepped: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.invoke: cannot open the directory /x: gone"), "cannot mount /x: gone")
 }
 
 test "a Basic credential is read however its scheme is spelled" {
