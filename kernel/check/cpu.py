@@ -262,8 +262,31 @@ def scalar_rest():
             yield (1 << 30) | (u << 29) | (0b11110 << 24) | (size << 22) | (0b10000 << 17) | (opcode << 12) | (2 << 10) | (n << 5) | d, f"smisc u{u} opcode{opcode} size{size}"
 
 
+def lanes_moved():
+    pick = random.Random(20261224)
+    gpr = [r for r in range(32) if r != 18]
+    for size in range(4):
+        for index in range(16 >> size):
+            imm5 = (index << (size + 1)) | (1 << size)
+            for _ in range(2):
+                yield 0x4E001C00 | (imm5 << 16) | (pick.choice(gpr) << 5) | pick.randrange(32), f"insert x size{size} lane{index}"
+                yield 0x5E000400 | (imm5 << 16) | (pick.randrange(32) << 5) | pick.randrange(32), f"take size{size} lane{index}"
+            for source in range(16 >> size):
+                yield 0x6E000400 | (imm5 << 16) | (source << size << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"insert lane size{size} lane{index} from{source}"
+            same = pick.randrange(32)
+            yield 0x6E000400 | (imm5 << 16) | (pick.randrange(16 >> size) << size << 11) | (same << 5) | same, f"insert lane size{size} lane{index} same"
+    for _ in range(6):
+        yield 0x5EF1B800 | (pick.randrange(32) << 5) | pick.randrange(32), "pair add"
+    for amount in (0, 1, 7, 8, 31, 32, 33, 63):
+        yield 0x5F400400 | (amount << 16) | (10 << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"left {amount}"
+        yield 0x7F400400 | (amount << 16) | (pick.randrange(32) << 5) | pick.randrange(32), f"right {64 - amount}"
+    for word in (0x5EF1BBFE, 0x7EE08BFF, 0x7EE08BDE, 0x2EA0BBFF, 0x2EA0BBFD, 0x6E202BFF, 0x4E181C1F, 0x4E181CBE, 0x4E181CBF, 0x4E0C1D3C, 0x4E0C1D5F, 0x4E0C1C3F,
+                 0x0E205BFF, 0x0E205BFE, 0x0E205BDF, 0x6E0307DF, 0x5E1807DD, 0x0EBEBFDF, 0x6EE347E3, 0x0F2157FE, 0x2F3F07FF, 0x2F3F07FE):
+        yield word, "in Ruby on Rails"
+
+
 generated = set()
-for word, text in list(vector_floating()) + list(scalar_rest()) + list(scalar_floating()) + list(halves()):
+for word, text in list(vector_floating()) + list(scalar_rest()) + list(scalar_floating()) + list(halves()) + list(lanes_moved()):
     generated.add(word)
     words.setdefault(word, text)
 for word, text in list(three_different()) + list(three_same()) + list(shift_immediate()) + list(by_element()) + list(two_register_misc()) + list(across_lanes()):

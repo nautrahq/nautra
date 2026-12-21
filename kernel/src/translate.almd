@@ -2698,7 +2698,300 @@ fn lanes(mut out: Buf, i: Int) -> Int = {
     vfinish(out, d, q)
     1
   }
-  else constant(out, i)
+  else {
+    let moved = lane_moved(out, i)
+    if moved > 0 then moved
+    else {
+      let halved = by_halves(out, i)
+      if halved > 0 then halved
+      else {
+        let single = low_only(out, i)
+        if single > 0 then single
+        else {
+          let paired = lane_by_lane(out, i)
+          if paired > 0 then paired else constant(out, i)
+        }
+      }
+    }
+  }
+}
+
+fn lane_value(mut out: Buf, n: Int, at: Int, w: Int) -> Unit = {
+  half(out, n, at >= 64)
+  if at % 64 > 0 then {
+    k(out, at % 64)
+    o(out, 136)
+  }
+  if w < 64 then {
+    k(out, lane_ones(w))
+    o(out, 131)
+  }
+}
+
+fn lane_moved(mut out: Buf, i: Int) -> Int = {
+  let from_x = int.band(i, 4292934656) == 1308630016
+  let from_lane = int.band(i, 4292903936) == 1845494784
+  let imm5 = bits.field(i, 16, 5)
+  let size = if imm5 == 0 then 4 else int.count_trailing_zeros(imm5)
+  if not (from_x or from_lane) or size > 3 then 0
+  else {
+    let w = int.bshl(8, size)
+    let n = bits.field(i, 5, 5)
+    let d = bits.field(i, 0, 5)
+    let at = int.bshr_logical(imm5, size + 1) * w
+    let hi = at >= 64
+    if from_x then {
+      rx(out, n)
+      if w < 64 then {
+        k(out, lane_ones(w))
+        o(out, 131)
+      }
+    }
+    else lane_value(out, n, int.bshr_logical(bits.field(i, 11, 4), size) * w, w)
+    if w < 64 then {
+      if at % 64 > 0 then {
+        k(out, at % 64)
+        o(out, 134)
+      }
+      half(out, d, hi)
+      k(out, int.bnot(int.bshl(lane_ones(w), at % 64)))
+      o(out, 131)
+      o(out, 132)
+    }
+    if hi then wvhi(out, d) else wvlo(out, d)
+    1
+  }
+}
+
+fn shift_amount(i: Int) -> (Int, Int) = {
+  let imm = bits.field(i, 16, 7)
+  let w = if imm >= 64 then 64 else if imm >= 32 then 32 else if imm >= 16 then 16 else 8
+  match (bits.bit(i, 29), bits.field(i, 11, 5)) {
+    (0, 10) if imm >= 8 => (w, imm - w),
+    (1, 0) if imm >= 8 => (w, 2 * w - imm),
+    _ => (0, 0),
+  }
+}
+
+fn shifted(mut out: Buf, w: Int, by: Int, left: Bool) -> Unit =
+  if by >= w then {
+    o(out, 26)
+    k(out, 0)
+  }
+  else {
+    if left and w < 64 then {
+      k(out, bits.replicate(bits.ones(w - by), w, 64))
+      o(out, 131)
+    }
+    k(out, by)
+    o(out, if left then 134 else 136)
+    if not left and w < 64 then {
+      k(out, bits.replicate(bits.ones(w - by), w, 64))
+      o(out, 131)
+    }
+  }
+
+fn bits_counted(mut out: Buf) -> Unit = {
+  s(out, l_p())
+  g(out, l_p())
+  g(out, l_p())
+  k(out, 1)
+  o(out, 136)
+  k(out, bits.replicate(85, 8, 64))
+  o(out, 131)
+  o(out, 125)
+  s(out, l_p())
+  g(out, l_p())
+  k(out, bits.replicate(51, 8, 64))
+  o(out, 131)
+  g(out, l_p())
+  k(out, 2)
+  o(out, 136)
+  k(out, bits.replicate(51, 8, 64))
+  o(out, 131)
+  o(out, 124)
+  s(out, l_p())
+  g(out, l_p())
+  g(out, l_p())
+  k(out, 4)
+  o(out, 136)
+  o(out, 124)
+  k(out, bits.replicate(15, 8, 64))
+  o(out, 131)
+}
+
+fn neighbours_added(mut out: Buf, w: Int) -> Unit = {
+  let even = bits.replicate(bits.ones(w), 2 * w, 64)
+  s(out, l_p())
+  g(out, l_p())
+  k(out, even)
+  o(out, 131)
+  g(out, l_p())
+  k(out, w)
+  o(out, 136)
+  k(out, even)
+  o(out, 131)
+  o(out, 124)
+}
+
+fn by_halves(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  let size = bits.field(i, 22, 2)
+  let misc = int.band(i, 2671643648) == 236980224
+  let shifting = int.band(i, 2675966976) == 251659264
+  let (w, by) = if shifting then shift_amount(i) else (0, 0)
+  let what = match (bits.bit(i, 29), bits.field(i, 12, 5)) {
+    (1, 11) if misc and (q == 1 or size != 3) => 1,
+    (1, 2) if misc and size != 3 => 2,
+    (0, 5) if misc and size == 0 => 3,
+    _ => if w > 0 and (q == 1 or w < 64) then 4 else 0,
+  }
+  if what == 0 then 0
+  else {
+    for hi in [false, true] {
+      if hi and q == 0 then k(out, 0)
+      else {
+        if what == 1 then k(out, 0)
+        half(out, n, hi)
+        match what {
+          1 => swar_add(out, int.bshl(8, size), true),
+          2 => neighbours_added(out, int.bshl(8, size)),
+          3 => bits_counted(out),
+          _ => shifted(out, w, by, bits.bit(i, 29) == 0),
+        }
+      }
+      if hi then wvhi(out, d) else wvlo(out, d)
+    }
+    1
+  }
+}
+
+fn low_only(mut out: Buf, i: Int) -> Int = {
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  let imm5 = bits.field(i, 16, 5)
+  let size = if imm5 == 0 then 4 else int.count_trailing_zeros(imm5)
+  let against_zero = if int.band(i, 3757968384) != 1591740416 then 0
+    else match (bits.bit(i, 29), bits.field(i, 12, 5)) {
+      (0, 8) => 85,
+      (0, 9) => 81,
+      (0, 10) => 83,
+      (1, 8) => 89,
+      (1, 9) => 87,
+      _ => 0,
+    }
+  let (w, by) = if int.band(i, 3749708800) == 1593836544 then shift_amount(i) else (0, 0)
+  if int.band(i, 4294966272) == 1592899584 then {
+    vlo(out, n)
+    vhi(out, n)
+    o(out, 124)
+    put_low(out, d)
+    1
+  }
+  else if against_zero > 0 then {
+    k(out, 0)
+    vlo(out, n)
+    k(out, 0)
+    o(out, against_zero)
+    o(out, 173)
+    o(out, 125)
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 4294966272) == 2128656384 then {
+    k(out, 0)
+    vlo(out, n)
+    o(out, 125)
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 4292934656) == 1577059328 and size <= 3 then {
+    let lane = int.bshl(8, size)
+    lane_value(out, n, int.bshr_logical(imm5, size + 1) * lane, lane)
+    put_low(out, d)
+    1
+  }
+  else if w == 64 then {
+    vlo(out, n)
+    shifted(out, w, by, bits.bit(i, 29) == 0)
+    put_low(out, d)
+    1
+  }
+  else 0
+}
+
+fn moved_by_lane(mut out: Buf, w: Int) -> Unit = {
+  k(out, 56)
+  o(out, 134)
+  k(out, 56)
+  o(out, 135)
+  s(out, l_w())
+  s(out, l_a())
+  g(out, l_a())
+  g(out, l_w())
+  o(out, 134)
+  k(out, 0)
+  g(out, l_w())
+  k(out, w)
+  o(out, 84)
+  o(out, 27)
+  g(out, l_a())
+  k(out, 0)
+  g(out, l_w())
+  o(out, 125)
+  o(out, 136)
+  k(out, 0)
+  k(out, 0)
+  g(out, l_w())
+  o(out, 125)
+  k(out, w)
+  o(out, 84)
+  o(out, 27)
+  o(out, 132)
+}
+
+fn lane_by_lane(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let n = bits.field(i, 5, 5)
+  let mm = bits.field(i, 16, 5)
+  let d = bits.field(i, 0, 5)
+  let size = bits.field(i, 22, 2)
+  let w = int.bshl(8, size)
+  let pairs = int.band(i, 3206609920) == 237026304
+  let shifts = int.band(i, 3206609920) == 773866496
+  if int.band(i, 4292934656) == 2128626688 then {
+    vlo(out, n)
+    vlo(out, mm)
+    moved_by_lane(out, 64)
+    put_low(out, d)
+    1
+  }
+  else if not (pairs or shifts) or (q == 0 and size == 3) then 0
+  else {
+    let total = (q + 1) * (64 / w)
+    vsources(out, n, mm, q)
+    for h in list.range(0, q + 1) {
+      for j in list.range(0, 64 / w) {
+        let lane_at = h * (64 / w) + j
+        if pairs then {
+          let from_m = lane_at >= total / 2
+          let first = 2 * (if from_m then lane_at - total / 2 else lane_at)
+          vlane(out, from_m, first, w, false)
+          vlane(out, from_m, first + 1, w, false)
+          o(out, 124)
+        } else {
+          vlane(out, false, lane_at, w, false)
+          vlane(out, true, lane_at, w, false)
+          moved_by_lane(out, w)
+        }
+        vplace(out, lane_at, w, if h == 0 then l_u() else l_v(), j == 0)
+      }
+    }
+    vfinish(out, d, q)
+    1
+  }
 }
 
 fn vsources(mut out: Buf, n: Int, mm: Int, q: Int) -> Unit = {
@@ -2988,4 +3281,13 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     }
     1
   }
+}
+
+test "the vector instructions Ruby on Rails runs most are translated" {
+  let words = [1592900606, 2128645119, 782285823, 1310202911, 782285821, 1847602175, 1309416764, 237001727, 2128645086, 237001726, 1845692383, 1310203070, 1578633181, 1310203071, 237001695, 247381983, 1860388835, 1309416799, 1309416511, 253843454, 792659967, 792659966]
+  let left = words |> list.filter((w) => {
+    var out = bytes.thaw(bytes.zeros(state_size()))
+    emit(out, w, 4096, 0) != 1
+  })
+  assert_eq(left, [])
 }
