@@ -275,13 +275,23 @@ def lanes_moved():
                 yield 0x6E000400 | (imm5 << 16) | (source << size << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"insert lane size{size} lane{index} from{source}"
             same = pick.randrange(32)
             yield 0x6E000400 | (imm5 << 16) | (pick.randrange(16 >> size) << size << 11) | (same << 5) | same, f"insert lane size{size} lane{index} same"
+    for q in (0, 1):
+        for size in range(3):
+            for same in (False, True):
+                n = pick.randrange(32)
+                d = n if same else pick.randrange(32)
+                if size < 2 or q == 1:
+                    yield (q << 30) | 0x0E31B800 | (size << 22) | (n << 5) | d, f"add across size{size} q{q}"
+                yield (q << 30) | 0x0E212800 | (size << 22) | (n << 5) | d, f"narrow size{size} q{q}"
+                yield (q << 30) | 0x2E201C00 | (size + 1 << 22) | (pick.randrange(32) << 16) | (n << 5) | d, f"choose size{size + 1} q{q}"
+                yield (q << 30) | 0x2E201C00 | (size + 1 << 22) | (d << 16) | (n << 5) | d, f"choose size{size + 1} q{q} same"
     for _ in range(6):
         yield 0x5EF1B800 | (pick.randrange(32) << 5) | pick.randrange(32), "pair add"
     for amount in (0, 1, 7, 8, 31, 32, 33, 63):
         yield 0x5F400400 | (amount << 16) | (10 << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"left {amount}"
         yield 0x7F400400 | (amount << 16) | (pick.randrange(32) << 5) | pick.randrange(32), f"right {64 - amount}"
     for word in (0x5EF1BBFE, 0x7EE08BFF, 0x7EE08BDE, 0x2EA0BBFF, 0x2EA0BBFD, 0x6E202BFF, 0x4E181C1F, 0x4E181CBE, 0x4E181CBF, 0x4E0C1D3C, 0x4E0C1D5F, 0x4E0C1C3F,
-                 0x0E205BFF, 0x0E205BFE, 0x0E205BDF, 0x6E0307DF, 0x5E1807DD, 0x0EBEBFDF, 0x6EE347E3, 0x0F2157FE, 0x2F3F07FF, 0x2F3F07FE):
+                 0x0E205BFF, 0x0E205BFE, 0x0E205BDF, 0x6E0307DF, 0x5E1807DD, 0x0EBEBFDF, 0x6EE347E3, 0x0F2157FE, 0x2F3F07FF, 0x2F3F07FE, 0x4E71BBFF, 0x0E31BBFF, 0x0E31BBDE, 0x6EBD1FDF, 0x0EA12821):
         yield word, "in Ruby on Rails"
 
 
