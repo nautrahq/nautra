@@ -54,7 +54,58 @@ fn l_fr() -> Int = 62
 fn l_ma() -> Int = 63
 fn l_tt() -> Int = 64
 // The i64 locals after the fourteen parameters: 14 to 64.
-fn extra_locals() -> Int = 51
+fn extra_locals() -> Int = 52
+
+fn l_kind() -> Int = 65
+
+fn tally_at(k: Int) -> Int = if k < 8 then 336 + k * 8 else 408 + (k - 8) * 8
+
+fn tally(mut out: Buf, slot: Int) -> Unit = {
+  g(out, l_rb())
+  g(out, l_rb())
+  wasm.access(out, 41, 3, tally_at(slot))
+  k(out, 1)
+  o(out, 124)
+  wasm.access(out, 55, 3, tally_at(slot))
+}
+
+fn because(mut out: Buf, reason: Int) -> Unit = {
+  k(out, tally_at(8 + reason))
+  s(out, l_kind())
+}
+
+fn tally_reason(mut out: Buf) -> Unit = {
+  g(out, l_rb())
+  g(out, l_kind())
+  o(out, 167)
+  o(out, 106)
+  g(out, l_rb())
+  g(out, l_kind())
+  o(out, 167)
+  o(out, 106)
+  wasm.access(out, 41, 3, 0)
+  k(out, 1)
+  o(out, 124)
+  wasm.access(out, 55, 3, 0)
+}
+
+fn by_register(i: Int) -> Int =
+  if bits.field(i, 25, 7) != 107 then 12
+  else match bits.field(i, 21, 4) {
+    2 => 0,
+    1 => 1,
+    _ => 2,
+  }
+
+fn by_target(heat: Map[Int, Int], done: Map[Int, Int], start: Int, places: List[Int], full: Bool, callee: Bool, t: Int) -> Int = {
+  let cold = (map.get(heat, t) ?? 0) * 2 < (map.get(heat, start) ?? 1)
+  let far_off = not near(t, places) and list.len(places) >= most_places()
+  if callee then (if map.contains(done, t) then 3 else if cold then 4 else if far_off then 6 else if full then 5 else 7)
+  else if map.contains(done, t) then 8
+  else if far_off then 10
+  else if full then 9
+  else 11
+}
 
 // The one i32 local, after the i64s: where an access's entry of the
 // remembered pages is in m (within).
@@ -833,6 +884,7 @@ fn branch(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   else if bits.field(i, 24, 8) == 212 then {
     if bits.field(i, 21, 3) == 0 and bits.field(i, 0, 5) == 1 then {
       own_flush(out)
+      tally(out, 5)
       g(out, l_rb())
       k(out, here + 4)
       wasm.access(out, 55, 3, 256)
@@ -1748,15 +1800,20 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         s(code, l_cache(r))
       }
     }
+    let full = list.fold(pieces, 0, (a, p) => a + p.len) >= unit_budget()
+    because(code, 12)
+    tally(code, 0)
     o(code, 2)
     o(code, 64)
     o(code, 3)
     o(code, 64)
+    tally(code, 1)
     g(code, l_done())
     g(code, l_budget())
     o(code, 89)
     o(code, 4)
     o(code, 64)
+    tally(code, 3)
     g(code, l_pc())
     s(code, l_xp())
     k(code, 0)
@@ -1819,6 +1876,8 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         k(code, p.len)
         o(code, 124)
         s(code, l_done())
+        because(code, by_register(code_at(m, p.end - 4)))
+        let callees = called(m, p)
         for t in list.unique(p.next) {
           let jdx = map.get(index_of, t) ?? -1
           if jdx > idx then {
@@ -1839,7 +1898,11 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
             g(code, l_pc())
             k(code, t)
             o(code, 81)
-            wasm.br_if(code, n - idx)
+            o(code, 4)
+            o(code, 64)
+            because(code, by_target(heat, done, start, places, full, list.contains(callees, t), t))
+            wasm.br(code, n - idx + 1)
+            o(code, 11)
           }
         }
         wasm.br(code, n - idx + 1)
@@ -1850,6 +1913,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     }
     o(code, 11)
     flush(code, preset)
+    tally_reason(code)
     g(code, l_rb())
     g(code, l_pc())
     wasm.access(code, 55, 3, 256)
@@ -1893,6 +1957,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     o(code, 83)
     o(code, 4)
     o(code, 64)
+    tally(code, 2)
     spill_carried(code)
     g(code, l_done())
     o(code, 15)
@@ -1912,6 +1977,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     o(code, 11)
     o(code, 11)
     flush(code, preset)
+    tally(code, 4)
     spill_carried(code)
     g(code, l_rb())
     g(code, l_xp())

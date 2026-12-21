@@ -763,12 +763,64 @@ effect fn kept(m: Bytes, regs: Span, to: String) -> Int = {
   }
 }
 
+var SYS: Map[Int, Int] = map.new()
+
+effect fn charge() -> Unit = {
+  let now = datetime.monotonic_ns()
+  let at = map.get(SYS, -2) ?? 0
+  if at > 0 then {
+    let nr = map.get(SYS, -1) ?? -9
+    SYS[1000000 + nr] = (map.get(SYS, 1000000 + nr) ?? 0) + 1
+    SYS[3000000 + nr] = (map.get(SYS, 3000000 + nr) ?? 0) + now - at
+  }
+  if (map.get(SYS, -4) ?? 0) == 0 then SYS[-4] = now
+  SYS[-2] = 0
+}
+
+effect fn stopped_at(nr: Int, burst: Int) -> Unit = {
+  SYS[-1] = nr
+  SYS[-2] = datetime.monotonic_ns()
+  SYS[-3] = (map.get(SYS, -3) ?? 0) + burst
+}
+
+fn harvested(mut regs: Buf, ran: Int, stepped: Int, entered: Int) -> Unit = {
+  for k in list.range(0, 21) {
+    let at = if k < 8 then 336 + k * 8 else 408 + (k - 8) * 8
+    let v = cpu.word(regs, at)
+    if v != 0 then {
+      SYS[1000 + k] = (map.get(SYS, 1000 + k) ?? 0) + v
+      cpu.put(regs, at, 0)
+    }
+  }
+  SYS[1100] = (map.get(SYS, 1100) ?? 0) + ran
+  SYS[1101] = (map.get(SYS, 1101) ?? 0) + stepped
+  SYS[1102] = (map.get(SYS, 1102) ?? 0) + entered
+}
+
+fn left_most() -> String =
+  ["entries", "passes", "nowhere", "slice", "midblock", "svc", "-", "-", "return", "blr", "br", "call-held", "call-cold", "call-budget", "call-places", "call-other", "branch-held", "branch-budget", "branch-places", "branch-other", "fallthrough"]
+    |> list.enumerate
+    |> list.map(((k, name)) => "${name} ${map.get(SYS, 1000 + k) ?? 0}")
+    |> list.join(" ")
+
+fn sys_most() -> String =
+  map.keys(SYS)
+    |> list.filter((k) => k >= 3000000)
+    |> list.map((k) => (map.get(SYS, k) ?? 0, k - 3000000))
+    |> list.sort
+    |> list.reverse
+    |> list.take(30)
+    |> list.map(((ns, nr)) => "${nr}:${map.get(SYS, 1000000 + nr) ?? 0}x${ns / 1000000}ms")
+    |> list.join(" ")
+
 effect fn report() -> Unit = {
   for id in state.all_code() {
     let c = state.code_at(id)
     say("code ${id}: ran ${c.ran}, stepped ${c.stepped}, entered ${c.entered}, ${list.len(c.regions)} regions, ${c.wasm} bytes")!
   }
   say("stepped after translated code: ${jit.missed_most()}")!
+  say("leaving: ran ${map.get(SYS, 1100) ?? 0} stepped ${map.get(SYS, 1101) ?? 0} entered ${map.get(SYS, 1102) ?? 0} ${left_most()}")!
+  say("kernel time: wall_ms ${(datetime.monotonic_ns() - (map.get(SYS, -4) ?? 0)) / 1000000} burst_ms ${(map.get(SYS, -3) ?? 0) / 1000000} syscalls ${sys_most()}")!
 }
 
 effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
@@ -856,6 +908,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         if now.state == state.waiting() then state.put_thread({ ...now, state: state.running() })
         let code = state.take_code(held)
         let before = code.ran + code.stepped
+        if counting then charge()!
         let begin = datetime.monotonic_ns()
         let after = jit.burst(m, regs, left, code)
         left = left - (after.ran + after.stepped - before) - 1
@@ -863,6 +916,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         clock()!
         state.put_proc({ ...state.us(), spent: state.us().spent + state.mono() - begin })
         let why = cpu.stop(regs)
+        if counting then harvested(regs, after.ran - code.ran, after.stepped - code.stepped, after.entered - code.entered)
+        if counting then stopped_at(if why == cpu.system_call() then cpu.x(regs, 8) else -100 - why, datetime.monotonic_ns() - begin)!
         if why == cpu.system_call() then {
           cpu.resume(regs)
           let nr = cpu.x(regs, 8)
