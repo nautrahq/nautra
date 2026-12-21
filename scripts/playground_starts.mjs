@@ -6,14 +6,18 @@ import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 const site = resolve(process.argv[2] ?? "site/public/playground");
+const asked_for = process.argv.slice(3);
 // "unchained" runs it the way WebKit does: no tail call from one translated region to the next.
-const chain = process.argv[3] !== "unchained";
+const chain = !asked_for.includes("unchained");
+// "ruby" starts the image the playground starts with ?image=ruby.
+const ruby = asked_for.includes("ruby");
+const under = ruby ? "ruby/" : "";
 const prompt = "~ # ";
 const limit = 120000;
 
 globalThis.fetch = async (name) => new Response(await readFile(join(site, name)), { headers: { "content-type": "application/wasm" } });
 const { createLinux } = await import(pathToFileURL(join(site, "nautra.mjs")));
-const layers = await Promise.all([0, 1, 2, 3].map(async (n) => ({ name: `layer${n}.tar`, data: new Uint8Array(gunzipSync(await readFile(join(site, `layer${n}.tar.gz`)))) })));
+const layers = await Promise.all([0, 1, 2, 3].map(async (n) => ({ name: `layer${n}.tar`, data: new Uint8Array(gunzipSync(await readFile(join(site, `${under}layer${n}.tar.gz`)))) })));
 
 let seen = "";
 let asked = [];
@@ -76,7 +80,14 @@ await check("the shell starts", "", prompt);
 if (!failed) {
   await check("a command runs", "echo $((6 * 7))", "\n42\n");
   await check("a file is written, moved and listed", "mkdir /tmp/d && echo kept > /tmp/d/a && mv /tmp/d/a /tmp/d/b && ls /tmp/d && cat /tmp/d/b", "\nb\nkept\n");
-  await check("python runs", `python3 -c "print(sum(range(1001)))"`, "\n500500\n");
+  if (ruby) {
+    await check("ruby runs", `ruby -e 'puts (1..1000).sum'`, "\n500500\n");
+    await check("ruby loads a library", `ruby -rjson -e 'puts JSON.generate({a: [1, 2]})'`, `\n{"a":[1,2]}\n`);
+    await check("more memory than there is is refused, and said", `ruby -e 'begin; puts ("x" * 400_000_000).size; rescue NoMemoryError; puts "no memory"; end'`, "\nno memory\n");
+    await check("the shell goes on after that", "echo still here", "\nstill here\n");
+  } else {
+    await check("python runs", `python3 -c "print(sum(range(1001)))"`, "\n500500\n");
+  }
   await check("a granted name is reached", "wget -qO- http://api.test/hello", "\nGET /hello HTTP/1.1 at api.test:80\n");
   await check("another name is not found", "wget -qO- http://other.test/ || echo refused", "\nrefused\n");
 }
