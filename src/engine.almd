@@ -2,8 +2,9 @@
 // Every call into the native engine (native/engine.rs), and where a finished
 // request is applied. Policy is decided on this side. A run that ends is
 // applied in Almide, on Almide's wasm host (src/host.almd); the native
-// engine applies a run that serves on an address (ADR-0006, step 4) and a
-// Linux image's run (`kernel`), receiving the same finished request.
+// engine applies a run that serves an HTTP component or a composition's tools
+// on an address (ADR-0006, step 5) and a Linux image's run (`kernel`),
+// receiving the same finished request. `[invoke]` is served by src/serve.almd.
 
 import fs
 import json
@@ -14,6 +15,7 @@ import self.audit
 import self.authenticator
 import self.grants
 import self.host
+import self.serve
 
 @extern(rs, "engine", "nt_run")
 fn nt_run(request_json: String) -> String
@@ -213,14 +215,6 @@ fn declarations(b: Bytes) -> List[String?] = {
 // allocator: at most 4 GiB, all a 32-bit memory can be. A guest with a 64-bit
 // or a shared memory, or one that cannot be read, runs the ordinary way. The
 // engine takes the answer only for a file of the length given here.
-effect fn pool_fit(path: String) -> (Bool, Int) = match fs.read_bytes(path) {
-  err(_) => (false, -1),
-  ok(b) => match wasm.surface(b) {
-    err(_) => (false, -1),
-    ok(s) => (s.memories |> list.all((m) => not m.memory64 and not m.shared), bytes.len(b)),
-  },
-}
-
 local fn mount_value(m: grants.Mount) -> Value =
   value.object([("host", value.string(m.host)), ("guest", value.string(m.guest)), ("readonly", value.bool(m.readonly))])
 
@@ -324,28 +318,25 @@ fn request(path: String, argv: List[String], env: List[(String, String)], g: gra
     ("workdir", value.string(g.workdir)),
   ])
 
-local effect fn with_pool_fit(req: Value) -> Value = {
-  let (fits, size) = pool_fit(value.get_string(req, "path") ?? "")!
-  match value.as_object(req) {
-    ok(pairs) => value.object(pairs + [("fits_the_pool", value.bool(fits)), ("wasm_size", value.int(size))]),
-    err(_) => req,
-  }
-}
-
 // Runs to completion on this process's stdout and stderr. A request that
 // names an address to listen on is served there until interrupted.
 effect fn run(req: Value) -> Outcome = {
   let serving = (value.get_string(req, "listen") ?? "") != ""
+  let invoked = value.get_bool(req, "invoke") ?? false
+  // The directory compiled code is kept in is the user's alone (ADR-0009).
+  let kept = value.get_string(req, "compiled") ?? ""
+  if (invoked or not serving) and kept != "" and not fs.is_dir(kept) then {
+    let _ = make_private_dir(kept)
+  }
+  guard not invoked else {
+    let (code, error) = serve.publish(req)!
+    Outcome { exit_code: code, error: error, replayed: 0, used: none }
+  }
   guard serving or host.native_only(req) else {
-    // The directory compiled code is kept in is the user's alone (ADR-0009).
-    let kept = value.get_string(req, "compiled") ?? ""
-    if kept != "" and not fs.is_dir(kept) then {
-      let _ = make_private_dir(kept)
-    }
     let r = host.run(req)!
     Outcome { exit_code: r.exit_code, error: r.error, replayed: r.replayed, used: r.used }
   }
-  let doc = json.parse(if serving then nt_serve(json.stringify(with_pool_fit(req)!)) else nt_run(json.stringify(req)))!
+  let doc = json.parse(if serving then nt_serve(json.stringify(req)) else nt_run(json.stringify(req)))!
   Outcome {
     exit_code: value.get_int(doc, "exit_code") ?? 125,
     error: value.get_string(doc, "error") ?? "",

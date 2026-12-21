@@ -33,8 +33,6 @@ use tools::Tools;
 mod auth;
 #[path = "engine/init.rs"]
 mod init;
-#[path = "engine/invoke.rs"]
-mod invoke;
 #[path = "engine/compiled.rs"]
 mod compiled;
 #[path = "engine/files.rs"]
@@ -407,6 +405,18 @@ struct Captured {
 
 fn run(request: &Value) -> Value {
     run_with(request, None)
+}
+
+/// Runs one workload to its end with `stdin` as its input, and keeps what it
+/// writes: a `[invoke]` request whose run is this engine's, a Linux image's
+/// (src/serve.almd). Returns `{"exit_code": N, "error": …, "stdout": …,
+/// "stderr": …}`.
+pub fn nt_run_captured(request_json: &str, stdin: &[u8]) -> String {
+    let outcome = match serde_json::from_str::<Value>(request_json) {
+        Ok(request) => run_captured(&request, stdin.to_vec()),
+        Err(error) => Captured { exit_code: EXIT_REFUSED, error: error.to_string(), stdout: String::new(), stderr: String::new() },
+    };
+    json!({ "exit_code": outcome.exit_code, "error": outcome.error, "stdout": outcome.stdout, "stderr": outcome.stderr }).to_string()
 }
 
 /// Runs a workload with `stdin` as its input and returns what it wrote. This

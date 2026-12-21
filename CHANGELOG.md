@@ -55,6 +55,28 @@ Releases before this file was started are described on the
   service (`-p` for an HTTP component, `[mcp]`, `[invoke]`), a Linux image's
   run, and a module that imports `nautra_kernel` are applied as before.
 
+- `[invoke]` is served by Almide's own HTTP server (`http.serve_keep_alive`)
+  and runs each request on Almide's `wasmhost` package (ADR-0006, step 4):
+  the guest is compiled and linked once when the service starts, and each
+  request is a fresh instance of it from the pool, as before. Who may call,
+  the token, CGI's variables and what a CGI answer means are decided in
+  `src/serve.almd`; the answers, the audit lines and the exit codes are the
+  same. What a caller can see differs in a few ways: every answer carries
+  `X-Content-Type-Options: nosniff`, and one with no body type is
+  `text/plain; charset=utf-8`; a body over 1 MiB is refused with
+  `413 Content Too Large` before the token is read; an HTTP/1.1 request with
+  no `Host` is a 400; a connection is kept for 60 s for its caller's next
+  request. A CGI answer's `Content-Type` is one Almide's server can state:
+  the common text, JSON, image, audio, video and font types as written,
+  `text/html` as `text/html; charset=utf-8`, and any other type as
+  `application/octet-stream`; a header the answer gives twice is sent once,
+  with its last value; a `Status` outside 200 to 599 is the workload's
+  mistake, a 502; `SERVER_PROTOCOL` is always `HTTP/1.1`. A service told to stop
+  (SIGTERM) lets the runs in flight end first, and a second signal stops it
+  at once. At most 1,024 connections are held, a caller still sending its
+  body among them, before its token is read. A Linux image
+  behind `[invoke]` is run by nautra's own engine, as before.
+
 ### Fixed
 
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest
