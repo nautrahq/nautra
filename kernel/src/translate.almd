@@ -34,10 +34,14 @@ fn carried_at(n: Int) -> Int = list.index_of(carried_regs(), n) ?? -1
 
 fn carried(n: Int) -> Bool = carried_at(n) >= 0
 
+fn held_regs() -> List[Int] = [22, 23, 24, 25, 26, 27, 28]
+
+fn held(n: Int) -> Bool = carried(n) or list.contains(held_regs(), n)
+
 fn l_cache(n: Int) -> Int = if carried(n) then 6 + carried_at(n) else 26 + n
 
 fn spill_carried(mut out: Buf) -> Unit =
-  for n in carried_regs() {
+  for n in carried_regs() + held_regs() {
     g(out, l_rb())
     g(out, l_cache(n))
     wasm.access(out, 55, 3, home(n))
@@ -90,7 +94,7 @@ fn regstore(mut out: Buf, at: Int) -> Unit = {
 fn home(n: Int) -> Int = if n == cached_flags() then 264 else n * 8
 
 fn cached(mut out: Buf, n: Int) -> Unit =
-  if (bits.byte(out, n)) != 0 or carried(n) then g(out, l_cache(n))
+  if (bits.byte(out, n)) != 0 or held(n) then g(out, l_cache(n))
   else {
     regload(out, home(n))
     wasm.tee(out, l_cache(n))
@@ -104,7 +108,7 @@ fn cache(mut out: Buf, n: Int) -> Unit = {
 
 fn flush(mut out: Buf, st: Span) -> Unit =
   for n in list.range(0, 33) {
-    if (bits.byte(st, n)) >= 3 and not carried(n) then {
+    if (bits.byte(st, n)) >= 3 and not held(n) then {
       g(out, l_rb())
       g(out, l_cache(n))
       wasm.access(out, 55, 3, home(n))
@@ -149,7 +153,7 @@ fn state_size() -> Int = 48
 
 fn own_flush(mut out: Buf) -> Unit = {
   for n in list.range(0, 33) {
-    if (bits.byte(out, n)) >= 3 and not carried(n) then {
+    if (bits.byte(out, n)) >= 3 and not held(n) then {
       g(out, l_rb())
       g(out, l_cache(n))
       wasm.access(out, 55, 3, home(n))
@@ -1742,6 +1746,10 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     let index_of = list.enumerate(pieces) |> list.fold(map.new(), (acc, (idx, p)) => map.set(acc, p.head, idx))
     var preset = bytes.zeros(48)
     var code = bytes.new_buf()
+    for r in held_regs() {
+      regload(code, home(r))
+      s(code, l_cache(r))
+    }
     for r in list.range(0, 33) {
       if (bits.byte(preset, r)) != 0 then {
         regload(code, home(r))
@@ -1806,7 +1814,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
       o(code, 2)
       o(code, 64)
       for r in list.range(0, 33) {
-        if (bits.byte(written, r)) == 3 and not carried(r) then {
+        if (bits.byte(written, r)) == 3 and not held(r) then {
           regload(code, home(r))
           s(code, l_cache(r))
         }
