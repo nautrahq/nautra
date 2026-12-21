@@ -2709,7 +2709,11 @@ fn lanes(mut out: Buf, i: Int) -> Int = {
         if single > 0 then single
         else {
           let paired = lane_by_lane(out, i)
-          if paired > 0 then paired else constant(out, i)
+          if paired > 0 then paired
+          else {
+            let rest = summed_or_chosen(out, i)
+            if rest > 0 then rest else constant(out, i)
+          }
         }
       }
     }
@@ -2917,6 +2921,76 @@ fn low_only(mut out: Buf, i: Int) -> Int = {
     vlo(out, n)
     shifted(out, w, by, bits.bit(i, 29) == 0)
     put_low(out, d)
+    1
+  }
+  else 0
+}
+
+fn all_added(mut out: Buf, n: Int, q: Int, w: Int) -> Unit = {
+  vlo(out, n)
+  neighbours_added(out, w)
+  if q == 1 then {
+    vhi(out, n)
+    neighbours_added(out, w)
+    o(out, 124)
+  }
+  if w == 8 then neighbours_added(out, 16)
+  if w <= 16 then {
+    s(out, l_p())
+    g(out, l_p())
+    g(out, l_p())
+    k(out, 32)
+    o(out, 136)
+    o(out, 124)
+  }
+  k(out, lane_ones(w))
+  o(out, 131)
+}
+
+fn chosen(mut out: Buf, d: Int, n: Int, mm: Int, size: Int, hi: Bool) -> Unit = {
+  let (one, other, by) = if size == 1 then (mm, n, d) else (d, n, mm)
+  half(out, one, hi)
+  half(out, one, hi)
+  half(out, other, hi)
+  o(out, 133)
+  half(out, by, hi)
+  if size == 3 then {
+    k(out, -1)
+    o(out, 133)
+  }
+  o(out, 131)
+  o(out, 133)
+}
+
+fn summed_or_chosen(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let size = bits.field(i, 22, 2)
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  if int.band(i, 3208641536) == 238139392 and (size < 2 or (size == 2 and q == 1)) then {
+    all_added(out, n, q, int.bshl(8, size))
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 3206609920) == 773856256 and size > 0 then {
+    chosen(out, d, n, bits.field(i, 16, 5), size, false)
+    wvlo(out, d)
+    if q == 1 then chosen(out, d, n, bits.field(i, 16, 5), size, true) else k(out, 0)
+    wvhi(out, d)
+    1
+  }
+  else if int.band(i, 3208641536) == 237053952 and size < 3 then {
+    narrow_half(out, n, false, int.bshl(8, size), 0)
+    narrow_half(out, n, true, int.bshl(8, size), 0)
+    k(out, 32)
+    o(out, 134)
+    o(out, 132)
+    if q == 1 then wvhi(out, d)
+    else {
+      wvlo(out, d)
+      k(out, 0)
+      wvhi(out, d)
+    }
     1
   }
   else 0
@@ -3284,7 +3358,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
 }
 
 test "the vector instructions Ruby on Rails runs most are translated" {
-  let words = [1592900606, 2128645119, 782285823, 1310202911, 782285821, 1847602175, 1309416764, 237001727, 2128645086, 237001726, 1845692383, 1310203070, 1578633181, 1310203071, 237001695, 247381983, 1860388835, 1309416799, 1309416511, 253843454, 792659967, 792659966]
+  let words = [1592900606, 2128645119, 782285823, 1310202911, 782285821, 1847602175, 1309416764, 237001727, 2128645086, 237001726, 1845692383, 1310203070, 1578633181, 1310203071, 237001695, 247381983, 1860388835, 1309416799, 1309416511, 253843454, 792659967, 792659966, 1316076543, 238140415, 238140382, 1857888223, 245442593]
   let left = words |> list.filter((w) => {
     var out = bytes.thaw(bytes.zeros(state_size()))
     emit(out, w, 4096, 0) != 1
