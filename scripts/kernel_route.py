@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import os, pathlib, subprocess, sys, tempfile
+import atexit, os, pathlib, shutil, subprocess, sys, tempfile
 
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
 home = pathlib.Path(tempfile.mkdtemp())
+for made in (work, home):
+    atexit.register(shutil.rmtree, made, ignore_errors=True)
 env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": str(home)}
 if os.environ.get("NAUTRA_KERNEL_WASM"):
     env["NAUTRA_KERNEL_WASM"] = os.environ["NAUTRA_KERNEL_WASM"]

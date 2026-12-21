@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import http.server, os, pathlib, ssl, subprocess, sys, tempfile, threading
+import atexit, http.server, os, pathlib, shutil, ssl, subprocess, sys, tempfile, threading
 
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
+atexit.register(shutil.rmtree, work, ignore_errors=True)
 real = "real-key-" + os.urandom(8).hex()
 seen = []
 

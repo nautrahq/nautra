@@ -6,11 +6,12 @@
 
 Needs openssl and mirror.gcr.io, for python:3.13-alpine. The servers are local and the key is
 random."""
-import base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+import atexit, base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, shutil, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
+atexit.register(shutil.rmtree, work, ignore_errors=True)
 kept = pathlib.Path(os.environ.get("LINUX_GUEST_CACHE", work)); kept.mkdir(parents=True, exist_ok=True)
 failed = []
 peak = 0
