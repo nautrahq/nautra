@@ -42,7 +42,7 @@ let MAX_IN_FLIGHT = 1024
 
 // What the handler reads, which it cannot be handed (it reads no local of
 // the function that serves, E095): the service, and the request each run is
-// made from. A request holds the run's secrets; the store is this process's
+// made from. Each worker reads them once, when it builds its handler. A request holds the run's secrets; the store is this process's
 // own memory and nothing else's.
 let SERVICE = kv.store_with_limits("nautra-invoke", { ...kv.limits(), max_value_bytes: 268435456, max_bytes: 536870912 })
 
@@ -171,7 +171,7 @@ effect fn publish(request: Value) -> (Int, String) = {
           // A request is held for as long as its run may take, and a run
           // with no deadline may take as long as it likes.
           let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: if s.timeout_ms > 0 then s.timeout_ms + 60000 else 9223372036854775807, max_body_bytes: MAX_BYTES, host: address }
-          http.serve_keep_alive(port, answer, limits, KEEP_ALIVE_MS)!
+          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
           (0, "")
         },
       }
@@ -233,21 +233,32 @@ local fn said(status: Int, text: String) -> HttpResponse = http.response(status,
 // The path of a request's target, and its query ("" for none).
 local fn target_of(req: HttpRequest) -> (String, String) = string.split_once(http.path(req), "?") ?? (http.path(req), "")
 
+/// The handler a worker serves. The served expression is evaluated once on
+/// each worker, so the door, the request each run is made from and the
+/// prepared guest are read here, for the worker, and not for each request.
+/// They do not change while the service runs; the guest's file is still
+/// looked at for each request (`run`), so a file that changed is run anew.
+effect fn served() -> HttpHandler = {
+  let d = door_of(json.parse(kv.get(SERVICE, "door")! ?? "")!)
+  let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
+  let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
+  (req) => answer(d, each, guest, req)
+}
+
 /// One request: who may call is checked, then the workload is run once with
 /// the request's body on its stdin, and what it wrote is the answer.
-effect fn answer(req: HttpRequest) -> HttpResponse = {
+effect fn answer(d: Door, each: Value, guest: wasmhost.Guest?, req: HttpRequest) -> HttpResponse = {
   let (path, query) = target_of(req)
   // Whether this process is up, for whatever started it. It says nothing
   // about the workload and runs nothing, so it asks no token.
   guard not (http.method(req) == "GET" and path == "/ping") else http.json(200, "{\"status\":\"Healthy\"}")
-  let d = door_of(json.parse(kv.get(SERVICE, "door")! ?? "")!)
   let elsewhere = if d.here_only then from_elsewhere(req) else none
   guard elsewhere == none else said(403, elsewhere ?? "")
   guard http.method(req) == "POST" or d.cgi else http.with_headers(405, "requests are POSTed here\n", [("Allow", "POST")])
   guard d.token == "" or presents(req, d.token) else http.with_headers(401, "a bearer token is required\n", [("WWW-Authenticate", "Bearer")])
   let body = http.body_bytes(req)
   let env = if d.cgi then cgi_variables(req, path, query, bytes.len(body)) else []
-  let outcome = run(d, body, env)!
+  let outcome = run(d, each, guest, body, env)!
   if outcome.exit_code == 0 and d.cgi then cgi_reply(bytes.from_string(outcome.stdout))
   else if outcome.exit_code == 0 then {
     // What the workload wrote is the answer, as it is. It is called JSON
@@ -258,8 +269,7 @@ effect fn answer(req: HttpRequest) -> HttpResponse = {
 
 // The request each run is made from, with `env` added to the environment
 // it grants.
-local effect fn each_request(env: List[(String, String)]) -> Value = {
-  let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
+local fn with_env(each: Value, env: List[(String, String)]) -> Value = {
   if list.is_empty(env) then each
   else {
     let all = (value.get_array(each, "env") ?? []) + (env |> list.map(((name, v)) => value.array([value.string(name), value.string(v)])))
@@ -269,18 +279,18 @@ local effect fn each_request(env: List[(String, String)]) -> Value = {
 
 // One run of the workload, given `body` on its stdin and `env` besides what
 // its request grants.
-local effect fn run(d: Door, body: Bytes, env: List[(String, String)]) -> host.Captured = {
-  let prepared = if d.prepared and stamp_of(d.path)! == d.stamp then wasmhost.guest_named(GUEST)! else none
+local effect fn run(d: Door, each: Value, guest: wasmhost.Guest?, body: Bytes, env: List[(String, String)]) -> host.Captured = {
+  let prepared = if guest != none and stamp_of(d.path)! == d.stamp then guest else none
   let tried: host.Captured? = match prepared {
     none => none,
     some(g) => {
       let p = host.Prepared { guest: g, env: env }
-      if d.open then host.invoke(each_request([])!, body, p)! else host.invoke_closed(host.Service { guest: some(g), open: false, timeout_ms: d.timeout_ms, fuel: d.fuel }, body, p)!
+      if d.open then host.invoke(each, body, p)! else host.invoke_closed(host.Service { guest: some(g), open: false, timeout_ms: d.timeout_ms, fuel: d.fuel }, body, p)!
     },
   }
   match tried {
     some(c) => c,
-    none => if d.native then native_run(each_request(env)!, body)! else host.run_captured_bytes(each_request(env)!, body)!,
+    none => if d.native then native_run(with_env(each, env), body)! else host.run_captured_bytes(with_env(each, env), body)!,
   }
 }
 
@@ -450,4 +460,17 @@ test "a CGI answer's header block" {
   assert_eq(head_end(bytes.from_string("no block")), none)
   assert(is_token("x-method"))
   assert(not is_token("x method"))
+}
+
+test "a door read back from the store is the door written" {
+  let d = Door { token: "t", here_only: true, cgi: false, native: false, prepared: true, path: "/w/a.wasm", stamp: "1:2:3:4:5", open: false, timeout_ms: 2000, fuel: 7 }
+  assert_eq(door_of(json.parse(json.stringify(door_value(d))) ?? value.null()), d)
+}
+
+test "a CGI run's variables are added after what its request grants" {
+  let each = value.object([("path", value.string("/w/a.wasm")), ("env", value.array([value.array([value.string("A"), value.string("1")])]))])
+  assert_eq(with_env(each, []), each)
+  let added = with_env(each, [("REQUEST_METHOD", "GET")])
+  assert_eq(value.get_array(added, "env") ?? [], [value.array([value.string("A"), value.string("1")]), value.array([value.string("REQUEST_METHOD"), value.string("GET")])])
+  assert_eq(value.get_string(added, "path"), some("/w/a.wasm"))
 }
