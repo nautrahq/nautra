@@ -798,7 +798,7 @@ fn harvested(mut regs: Buf, ran: Int, stepped: Int, entered: Int) -> Unit = {
 }
 
 fn left_most() -> String =
-  ["entries", "passes", "nowhere", "slice", "midblock", "svc", "-", "-", "return", "blr", "br", "call-held", "call-cold", "call-budget", "call-places", "call-other", "branch-held", "branch-budget", "branch-places", "branch-other", "fallthrough"]
+  ["entries", "passes", "nowhere", "slice", "midblock", "svc", "-", "-", "return", "blr", "br", "call-held-fits", "call-cold", "call-full", "call-held-big", "call-other", "branch-held-fits", "branch-full", "branch-held-big", "branch-other", "fallthrough"]
     |> list.enumerate
     |> list.map(((k, name)) => "${name} ${map.get(SYS, 1000 + k) ?? 0}")
     |> list.join(" ")

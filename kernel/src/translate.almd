@@ -97,12 +97,17 @@ fn by_register(i: Int) -> Int =
     _ => 2,
   }
 
-fn by_target(heat: Map[Int, Int], done: Map[Int, Int], start: Int, places: List[Int], full: Bool, callee: Bool, t: Int) -> Int = {
+var SIZES: Map[Int, Int] = map.new()
+
+fn sized(space: Int, head: Int) -> Int = int.bor(int.bshl(space, 40), head)
+
+fn by_target(space: Int, mine: Int, heat: Map[Int, Int], done: Map[Int, Int], start: Int, places: List[Int], full: Bool, callee: Bool, t: Int) -> Int = {
   let cold = (map.get(heat, t) ?? 0) * 2 < (map.get(heat, start) ?? 1)
   let far_off = not near(t, places) and list.len(places) >= most_places()
-  if callee then (if map.contains(done, t) then 3 else if cold then 4 else if far_off then 6 else if full then 5 else 7)
-  else if map.contains(done, t) then 8
-  else if far_off then 10
+  let fits = mine + (map.get(SIZES, sized(space, t)) ?? unit_budget()) <= unit_budget()
+  if callee then (if map.contains(done, t) then (if fits then 3 else 6) else if cold then 4 else if far_off or full then 5 else 7)
+  else if map.contains(done, t) then (if fits then 8 else 10)
+  else if far_off then 9
   else if full then 9
   else 11
 }
@@ -1800,7 +1805,11 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         s(code, l_cache(r))
       }
     }
-    let full = list.fold(pieces, 0, (a, p) => a + p.len) >= unit_budget()
+    let mine = list.fold(pieces, 0, (a, p) => a + p.len)
+    let full = mine >= unit_budget()
+    for h in heads {
+      SIZES[sized(space, h)] = mine
+    }
     because(code, 12)
     tally(code, 0)
     o(code, 2)
@@ -1900,7 +1909,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
             o(code, 81)
             o(code, 4)
             o(code, 64)
-            because(code, by_target(heat, done, start, places, full, list.contains(callees, t), t))
+            because(code, by_target(space, mine, heat, done, start, places, full, list.contains(callees, t), t))
             wasm.br(code, n - idx + 1)
             o(code, 11)
           }
