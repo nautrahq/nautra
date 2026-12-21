@@ -47,6 +47,13 @@ fn spill_carried(mut out: Buf) -> Unit =
     wasm.access(out, 55, 3, home(n))
   }
 
+fn spill_held(mut out: Buf) -> Unit =
+  for n in held_regs() {
+    g(out, l_rb())
+    g(out, l_cache(n))
+    wasm.access(out, 55, 3, home(n))
+  }
+
 fn pass_carried(mut out: Buf) -> Unit =
   for n in carried_regs() {
     g(out, l_cache(n))
@@ -1905,6 +1912,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     g(code, l_done())
     o(code, 15)
     o(code, 11)
+    spill_held(code)
     g(code, l_mb())
     g(code, l_msize())
     g(code, l_rb())
