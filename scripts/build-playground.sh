@@ -14,11 +14,19 @@ out="$(cd "$out" && pwd)"
 "$almide" build src/playground.almd --target wasm --host js -o "$out/policy.wasm"
 cp playground/index.html playground/nautra.mjs playground/proxy.mjs playground/sealed.mjs playground/og.png playground/nautra-jp.woff2 playground/nautra-font-OFL.txt "$out/"
 (cd kernel && "$almide" build src/main.almd --target wasm --allow-incomplete-verification -o "$out/kernel.wasm")
-token=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull" | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
-n=0
-while read -r digest; do
-  curl -fsSL -H "Authorization: Bearer $token" "https://registry-1.docker.io/v2/library/python/blobs/$digest" -o "$out/layer$n.tar.gz"
-  echo "${digest#sha256:}  $out/layer$n.tar.gz" | sha256sum -c -
-  n=$((n + 1))
-done < playground/layers.txt
+# The layers of an image of Docker Hub's library, named by their digests in a
+# file, into a directory as layer0.tar.gz and on.
+layers() {
+  local token n=0
+  token=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/$1:pull" | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+  mkdir -p "$3"
+  while read -r digest; do
+    curl -fsSL -H "Authorization: Bearer $token" "https://registry-1.docker.io/v2/library/$1/blobs/$digest" -o "$3/layer$n.tar.gz"
+    echo "${digest#sha256:}  $3/layer$n.tar.gz" | sha256sum -c -
+    n=$((n + 1))
+  done < "$2"
+}
+layers python playground/layers.txt "$out"
+# ruby:3.4-alpine, which the playground starts when asked with ?image=ruby.
+layers ruby playground/ruby-layers.txt "$out/ruby"
 rm -f "$out"/*.d.ts
