@@ -5,7 +5,7 @@
 # extensions built, an application made with a scaffold, its database
 # migrated, and the server asked over a published port to list, make and show
 # a record. Each step's time is printed for both.
-import argparse, http.cookiejar, os, pathlib, re, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, atexit, http.cookiejar, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 parser = argparse.ArgumentParser()
 parser.add_argument("nautra")
@@ -14,7 +14,11 @@ parser.add_argument("--memory", default="3g")
 parser.add_argument("--limit", type=int, default=7200, help="seconds each engine may take to answer")
 args = parser.parse_args()
 nautra = str(pathlib.Path(args.nautra).resolve())
-env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": os.environ.get("NAUTRA_HOME") or tempfile.mkdtemp(), **({"NAUTRA_KERNEL_WASM": os.environ["NAUTRA_KERNEL_WASM"]} if os.environ.get("NAUTRA_KERNEL_WASM") else {})}
+home = os.environ.get("NAUTRA_HOME")
+if not home:
+    home = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": home, **({"NAUTRA_KERNEL_WASM": os.environ["NAUTRA_KERNEL_WASM"]} if os.environ.get("NAUTRA_KERNEL_WASM") else {})}
 
 image = "mirror.gcr.io/library/ruby:3.4-alpine"
 rails = "8.1.4.1"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import argparse, hashlib, http.client, json, os, pathlib, random, signal, socket, statistics, subprocess, sys, tempfile, threading, time
+import argparse, atexit, hashlib, http.client, json, os, pathlib, random, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time
 
 parser = argparse.ArgumentParser()
 parser.add_argument("nautra")
@@ -10,7 +10,11 @@ parser.add_argument("--clients", type=int, default=6)
 parser.add_argument("--leak", action="store_true")
 parser.add_argument("--report", default="")
 args = parser.parse_args()
-env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": os.environ.get("NAUTRA_HOME") or tempfile.mkdtemp()}
+home = os.environ.get("NAUTRA_HOME")
+if not home:
+    home = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": home}
 nautra = str(pathlib.Path(args.nautra).resolve())
 
 server = """

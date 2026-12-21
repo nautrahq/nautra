@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import hashlib, io, json, os, pathlib, re, subprocess, sys, tarfile, tempfile, urllib.request
+import atexit, hashlib, io, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 import argparse
@@ -14,6 +14,7 @@ nautra = pathlib.Path(given.nautra).resolve()
 kernel = pathlib.Path(given.kernel).resolve()
 answers = json.loads(pathlib.Path(given.expected).read_text())
 work = pathlib.Path(tempfile.mkdtemp())
+atexit.register(shutil.rmtree, work, ignore_errors=True)
 image = "mirror.gcr.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 python_image = "mirror.gcr.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d"
 busybox_apk = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/busybox-static-1.37.0-r21.apk"

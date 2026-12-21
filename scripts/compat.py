@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import argparse, json, os, pathlib, subprocess, sys, tempfile, time
+import argparse, atexit, json, os, pathlib, shutil, subprocess, sys, tempfile, time
 
 common = [
     ["sh", "-c", "head -2 /etc/os-release"],
@@ -36,6 +36,8 @@ parser.add_argument("--expected", default=str(pathlib.Path(__file__).resolve().p
 args = parser.parse_args()
 nautra = pathlib.Path(args.nautra).resolve()
 home = pathlib.Path(os.environ.get("COMPAT_HOME") or tempfile.mkdtemp())
+if not os.environ.get("COMPAT_HOME"):
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
 base = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": str(home)}
 for name in ["NAUTRA_KERNEL_WASM"]:
     if os.environ.get(name):
