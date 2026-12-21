@@ -130,7 +130,7 @@ On pd-arm, against main at 6c8cfb1, fresh homes, kernels built with Almide 0.72.
 | a loop of 1,000,000 | 3,533 (3,527) | 3,458 (3,495) | 3,622 (3,471) | 3,925 (3,893) |
 | SHA-256 of 64 MB | 4,609 (4,685) | 4,644 (4,748) | 4,740 (4,743) | 4,710 (4,754) |
 
-The two larger sets made every later run slower. x22–x28 was within 3% of main either way, and was also tried on Rails (`scripts/rails.py`, on main at b2bde68, one warm run each): the first answer came after 1,465 s against 1,503 s, with 1,083 s against 1,106 s inside translated code. Three warm runs whose kernels had the same translator spread over 1,106 to 1,125 s inside translated code, so a gain of about 2% on Rails is likely but small. It is not kept: `python3 -c pass` got 3% slower and the first JSON run 3% slower. The cause was not separated; the loads and stores at each switch and the added register pressure are the candidates. The branch was not run through jitcheck or the kernel checks.
+The two larger sets made every later run slower. x22–x28 was within 3% of main either way. On Rails (`scripts/rails.py`, on main at b2bde68) it showed no gain either: 1,087 and 1,083 s inside translated code, against 1,068 to 1,125 s over four runs of kernels with main's translator, two of them of the same kernel (1,106 and 1,068 s). One run of Rails does not tell a few percent apart. It is not kept: `python3 -c pass` got 3% slower and the first JSON run 3% slower. The cause was not separated; the loads and stores at each switch and the added register pressure are the candidates. The branch was not run through jitcheck or the kernel checks.
 
 ### Where the time of Rails goes
 
