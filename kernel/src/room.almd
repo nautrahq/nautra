@@ -22,16 +22,27 @@ fn give_back(r: Room, from: Int, to: Int) -> Room = {
 
 fn claim(r: Room, from: Int, to: Int) -> Room = {
   let opened = if to > r.end then { end: to, gaps: if from > r.end then r.gaps + [(r.end, from)] else r.gaps } else r
-  { ...opened, gaps: opened.gaps |> list.flat_map(((lo, hi)) =>
-    if hi <= from or lo >= to then [(lo, hi)]
-    else (if lo < from then [(lo, from)] else []) + (if hi > to then [(to, hi)] else [])) }
+  { ...opened, gaps: without(opened.gaps, from, to) }
 }
 
 fn free(r: Room, from: Int, to: Int) -> Bool = from >= r.end or list.any(r.gaps, ((lo, hi)) => lo <= from and to <= hi)
 
-fn without(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] = all |> list.flat_map(((lo, hi)) =>
-  if hi <= from or lo >= to then [(lo, hi)]
-  else (if lo < from then [(lo, from)] else []) + (if hi > to then [(to, hi)] else []))
+// The ranges of all, which are in order and apart, with from up to to cut
+// out of them. Only the first and the last range it meets can leave a piece,
+// so the others are passed on as they are and none is made anew.
+fn without(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] =
+  if to <= from then all
+  else {
+    let met = all |> list.filter(((lo, hi)) => hi > from and lo < to)
+    match (list.first(met), list.last(met)) {
+      (some((first, _)), some((_, last))) =>
+        (all |> list.filter(((_, hi)) => hi <= from))
+          + (if first < from then [(first, from)] else [])
+          + (if last > to then [(to, last)] else [])
+          + (all |> list.filter(((lo, _)) => lo >= to)),
+      _ => all,
+    }
+  }
 
 // The ranges of all, which are in order and apart, with from up to to among
 // them, joined to those it meets or touches; they stay in order and apart.
@@ -89,6 +100,11 @@ test "ranges are joined, cut and left out" {
   assert_eq(a, [(10, 20), (30, 40)])
   assert_eq(with(a, 20, 30), [(10, 40)])
   assert_eq(without(a, 15, 35), [(10, 15), (35, 40)])
+  assert_eq(without(a, 12, 14), [(10, 12), (14, 20), (30, 40)])
+  assert_eq(without(a, 0, 50), [])
+  assert_eq(without(a, 20, 30), a)
+  assert_eq(without(a, 15, 15), a)
+  assert_eq(without([(10, 20), (30, 40), (50, 60)], 15, 55), [(10, 15), (55, 60)])
   assert_eq(rest(a, 0, 50), [(0, 10), (20, 30), (40, 50)])
   assert_eq(rest(a, 12, 18), [])
   assert_eq(rest(a, 15, 35), [(20, 30)])
