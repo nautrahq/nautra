@@ -16,8 +16,12 @@ fn reach() -> Int = 140737488355328
 
 fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
 
-fn held_of(s: state.Space) -> Int =
-  list.fold(room.rest(s.gaps + s.clean, base_of(s), s.top), 0, (acc, (lo, hi)) => acc + hi - lo)
+// How many bytes of the space's mappings are the guest's to use: what lies
+// from its base up to its top in no gap and in no range kept clean.
+fn held_of(s: state.Space) -> Int = {
+  let from = base_of(s)
+  if s.top <= from then 0 else s.top - from - room.covered(s.gaps, s.clean, from, s.top)
+}
 
 fn grow(mut m: Buf, want: Int) -> Int = {
   let at = state.us().space
