@@ -131,6 +131,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
   const conns = new Map();
   let nextConn = 1;
   let memory = null;
+  let framesAt = 0;
   const u8 = () => new Uint8Array(memory.buffer);
   const dv = () => new DataView(memory.buffer);
   const unsigned = (f) => (...given) => f(...given.map((x) => (typeof x === "number" ? x >>> 0 : x)));
@@ -331,6 +332,8 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       const g = block(mem);
       const r = block(regs);
       if (r.len < 1024) return 0n;
+      // Where the frames start: what a region adds to a place among them.
+      const frames = BigInt(framesAt ? block(framesAt).base : 0);
       dv().setUint32(r.base + AT_CACHE, between ? 0 : jit.cache, true);
       let done = 0n;
       while (done < budget) {
@@ -339,7 +342,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
         const slot = jit.entries.get(`${space}:${pc}`);
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
-        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done, pc, ...CARRIED.map((n) => dv().getBigInt64(r.base + n * 8, true)));
+        const total = between ? between.go(g.base, frames, r.base, budget, done, jit.cache, slot) : run(g.base, frames, r.base, budget, done, pc, ...CARRIED.map((n) => dv().getBigInt64(r.base + n * 8, true)));
         if (total <= done) break;
         done = total;
       }
@@ -375,6 +378,11 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       jit.spans.delete(slot);
       jit.wipe();
       return 0n;
+    },
+    // The kernel says where its block of frames is, each time it is made or grows.
+    placed: (frames) => {
+      framesAt = frames;
+      return 1n;
     },
     vacate: (m, from, to) => {
       const { base, len } = block(m);

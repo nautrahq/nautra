@@ -40,10 +40,15 @@ Releases before this file was started are described on the
   program may map anywhere below 2^47, a page holds memory only once it is
   touched, and one given back with `munmap` is used again. A program that
   reserves much and uses little, as V8 and a Java heap do, costs what it
-  uses. What all of a run's processes touch together is still at most 4 GiB.
-  `gem install rails`, which ran out of memory, now goes through, and a
+  uses. `gem install rails`, which ran out of memory, now goes through, and a
   Rails application made with a scaffold is served
   ([`scripts/rails.py`](scripts/rails.py)).
+- The pages a Linux guest's processes touch are kept together, apart from
+  each process's table, and all of them together may take just under 2 GiB.
+  One process holds 1.9 GiB (1.5 GiB before), and two that hold 1 GiB each
+  run side by side (two of 900 MiB stopped the run). A program that asks for
+  more memory than there is gets `ENOMEM`, as on Linux; before, the run
+  stopped with `out of memory`.
 
 - A Wasm run that ends is applied by Almide's `wasmhost` package instead of
   nautra's own Rust engine (ADR-0006, step 3), with `--audit` and `-w` as

@@ -1,3 +1,4 @@
+import self.frames
 import self.nodes
 import self.pages
 import self.pool
@@ -10,7 +11,7 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-4"
+fn mark() -> String = "nautra-kept-5"
 
 fn put(v: Int) -> Unit = {
   let out = OUT
@@ -76,13 +77,23 @@ fn used(m: Bytes, at: Int, end: Int) -> Bool =
 // counted first and copied into one block of the size they need, which goes on
 // the output once: adding them one at a time copied the output each time, and a
 // Python that has imported pandas (27,000 pages, 113 MB) took two minutes to keep.
+// Then its frames: for each, where in the block the word that names it is, its
+// non-zero pieces in the same form, and -1; after the last, -1.
 fn put_memory(m: Bytes, s: state.Space) -> Unit = {
   let end = int.min(pages.used(m), bytes.len(m))
   var count = 0
   for k in 0..<end / 4096 {
     if used(m, k * 4096, k * 4096 + 4096) then count = count + 1
   }
-  var block = bytes.buf(8 + count * 4104 + 8)
+  let slots = pages.slots(m)
+  var pieces = 0
+  for slot in slots {
+    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    for k in 0..<16 {
+      if not frames.blank(f + k * 4096, 4096) then pieces = pieces + 1
+    }
+  }
+  var block = bytes.buf(8 + count * 4104 + 8 + list.len(slots) * 16 + pieces * 4104 + 8)
   bytes.put_int(block, 0, bytes.len(m), I64Le)
   var at = 8
   for k in 0..<end / 4096 {
@@ -93,9 +104,27 @@ fn put_memory(m: Bytes, s: state.Space) -> Unit = {
     }
   }
   bytes.put_int(block, at, -1, I64Le)
+  at = at + 8
+  for slot in slots {
+    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    bytes.put_int(block, at, slot, I64Le)
+    at = at + 8
+    for k in 0..<16 {
+      if not frames.blank(f + k * 4096, 4096) then {
+        bytes.put_int(block, at, k * 4096, I64Le)
+        frames.read(block, at + 8, f + k * 4096, 4096)
+        at = at + 4104
+      }
+    }
+    bytes.put_int(block, at, -1, I64Le)
+    at = at + 8
+  }
+  bytes.put_int(block, at, -1, I64Le)
   put_raw(block)
 }
 
+// The block as it was kept, remembering no pages, and each frame it named
+// kept in a frame taken now, which its word names from here on.
 fn take_memory() -> Bytes = {
   var m = bytes.thaw(pool.blank(take()))
   var where = take()
@@ -103,6 +132,19 @@ fn take_memory() -> Bytes = {
     bytes.copy_from(m, DATA, where, AT, 4096)
     AT = AT + 4096
     where = take()
+  }
+  bytes.copy_from(m, bytes.zeros(4096), pages.remembered(), 0, 4096)
+  var slot = take()
+  while slot >= 0 {
+    let f = frames.taken()
+    bytes.put_int(m, slot, if f == 0 then -1 else f, I64Le)
+    var piece = take()
+    while piece >= 0 {
+      if f != 0 then frames.write(f + piece, DATA, AT, 4096)
+      AT = AT + 4096
+      piece = take()
+    }
+    slot = take()
   }
   bytes.freeze(m)
 }

@@ -256,6 +256,7 @@ pub(super) struct Translated {
     spans: Fast<u64, Vec<(i64, i64)>>,
     cache: Option<(Memory, usize, usize, i64)>,
     unwritten: Fast<i64, String>,
+    frames: Option<i32>,
 }
 
 const WHOLE: i64 = 1 << 40;
@@ -362,7 +363,7 @@ impl Drop for Translated {
 impl Translated {
     pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool)) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join("translated-8"));
+        made.kept = dir.map(|dir| dir.join("translated-9"));
         made.flags = flags;
         made
     }
@@ -424,6 +425,14 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
     }
 }
 
+/// Where the block the kernel keeps guests' frames in (kernel/src/frames.almd)
+/// starts in its memory, and how long it is. The kernel says where the block
+/// is each time it is made or grows; until then there is none, and it is empty.
+fn frames(caller: &Caller<'_, ModuleCtx>, memory: Memory) -> (usize, usize) {
+    let at = caller.data().translated.frames;
+    at.and_then(|at| block(memory.data(caller), at)).unwrap_or((0, 0))
+}
+
 fn word(data: &[u8], at: usize) -> Option<u32> {
     data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
@@ -444,10 +453,10 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
     (0..len / 8).filter_map(|k| long(data, base + k * 8)).collect()
 }
 
-/// Where guest address `at` is in the kernel's block for the space: the block
-/// holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at 65536
-/// with one entry for every 4 GiB, each naming a table with one entry for every
-/// page, each naming the page's frame. None for a page with no frame.
+/// Where guest address `at` is among the frames: the kernel's block for the
+/// space holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at
+/// 65536 with one entry for every 4 GiB, each naming a table with one entry
+/// for every page, each naming the page's frame. None for a page with no frame.
 fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     if !(4096..1 << 48).contains(&at) {
         return None;
@@ -464,14 +473,14 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     Some(usize::try_from(frame).ok()? + (at & 65535) as usize)
 }
 
-fn guest_digest(guest: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
+fn guest_digest(guest: &[u8], frames: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
     let mut hash = Sha256::new();
     for &(lo, hi) in spans {
         let (mut at, hi) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
         while at < hi {
             let end = hi.min((at | 65535) + 1);
             let from = guest_at(guest, at)?;
-            hash.update(guest.get(from..from + (end - at) as usize)?);
+            hash.update(frames.get(from..from + (end - at) as usize)?);
             at = end;
         }
     }
@@ -867,7 +876,7 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    let (from, to) = (from.join("translated-8"), to.join("translated-8"));
+    let (from, to) = (from.join("translated-9"), to.join("translated-9"));
     if !to.exists() {
         if let Some(parent) = to.parent() {
             private_dir(parent);
@@ -998,11 +1007,13 @@ async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path,
         caller.data_mut().translated.bundles.insert(sh, Some(loaded));
     }
     let regions = caller.data().translated.bundles.get(&sh).cloned().flatten().unwrap_or_default();
+    let (fbase, flen) = frames(caller, memory);
     for (slot, region) in regions {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, &region.spans())) == Some(region.guest)
+            let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
+            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &region.spans())) == Some(region.guest)
         };
         if matches {
             probe(5);
@@ -1038,11 +1049,13 @@ async fn recall(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, pc: i64, gue
     if candidates.is_empty() {
         probe(1);
     }
+    let (fbase, flen) = frames(caller, memory);
     for known in candidates {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, &known.spans())) == Some(known.guest)
+            let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
+            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &known.spans())) == Some(known.guest)
         };
         if !matches {
             probe(2);
@@ -1089,8 +1102,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             Box::new(async move {
                 probe(15);
                 let memory = memory(&mut caller)?;
+                let (fbase, flen) = frames(&caller, memory);
                 let (wasm, starts, learned) = {
                     let data = memory.data(&caller);
+                    let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
                     let Some((base, len)) = block(data, code) else { return Ok(-1i64) };
                     let Some((hbase, hlen)) = block(data, heads) else { return Ok(-1i64) };
                     let Some((sbase, slen)) = block(data, spans) else { return Ok(-1i64) };
@@ -1112,7 +1127,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                     for k in ks {
                         let spans: Vec<(i64, i64)> = triples.chunks(3).filter(|c| c.len() == 3 && c[0] == k).map(|c| (c[1], c[2])).collect();
                         let heads: Vec<i64> = starts.iter().filter(|&&(_, kk)| kk == k).map(|&(pc, _)| pc).collect();
-                        if let (Some(guest), Some(at)) = (guest_digest(guest, &spans), Covered::of(&heads, &spans)) {
+                        if let (Some(guest), Some(at)) = (guest_digest(guest, held, &spans), Covered::of(&heads, &spans)) {
                             learned.push(Known { wasm: digest, guest, k, at: std::sync::Arc::new(at) });
                         }
                     }
@@ -1172,6 +1187,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             })
         },
     )?;
+    linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
+        caller.data_mut().translated.frames = Some(frames);
+        1
+    })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {
             let memory = memory(&mut caller)?;
@@ -1197,6 +1216,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                 }
                 (mbase, msize, rbase)
             };
+            // Where the frames start: what a region adds to a place among them. The
+            // block does not move while translated code runs, only in the kernel.
+            let (fbase, _) = frames(&caller, memory);
             let at = caller.data().translated.cache.map(|(_, base, _, _)| base as u32).unwrap_or(0);
             if let Some(cell) = memory.data_mut(&mut caller).get_mut(rbase + AT_CACHE..rbase + AT_CACHE + 4) {
                 cell.copy_from_slice(&at.to_le_bytes());
@@ -1227,7 +1249,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                     let r = |n: usize| long(data, rbase + n * 8).unwrap_or(0);
                     (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
                 };
-                let total = run.call_async(&mut caller, (mbase as u32 as i32, msize as i64, rbase as u32 as i32, budget, done, pc, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
+                let total = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, rbase as u32 as i32, budget, done, pc, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
                 if total <= done {
                     probe(10);
                     break;
