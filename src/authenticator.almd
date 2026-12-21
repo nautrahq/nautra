@@ -50,6 +50,10 @@ effect fn ready(r: Resolved) -> Unit = match r.scheme {
   _ => err(no_scheme(r.scheme))!,
 }
 
+/// How to authenticate the request `q` describes, or why it cannot be: what
+/// a run that ends asks directly (src/host.almd).
+effect fn answer(q: auth.Question) -> auth.Answer = reply(q)!
+
 local effect fn reply(q: auth.Question) -> auth.Answer = match q.scheme {
   "sigv4" => auth_sigv4.reply(q)!,
   _ => err(no_scheme(q.scheme))!,

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Every call into the native engine (native/engine.rs). Policy is decided on
-// this side; the engine receives one finished request and applies it.
+// Every call into the native engine (native/engine.rs), and where a finished
+// request is applied. Policy is decided on this side. A run that ends is
+// applied in Almide, on Almide's wasm host (src/host.almd); the native
+// engine applies a run that serves on an address (ADR-0006, step 4) and a
+// Linux image's run (`kernel`), receiving the same finished request.
 
 import fs
 import json
@@ -10,6 +13,7 @@ import wasm
 import self.audit
 import self.authenticator
 import self.grants
+import self.host
 
 @extern(rs, "engine", "nt_run")
 fn nt_run(request_json: String) -> String
@@ -332,6 +336,15 @@ local effect fn with_pool_fit(req: Value) -> Value = {
 // names an address to listen on is served there until interrupted.
 effect fn run(req: Value) -> Outcome = {
   let serving = (value.get_string(req, "listen") ?? "") != ""
+  guard serving or host.native_only(req) else {
+    // The directory compiled code is kept in is the user's alone (ADR-0009).
+    let kept = value.get_string(req, "compiled") ?? ""
+    if kept != "" and not fs.is_dir(kept) then {
+      let _ = make_private_dir(kept)
+    }
+    let r = host.run(req)!
+    Outcome { exit_code: r.exit_code, error: r.error, replayed: r.replayed, used: r.used }
+  }
   let doc = json.parse(if serving then nt_serve(json.stringify(with_pool_fit(req)!)) else nt_run(json.stringify(req)))!
   Outcome {
     exit_code: value.get_int(doc, "exit_code") ?? 125,

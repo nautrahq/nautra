@@ -45,6 +45,16 @@ Releases before this file was started are described on the
   Rails application made with a scaffold is served
   ([`scripts/rails.py`](scripts/rails.py)).
 
+- A Wasm run that ends is applied by Almide's `wasmhost` package instead of
+  nautra's own Rust engine (ADR-0006, step 3), with `--audit` and `-w` as
+  well. Its grants, its audit lines and its records are the same, except
+  that a response to a run that holds a secret no longer carries
+  `content-length`: putting a secret's value back as its placeholder may
+  change the body's length. A workload on WASI 0.3 that listens itself now
+  has its bind to a published port placed as one on WASI 0.2 always was. A
+  service (`-p` for an HTTP component, `[mcp]`, `[invoke]`), a Linux image's
+  run, and a module that imports `nautra_kernel` are applied as before.
+
 ### Fixed
 
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest

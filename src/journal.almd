@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+// The record of a run (`--record`): every exchange at the guest's boundary,
+// in order, so that the run can be replayed without the world, or picked up
+// where it stopped.
+//
+// An exchange is something the guest asked for and what came back: an HTTP
+// request and its response, a tool call and its result. Each is written as
+// two lines — what was asked, before it is carried out, and what came back,
+// after — so a run that stopped in between is known to have stopped there.
+//
+//   {"record": 1, "wasm": "sha256:…", "run": […], "cwd": "…"}
+//   {"seq": 1, "begin": {…}}
+//   {"seq": 1, "end": {…}}
+//   {"exit": 0}
+//
+// A record holds what the guest received — a model's replies, a tool's
+// output — and so is as private as the run was. It never holds a secret:
+// request headers are not recorded. Each line is on disk before the run goes
+// on, in a file only its owner reads, never written through a link.
+
+import fs
+import json
+import self.jsontext
+
+// "record": every exchange is carried out and written down. "replay":
+// nothing is carried out, every exchange is answered from the record.
+// "resume": answered from the record while it lasts, then carried out and
+// written.
+//
+// `ahead` are the recorded exchanges not yet reached: what was asked, and
+// what came back if the run got that far. `fault` is why the run can no
+// longer be trusted to match its record.
+type Journal = {
+  mode: String,
+  path: String,
+  ahead: List[(Value, Value?)],
+  seq: Int,
+  replayed: Int,
+  recorded_exit: Int?,
+  fault: String?,
+  writes: Bool,
+}
+
+// What became of one exchange asked for: its recorded answer, the reason
+// the run has left its record, or the number it is carried out under.
+type Step = | Recorded(Value) | Left(String) | Live(Int)
+
+// One line, appended to a file of the user's alone and then flushed to
+// disk. A line that cannot be written is passed over, as it always was.
+local effect fn write(j: Journal, line: Value) -> Unit = {
+  if j.writes then {
+    let _ = fs.append_text_private(j.path, "${jsontext.text(line)}\n")
+    let _ = fs.append_text_synced(j.path, "")
+  }
+}
+
+/// An exchange in a few words, for saying where a run left its record.
+fn brief(begin: Value) -> String = match value.get_string(begin, "kind") {
+  some("http") => "${value.get_string(begin, "method") ?? "?"} ${value.get_string(begin, "url") ?? "?"}",
+  some("tool") => "a call to tool ${value.get_string(begin, "name") ?? "?"}",
+  _ => "an exchange",
+}
+
+// A record read back. A last line cut short by a crash is passed over.
+local fn load(j: Journal, text: String, wasm: Value?) -> Journal! = {
+  let lines = string.lines(text)
+  let not_one = "this file is not a nautra record"
+  let header = list.first(lines) |> option.flat_map((line) => json.parse(line)?) |> option.to_result(not_one)!
+  guard value.get_int(header, "record") == some(1) else err(not_one)!
+  let recorded = value.get(header, "wasm") ?? value.null()
+  match wasm {
+    some(now) if jsontext.text(recorded) != jsontext.text(now) =>
+      err("the workload is not the one that was recorded (recorded ${jsontext.text(recorded)}, now ${jsontext.text(now)})")!,
+    _ => (),
+  }
+  var ahead: List[(Value, Value?)] = []
+  var exit: Int? = none
+  for line in list.drop(lines, 1) {
+    match json.parse(line) {
+      ok(entry) => {
+        match value.get_int(entry, "exit") {
+          some(code) => { exit = some(code) },
+          none => match (value.get(entry, "begin"), value.get(entry, "end")) {
+            (some(begin), _) if begin != value.null() => { ahead = ahead + [(begin, none)] },
+            (_, some(end)) if end != value.null() and not list.is_empty(ahead) => {
+              let (asked, _) = list.last(ahead) ?? (value.null(), none)
+              ahead = list.drop_end(ahead, 1) + [(asked, some(end))]
+            },
+            _ => (),
+          },
+        }
+      },
+      err(_) => (),
+    }
+  }
+  { ...j, ahead: ahead, recorded_exit: exit }
+}
+
+/// Opens the record a run request names, or none when it names none.
+effect fn open(request: Value) -> Journal? = {
+  let spec = value.get(request, "journal") ?? value.null()
+  let path = value.get_string(spec, "path") ?? ""
+  if path == "" then none else {
+    let mode = value.get_string(spec, "mode") ?? "record"
+    guard list.contains(["record", "replay", "resume"], mode) else err("unknown record mode '${mode}'")!
+    let fresh = Journal { mode: mode, path: path, ahead: [], seq: 0, replayed: 0, recorded_exit: none, fault: none, writes: mode != "replay" }
+    if mode == "record" then {
+      // A record is never written over: it is someone's evidence.
+      guard not fs.exists(path) else err("cannot start the record ${path}: File exists (os error 17)")!
+      let header = value.merge(value.get(spec, "header") ?? value.object([]), value.object([("record", value.int(1))]))
+      fs.append_text_private(path, "${jsontext.text(header)}\n") |> result.map_err((e) => "cannot start the record ${path}: ${e}")!
+      some(fresh)
+    } else {
+      let text = fs.read_text(path) |> result.map_err((e) => "cannot read the record ${path}: ${e}")!
+      let wasm = value.get(value.get(spec, "header") ?? value.null(), "wasm")
+      let loaded = load(fresh, text, wasm)!
+      guard mode != "resume" or loaded.recorded_exit == none else err("this run already finished; `nautra replay` re-runs it from its record")!
+      some(loaded)
+    }
+  }
+}
+
+/// One exchange asked for. While the record has exchanges ahead, the next
+/// one must be this same request, and its recorded answer is given instead
+/// of carrying it out. Past the record (and not in a replay) the exchange is
+/// written down as begun, to be carried out under the number given.
+effect fn next(j: Journal, begin: Value) -> (Journal, Step) = match j.fault {
+  some(fault) => (j, Left(fault)),
+  none => match list.first(j.ahead) {
+    some((asked, answer)) => {
+      let at = j.seq + 1
+      let moved = { ...j, ahead: list.drop(j.ahead, 1), seq: at }
+      if jsontext.text(asked) != jsontext.text(begin) then {
+        let why = "at exchange ${at}, the record has ${brief(asked)} but the run asked for ${brief(begin)}"
+        ({ ...moved, fault: some(why) }, Left(why))
+      } else match answer {
+        some(recorded) => ({ ...moved, replayed: moved.replayed + 1 }, Recorded(recorded)),
+        none => {
+          let why = "the recorded run stopped while ${brief(asked)} was in flight; whether it took effect is unknown, so it is not repeated"
+          ({ ...moved, fault: some(why) }, Left(why))
+        },
+      }
+    },
+    none => if j.mode == "replay" then {
+      let why = "the run asked for ${brief(begin)} after the record ends"
+      ({ ...j, fault: some(why) }, Left(why))
+    } else {
+      let at = j.seq + 1
+      write(j, value.object([("seq", value.int(at)), ("begin", begin)]))!
+      ({ ...j, seq: at }, Live(at))
+    },
+  },
+}
+
+/// What came back for the exchange carried out under `seq`.
+effect fn ended(j: Journal, seq: Int, answer: Value) -> Unit =
+  write(j, value.object([("seq", value.int(seq)), ("end", answer)]))!
+
+/// Closes the record when the guest has ended. A replay is checked here: it
+/// must have used the whole record and ended the same way.
+effect fn finish(j: Journal, exit_code: Int) -> Unit = {
+  match j.fault {
+    some(fault) => err(fault)!,
+    none => (),
+  }
+  if j.mode == "replay" then {
+    guard list.is_empty(j.ahead) else err("the run ended with ${list.len(j.ahead)} recorded exchange(s) not reached")!
+    match j.recorded_exit {
+      some(recorded) if recorded != exit_code => err("the recorded run ended with exit code ${recorded}, this one with ${exit_code}")!,
+      _ => (),
+    }
+  } else {
+    write(j, value.object([("exit", value.int(exit_code))]))!
+  }
+}
+
+test "a record is read back, a cut line passed over, and an exchange in flight kept open" {
+  let j = Journal { mode: "resume", path: "", ahead: [], seq: 0, replayed: 0, recorded_exit: none, fault: none, writes: false }
+  let text = "{\"record\":1,\"wasm\":\"sha256:a\"}\n{\"seq\":1,\"begin\":{\"kind\":\"tool\",\"name\":\"t\"}}\n{\"seq\":1,\"end\":{\"ok\":true}}\n{\"seq\":2,\"begin\":{\"kind\":\"http\",\"method\":\"GET\",\"url\":\"u\"}}\n{\"seq\":2,\"en"
+  let loaded = load(j, text, some(value.string("sha256:a")))!
+  assert_eq(list.len(loaded.ahead), 2)
+  assert_eq(loaded.recorded_exit, none)
+  assert(result.is_err(load(j, text, some(value.string("sha256:b")))))
+  assert(result.is_err(load(j, "not a record", none)))
+}

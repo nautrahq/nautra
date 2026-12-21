@@ -425,7 +425,10 @@ local effect fn prepare(written_as: grants.RunLine, mode: String, written: List[
   // way to be told one read (Go's, Almide's, a shell).
   let env_pairs = (held_env(target.config, line.grants, secrets)! |> list.filter(((name, _)) => dir == "" or name != "PWD"))
     + (if dir == "" then [] else [("PWD", dir)])
-  let made = value.merge(with_counter(engine.request(target.path, argv, env_pairs, line.grants, secrets, auths))!, value.object([("compiled", value.string(store.compiled_dir()!))]))
+  // A module that imports nautra's own kernel functions is linked to them
+  // by the native engine alone (host.native_only).
+  let kernel_imports = list.any(surface.imports, (name) => string.starts_with(name, "nautra_kernel"))
+  let made = value.merge(with_counter(engine.request(target.path, argv, env_pairs, line.grants, secrets, auths))!, value.object([("compiled", value.string(store.compiled_dir()!)), ("kernel_imports", value.bool(kernel_imports))]))
   // A replay sends nothing, so it authenticates nothing.
   let request = if list.is_empty(auths) or mode == "replay" then made else answering(made)!
   if mode == "" then request else {

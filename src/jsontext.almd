@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// JSON written the way nautra's records have always been written: on one
+// line, every object's keys in byte order, and a string escaped only where
+// JSON requires it (`"`, `\` and the control characters, with the short
+// forms \b \f \n \r \t). An audit record, a line of a run's record and a
+// tool's answer are written with this, so a file written before the engine
+// moved into Almide and one written after read the same, byte for byte.
+
+import json
+
+let HEX = "0123456789abcdef"
+
+local fn control(code: Int) -> String = match code {
+  8 => "\\b",
+  9 => "\\t",
+  10 => "\\n",
+  12 => "\\f",
+  13 => "\\r",
+  _ => "\\u00${string.get(HEX, code / 16) ?? "0"}${string.get(HEX, code % 16) ?? "0"}",
+}
+
+// `s` as a JSON string, quotes included.
+fn quoted(s: String) -> String = {
+  var out = string.replace(string.replace(s, "\\", "\\\\"), "\"", "\\\"")
+  for code in list.range(0, 32) {
+    let c = string.from_codepoint(code) ?? ""
+    if string.contains(out, c) then {
+      out = string.replace(out, c, control(code))
+    }
+  }
+  "\"${out}\""
+}
+
+// `v` as one line of JSON, its objects' keys sorted.
+fn text(v: Value) -> String = match value.as_object(v) {
+  ok(pairs) => {
+    let fields = pairs
+      |> list.sort_by((p) => p.0)
+      |> list.map((p) => "${quoted(p.0)}:${text(p.1)}")
+    "{${list.join(fields, ",")}}"
+  },
+  err(_) => match value.as_array(v) {
+    ok(items) => "[${items |> list.map(text) |> list.join(",")}]",
+    err(_) => match value.as_string(v) {
+      ok(s) => quoted(s),
+      err(_) => json.stringify(v),
+    },
+  },
+}
+
+test "keys are sorted and strings escaped as serde_json escapes them" {
+  let v = value.object([
+    ("zeta", value.int(1)),
+    ("alpha", value.string("a\"b\\c\u{1}\u{8}\u{c}\n\r\t\u{1f}é/")),
+    ("mid", value.array([value.null(), value.bool(true), value.object([("b", value.int(2)), ("a", value.int(-3))])])),
+  ])
+  assert_eq(text(v), "{\"alpha\":\"a\\\"b\\\\c\\u0001\\b\\f\\n\\r\\t\\u001fé/\",\"mid\":[null,true,{\"a\":-3,\"b\":2}],\"zeta\":1}")
+  assert_eq(text(value.object([])), "{}")
+  assert_eq(text(value.array([])), "[]")
+}
