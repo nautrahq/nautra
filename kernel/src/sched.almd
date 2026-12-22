@@ -13,6 +13,7 @@ import self.pool
 import self.procfs
 import self.socks
 import self.state
+import self.translate
 import self.user
 import self.vfs
 import datetime
