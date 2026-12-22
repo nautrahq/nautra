@@ -233,11 +233,21 @@ effect fn publish_component(request: Value) -> (Int, String) = {
     ok((address, port)) => {
       let free: Result[Unit, String] = can_listen(address, port, listen)
       let made: Result[wasmhost.Handler, String] = if result.is_err(free) then err(result.to_err_option(free) ?? "") else host.handler_of(request)
-      match made {
+      let open = not host.is_closed(request)
+      // The policy is read here once, and what it refuses of a granted
+      // name's addresses written in the audit; each worker reads it again
+      // for itself (`served`). A grant that cannot be read stops the
+      // service from starting.
+      let ruled: Result[Unit, String] = if result.is_err(made) or not open then ok(()) else match host.served_policy(request, true) {
+        ok(_) => ok(()),
+        err(why) => err(why),
+      }
+      let started: Result[wasmhost.Handler, String] = if result.is_err(ruled) then err(result.to_err_option(ruled) ?? "") else made
+      match started {
         err(why) => (host.EXIT_REFUSED, why),
         ok(h) => {
           wasmhost.name_handler(h, HANDLER)!
-          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: not host.is_closed(request) }
+          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: open }
           kv.set(SERVICE, "door", json.stringify(door_value(d)))!
           kv.set(SERVICE, "request", json.stringify(request))!
           eprintln("nautra: serving on http://${listen}")
@@ -354,7 +364,10 @@ effect fn served() -> HttpHandler = {
   let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
   if d.kind == COMPONENT then {
     let h = wasmhost.handler_named(HANDLER)!
-    (req) => handed(d, each, h, req)
+    // A component's policy is read here too, once for the worker (a closed
+    // service has none).
+    let policy: Result[host.ServedPolicy, String] = if d.open then host.served_policy(each, false) else err("")
+    (req) => handed(d, policy, h, req)
   } else if d.kind == TOOLS then (req) => answer_tools(d, each, req)
   else {
     let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
@@ -367,7 +380,7 @@ effect fn served() -> HttpHandler = {
 /// One request handed to the served component. Anyone who reaches the
 /// address may call, as `-p` has always meant. The request's URL is `http`
 /// and the authority its `Host` header names, or the address served on.
-effect fn handed(d: Door, each: Value, h: wasmhost.Handler?, req: HttpRequest) -> HttpResponse = match h {
+effect fn handed(d: Door, policy: Result[host.ServedPolicy, String], h: wasmhost.Handler?, req: HttpRequest) -> HttpResponse = match h {
   none => failed_request("the service has no handler"),
   some(handler) => {
     let asked = wasmhost.HandlerRequest {
@@ -377,7 +390,10 @@ effect fn handed(d: Door, each: Value, h: wasmhost.Handler?, req: HttpRequest) -
       body: http.body_bytes(req),
       authority: http.header(req, "host") ?? d.listen,
     }
-    let handed_in: Result[wasmhost.GuestHandled, String] = if d.open then host.handled(each, handler, asked) else host.handled_closed(handler, asked)
+    let handed_in: Result[wasmhost.GuestHandled, String] = if not d.open then host.handled_closed(handler, asked) else match policy {
+      ok(p) => host.handled(p, handler, asked),
+      err(why) => err(why),
+    }
     match handed_in {
       err(why) => failed_request(why),
       ok(Responded(served)) => response_of(served.response),
@@ -405,13 +421,20 @@ local fn failed_request(why: String) -> HttpResponse = {
 // `http.with_headers(response.status, http.typed(kind ?? …, response.body),
 // headers)`, and with #5604 every repeated header is sent as it is.
 local fn response_of(response: wasmhost.GuestResponse) -> HttpResponse = {
-  let kind = list.find(response.headers, ((name, _)) => string.to_lower(name) == "content-type") |> option.map(((_, written)) => written)
-  let headers = response.headers |> list.filter(((name, written)) => {
-    let lower = string.to_lower(name)
-    lower != "content-type" and not list.contains(CONNECTION_HEADERS, lower) and is_token(lower) and is_header_text(written)
-  })
-  // A response that names no type is bytes, which no browser runs or renders.
-  typed(response.status, some(kind ?? "application/octet-stream"), response.body, headers)
+  // The headers come from wasmtime's own types, already a token and a value
+  // each, and wasmhost hands their names in lowercase: they are read once,
+  // and not checked again.
+  var kind = "application/octet-stream"
+  var headers: List[(String, String)] = []
+  for (name, written) in response.headers {
+    if name == "content-type" then { kind = written }
+    else if not list.contains(CONNECTION_HEADERS, name) then { headers = headers + [(name, written)] }
+  }
+  // A response that names no type is bytes, which no browser runs or
+  // renders. Text, the type a component most often answers with, is sent
+  // as it is, with no copy.
+  if kind == "text/plain; charset=utf-8" then http.with_headers(response.status, http.typed("text/plain; charset=utf-8", response.body), headers)
+  else typed(response.status, some(kind), response.body, headers)
 }
 
 // ── Published tools (`[mcp]`) ───────────────────────────────────────────
@@ -586,12 +609,11 @@ local fn cgi_reply(out: Bytes) -> HttpResponse = match head_end(out) {
 // those a body may state, and any other is sent as bytes, which no browser
 // runs or renders. With no type, a body is text.
 local fn typed(code: Int, kind: String?, body: Bytes, headers: List[(String, String)]) -> HttpResponse = {
-  let text = bytes.to_string_lossy(body)
   match string.to_lower(string.replace(kind ?? "text/plain; charset=utf-8", " ", "")) {
-    "text/plain;charset=utf-8" => http.with_headers(code, text, headers),
+    "text/plain;charset=utf-8" => http.with_headers(code, bytes.to_string_lossy(body), headers),
     "text/plain" => http.with_headers(code, http.typed("text/plain", body), headers),
-    "text/html" => http.with_headers(code, html.raw(text), headers),
-    "text/html;charset=utf-8" => http.with_headers(code, html.raw(text), headers),
+    "text/html" => http.with_headers(code, html.raw(bytes.to_string_lossy(body)), headers),
+    "text/html;charset=utf-8" => http.with_headers(code, html.raw(bytes.to_string_lossy(body)), headers),
     "application/json" => http.with_headers(code, http.typed("application/json", body), headers),
     "application/json;charset=utf-8" => http.with_headers(code, http.typed("application/json; charset=utf-8", body), headers),
     "text/csv" => http.with_headers(code, http.typed("text/csv", body), headers),

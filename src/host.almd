@@ -1732,14 +1732,29 @@ effect fn handled_closed(h: wasmhost.Handler, asked: wasmhost.HandlerRequest) ->
   ended
 }
 
-/// One request to a served component's handler, its network decided by the
-/// request's grants as a run's is, one socket, name lookup and outgoing
-/// request at a time; its tools are the service's, their calls counted for
-/// the whole service. err when the request could not be handed in.
-effect fn handled(request: Value, h: wasmhost.Handler, asked: wasmhost.HandlerRequest) -> wasmhost.GuestHandled = {
+/// What a served component's requests are decided by: its network, read
+/// from the request's grants with each granted name resolved, and its tools.
+/// A service's server reads it once for each of its workers, as the native
+/// server read it once for each instance; nothing in it changes while the
+/// service runs but what a granted name resolves to. `recorded`: the
+/// addresses a name resolved to that the grants refuse are written in the
+/// audit; the service does so once, when it starts, and its workers do not.
+type ServedPolicy = { network: Network, tools: Tools? }
+
+effect fn served_policy(request: Value, recorded: Bool) -> ServedPolicy = {
   let a = audit_of(request)!
   let tools = tools_of(request)!
-  let n = network_of(request, a)!
+  let n = network_of(request, if recorded then a else { ...a, path: "" })!
+  ServedPolicy { network: { ...n, audit: a }, tools: tools }
+}
+
+/// One request to a served component's handler, its network decided by the
+/// service's policy as a run's is, one socket, name lookup and outgoing
+/// request at a time; its tools are the service's, their calls counted for
+/// the whole service. err when the request could not be handed in.
+effect fn handled(p: ServedPolicy, h: wasmhost.Handler, asked: wasmhost.HandlerRequest) -> wasmhost.GuestHandled = {
+  let n = p.network
+  let tools = p.tools
   var st = State { journal: none, left: -1, used: [], pending: [], basic: [], shared: SERVICE_CALLS }
   let s = wasmhost.handle_stepped(h, asked, asks_sockets(n), asks_lookups(n))!
   var next = wasmhost.step_handler(s, none)!
@@ -1835,4 +1850,27 @@ test "a published port is placed in the family of the socket" {
   assert(not listens_at((V4(0, 0, 0, 0), 80), V6([0, 0, 0, 0, 0, 0, 0, 1]), 80))
   assert_eq(socket_address("[::1]:8080"), some((V6([0, 0, 0, 0, 0, 0, 0, 1]), 8080)))
   assert_eq(with_port(V6([0, 0, 0, 0, 0, 0, 0, 1]), 80), "[::1]:80")
+}
+
+test "a served component's policy is read once, and what it refuses of a name is written in the audit only when asked" {
+  let dir = fs.create_temp_dir("nautra-policy-")!
+  let file = "${dir}/audit.jsonl"
+  let request = value.object([
+    ("audit", value.string(file)),
+    ("net", value.object([
+      ("mode", value.string("list")),
+      ("allow", value.array([value.object([("host", value.string("localhost")), ("port", value.int(80))])])),
+      ("refused", value.array([value.string("127.0.0.0/8"), value.string("::1/128")])),
+    ])),
+  ])
+  let quiet = served_policy(request, false)!
+  // A worker's policy writes nothing, and still records what its requests do.
+  assert_eq(fs.read_text(file)!, "")
+  assert_eq(quiet.network.audit.path, file)
+  assert_eq(quiet.network.rules, [])
+  assert_eq(quiet.tools, none)
+  let _ = served_policy(request, true)!
+  let written = fs.read_text(file)!
+  assert(string.contains(written, "\"kind\":\"lookup\"") and string.contains(written, "\"decision\":\"deny\"") and string.contains(written, "localhost resolves to"))
+  let _ = fs.remove_all(dir)
 }
