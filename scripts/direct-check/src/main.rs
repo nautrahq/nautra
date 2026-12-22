@@ -16,6 +16,11 @@
 //!       compares the two verifiers on runs of up to eight words, drawn from words the
 //!       verifier takes and words it does not.
 //!
+//!   direct-check rewritten
+//!       compares, for every instruction word, the words direct_rewrite.rs puts in its
+//!       place with the ones the C it was written from does (built in when NAUTRA_PROBE
+//!       names the prototype's folder), both ways x30 can be kept.
+//!
 //!   direct-check word HEX...
 //!       shows both for single words.
 
@@ -26,6 +31,8 @@ use std::os::raw::c_char;
 mod arm64;
 #[path = "../../../native/engine/direct_verify.rs"]
 mod verify;
+#[path = "../../../native/engine/direct_rewrite.rs"]
+mod rewrite;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -513,6 +520,82 @@ fn all(from: u64, to: u64) {
     }
 }
 
+#[cfg(probe)]
+extern "C" {
+    fn c_rewrite(word: u32, link: i32, words: *mut u32, count: *mut i32) -> i32;
+}
+
+/// What the C makes of a word, and what the Rust does; none where they agree. Words the
+/// Rust does not know are not the C's to compare: it goes on with them and has the
+/// verifier refuse the block later. Hints are made nothing here, which the C did only
+/// with the ones the verifier refuses.
+#[cfg(probe)]
+fn rewritten_apart(word: u32, link: bool) -> Option<String> {
+    let mut theirs_words = [0u32; 64];
+    let mut count = 0i32;
+    let how = unsafe { c_rewrite(word, link as i32, theirs_words.as_mut_ptr(), &mut count) };
+    let theirs_words = &theirs_words[..count as usize];
+    let mut ours_words = Vec::new();
+    let ours_how = rewrite::rewrite(word, link, &mut ours_words);
+    let show = |words: &[u32]| words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ");
+    let same = if word & 0xffff_f01f == 0xd503_201f {
+        ours_words == [0xd503_201f]
+    } else {
+        match ours_how {
+            rewrite::Rewritten::Unknown => how == 2 || theirs(word).known == 0,
+            rewrite::Rewritten::Same => how == 0 && ours_words == theirs_words,
+            rewrite::Rewritten::Other => how == 1 && ours_words == theirs_words,
+            rewrite::Rewritten::Failed(_) => how == 3,
+        }
+    };
+    (!same).then(|| format!("{word:08x} {} (x30 kept: {link}): ours {ours_how:?} [{}], theirs {how} [{}]", text(word), show(&ours_words), show(theirs_words)))
+}
+
+#[cfg(probe)]
+fn rewritten_part(from: u64, to: u64) {
+    let (mut differ, mut shown) = (0u64, 0);
+    for word in from..to {
+        for link in [false, true] {
+            if let Some(apart) = rewritten_apart(word as u32, link) {
+                differ += 1;
+                if shown < 40 {
+                    shown += 1;
+                    println!("  {apart}");
+                }
+            }
+        }
+    }
+    println!("differ {differ}");
+}
+
+/// The C keeps what it makes in one place, so each part of the words is another process.
+#[cfg(probe)]
+fn rewritten(from: u64, to: u64) {
+    let parts = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    let piece = (to - from).div_ceil(parts);
+    let me = std::env::current_exe().expect("this program");
+    let running: Vec<_> = (0..parts)
+        .map(|p| {
+            let (lo, hi) = (from + p * piece, (from + (p + 1) * piece).min(to));
+            std::process::Command::new(&me).args(["rewritten-part", &format!("{lo:x}"), &format!("{hi:x}")]).stdout(std::process::Stdio::piped()).spawn().expect("a part")
+        })
+        .collect();
+    let (mut total, mut lines) = (0u64, Vec::new());
+    for child in running {
+        let out = child.wait_with_output().expect("a part's answer");
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            match line.strip_prefix("differ ") {
+                Some(count) => total += count.parse::<u64>().expect("a count"),
+                None => lines.push(line.to_string()),
+            }
+        }
+    }
+    println!("{} words from {from:#x} to {to:#x}, each with x30 kept both ways: {total} differ", to - from);
+    for line in lines.iter().take(60) {
+        println!("{line}");
+    }
+}
+
 /// A number after another, the same every time (xorshift).
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -584,6 +667,11 @@ fn main() {
         Some("all") => {
             let number = |n: usize, or: u64| args.get(n).map_or(or, |s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("a number in hex"));
             all(number(2, 0), number(3, 1 << 32));
+        }
+        #[cfg(probe)]
+        Some("rewritten") | Some("rewritten-part") => {
+            let number = |n: usize, or: u64| args.get(n).map_or(or, |s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("a number in hex"));
+            if args[1] == "rewritten" { rewritten(number(2, 0), number(3, 1 << 32)) } else { rewritten_part(number(2, 0), number(3, 1 << 32)) }
         }
         Some("runs") => runs(args.get(2).map_or(20_000_000, |s| s.parse().expect("a number"))),
         Some("word") => {
