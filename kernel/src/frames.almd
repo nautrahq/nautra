@@ -66,29 +66,31 @@ fn can(n: Int) -> Bool = FREE + (most() - NEXT) / size() >= n
 
 // A longer block: 16 MiB first. Where a space is allowed 512 MiB or less, as
 // in a browser, it is then doubled each time. Where more, all of most() is
-// taken the second time: a block that grows by copies needs the old and the
-// new at once, and the kernel's memory is 4 GiB in all. Bytes never touched
-// hold no memory. The old block is given back, and the host is told where
-// the new one is.
+// taken the second time. Bytes never touched hold no memory. The block grows
+// where it is when it can, and else moves; the host is told where it is now.
 fn widened() -> Bool = {
   let have = bytes.len(FRAMES)
   let next = if have == 0 then 16777216 else if GENTLE then have * 2 else most()
   let wide_to = int.min(next, most())
   if wide_to < have + size() then false
-  else {
-    var wide = bytes.buf(wide_to)
-    var k = 0
-    while k < have {
-      let piece = int.min(1048576, have - k)
-      bytes.copy_from(wide, FRAMES, k, k, piece)
-      pool.cleared(FRAMES, k, k + piece)
-      k = k + piece
-    }
-    bytes.swap(FRAMES, wide)
+  else if bytes.try_grow(FRAMES, wide_to - have) then {
     let _ = host_placed(FRAMES)
     true
   }
+  else false
 }
+
+// The frames from lo up to hi become zeros: given back to the host when it
+// can take them, and written with zeros when it cannot (the native kernel).
+fn emptied(lo: Int, hi: Int) -> Unit =
+  if lo < hi and pool.host_vacate(FRAMES, lo, hi) != 1 then {
+    var k = lo
+    while k < hi {
+      let piece = int.min(size(), hi - k)
+      bytes.copy_from(FRAMES, ZEROS, k, 0, piece)
+      k = k + piece
+    }
+  }
 
 // A frame, or 0 when there is room for no more: a spare one while there is
 // any, the lowest of the run given back last. It is zeros, unless whoever
@@ -154,7 +156,7 @@ fn spare(lo: Int, hi: Int, holds: Bool) -> Unit = {
 fn given_run(lo: Int, hi: Int) -> Unit =
   if KEPT + (hi - lo) <= KEEP then spare(lo, hi, true)
   else {
-    pool.cleared(FRAMES, lo, hi)
+    emptied(lo, hi)
     spare(lo, hi, false)
   }
 
