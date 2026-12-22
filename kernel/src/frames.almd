@@ -98,6 +98,21 @@ fn given(f: Int) -> Unit = {
   HELD = HELD - 1
 }
 
+// Frames that lie one after another, from lo up to hi, are given back
+// together: the host is asked once for all of them, where given() would ask
+// for each. The lowest is left to be taken first.
+fn given_run(lo: Int, hi: Int) -> Unit = {
+  pool.cleared(FRAMES, lo, hi)
+  var f = hi - size()
+  while f >= lo {
+    bytes.put_int(FRAMES, f, SPARE, I64Le)
+    SPARE = f
+    FREE = FREE + 1
+    HELD = HELD - 1
+    f = f - size()
+  }
+}
+
 // The frame at to becomes a copy of the one at from.
 fn copy(from: Int, to: Int) -> Unit = bytes.copy_within(FRAMES, from, from + size(), to)
 
@@ -137,4 +152,28 @@ fn blank(at: Int, n: Int) -> Bool = {
     k = k + 8
   }
   k >= n
+}
+
+test "frames given back as a run are zeros again and are taken lowest first" {
+  let a = taken()
+  let b = taken()
+  let c = taken()
+  assert(a > 0 and b == a + size() and c == b + size())
+  set_i64(a + 8, 7)
+  set_i64(b + 4096, 8)
+  set_i64(c + size() - 8, 9)
+  let free = FREE
+  let held = HELD
+  given_run(a, c + size())
+  assert_eq(FREE, free + 3)
+  assert_eq(HELD, held - 3)
+  assert_eq(taken(), a)
+  assert(blank(a, size()))
+  assert_eq(taken(), b)
+  assert(blank(b, size()))
+  assert_eq(taken(), c)
+  assert(blank(c, size()))
+  given(c)
+  given(b)
+  given(a)
 }

@@ -332,11 +332,22 @@ fn given_back(mut m: Buf) -> Unit =
   if bytes.len(m) > 0 then {
     let n = word(m, next_at())
     var at = first()
+    var lo = 0
+    var hi = 0
     while at < n {
       let f = word(m, at)
-      if f > 0 then frames.given(f)
+      if f > 0 then {
+        if hi > lo and f == hi then hi = hi + frames.size()
+        else if hi > lo and f + frames.size() == lo then lo = f
+        else {
+          if hi > lo then frames.given_run(lo, hi)
+          lo = f
+          hi = f + frames.size()
+        }
+      }
       at = at + 8
     }
+    if hi > lo then frames.given_run(lo, hi)
     pool.cleared(m, 0, n)
     var out = bytes.new_buf()
     bytes.swap(m, out)
