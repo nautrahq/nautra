@@ -45,6 +45,8 @@ static bool in_text(uint32_t g) { return !(g & 3) && g >= GUEST_LO && g < GUEST_
 static uint32_t *origin, *lent_at;
 #define NOTE_ORIGIN(word, g) (origin[word] = (g) | (uint32_t)mode)
 #define NOTE_LENT(word, which) (lent_at[word] = (which))
+#define NOTE_WAY_OUT(word, from) (origin[word] = (from), lent_at[word] = 0)
+#define NOTE_NOTHING(word) (origin[word] = 0, lent_at[word] = 0)
 static void writable(void);
 static void executable(void);
 static void patched(uint32_t word);
@@ -92,7 +94,7 @@ struct ncpu {
     uint32_t left_pc;
     int signal_kind, signal_mode;
     uint32_t signal_pc, signal_lent;
-    uint64_t signal_address;
+    uint64_t signal_address, stopped_at;
 };
 
 // The address space that is being translated for or run. One at a time.
@@ -191,6 +193,7 @@ static uint64_t signalled(struct ctx *c) {
     }
     // An instruction could not finish. What its block was lent goes back, and the
     // instruction is someone else's to run from the start.
+    cpu->stopped_at = cpu->signal_address;
     if (cpu->signal_lent) {
         struct lending *l = &cpu->lendings[cpu->signal_lent - 1];
         for (int i = 0; i < l->n; i++) {
@@ -199,6 +202,37 @@ static uint64_t signalled(struct ctx *c) {
         }
     }
     return leaves(c, TO_ELSEWHERE, cpu->signal_pc, cpu->signal_mode);
+}
+
+// An instruction that cannot finish has, on its way there, moved the stack pointer or
+// saved below it the registers it borrowed. The words of its translation that ran say
+// which, and all of it is put back: the guest's registers are then what they were before
+// the instruction, which is someone else's to run from its start.
+static void undone(struct ncpu *cpu, ucontext_t *uc, uint32_t from, uint32_t to) {
+    int64_t moved = 0, slot[32];
+    bool saved[32] = {false};
+    for (uint32_t i = from; i < to; i++) {
+        uint32_t w = cpu->cache_rw[i];
+        if ((w >> 5 & 31) != 31) continue;
+        int t = w & 31, t2 = w >> 10 & 31;
+        int64_t pair = (int64_t)(((int32_t)(w >> 15 & 0x7f) ^ 0x40) - 0x40) * 8;
+        int64_t one = ((int32_t)(w >> 12 & 0x1ff) ^ 0x100) - 0x100;
+        uint32_t two = w & 0xffc00000u, single = w & 0xffe00c00u;
+        if (two == 0xa9800000u) { moved += pair; saved[t] = saved[t2] = true; slot[t] = moved; slot[t2] = moved + 8; }
+        else if (two == 0xa9000000u) { saved[t] = saved[t2] = true; slot[t] = moved + pair; slot[t2] = moved + pair + 8; }
+        else if (single == 0xf8000c00u) { moved += one; saved[t] = true; slot[t] = moved; }
+        else if (two == 0xf9000000u) { saved[t] = true; slot[t] = moved + (int64_t)(w >> 10 & 0xfff) * 8; }
+        else if (two == 0xa8c00000u) { saved[t] = saved[t2] = false; moved += pair; }
+        else if (two == 0xa9400000u) saved[t] = saved[t2] = false;
+        else if (single == 0xf8400400u) { saved[t] = false; moved += one; }
+        else if (two == 0xf9400000u) saved[t] = false;
+    }
+    uint64_t was = uc->uc_mcontext.sp - (uint64_t)moved;
+    for (int r = 0; r < 31; r++) {
+        uint64_t at = was + (uint64_t)slot[r];
+        if (saved[r] && at >= cpu->base + GUEST_LO && at - cpu->base <= GUEST_HI - 8) uc->uc_mcontext.regs[r] = *(uint64_t *)at;
+    }
+    uc->uc_mcontext.sp = was;
 }
 
 static struct sigaction before_us[32];
@@ -217,7 +251,8 @@ static void on_signal(int sig, siginfo_t *info, void *uc_) {
             cpu->signal_pc = cpu->origin[back] & ~3u;
             cpu->signal_mode = cpu->origin[back] & 1;
             cpu->signal_lent = cpu->lent_at[back];
-            cpu->signal_address = address;
+            cpu->signal_address = sig == SIGSEGV || sig == SIGBUS ? address : 0;
+            undone(cpu, uc, back, word);
         } else {
             cpu->signal_kind = RAN_TO_AN_ADDRESS;
             cpu->signal_pc = (uint32_t)in;
@@ -238,9 +273,13 @@ static bool handlers_set;
 static __thread bool stack_set;
 static void ready_for_signals(void) {
     if (!stack_set) {
-        // The handler runs on a stack of its own: the guest's may be anything.
-        stack_t ss = {.ss_sp = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), .ss_size = 1 << 20};
-        if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, 0);
+        // The handler runs on a stack of its own: the guest's may be anything. One the
+        // thread already has, as a program that handles its own faults gives it, will do.
+        stack_t has;
+        if (sigaltstack(0, &has) || (has.ss_flags & SS_DISABLE) || has.ss_size < 65536) {
+            stack_t ss = {.ss_sp = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), .ss_size = 1 << 20};
+            if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, 0);
+        }
         stack_set = true;
     }
     if (handlers_set) return;
@@ -334,6 +373,11 @@ void ncpu_code_changed(struct ncpu *cpu, uint32_t guest, uint64_t length) {
     }
 }
 
+int64_t ncpu_stopped_at(struct ncpu *cpu) {
+    uint64_t in = cpu->stopped_at - cpu->base;
+    return cpu->stopped_at && in < (1ull << 32) ? (int64_t)in : -1;
+}
+
 void ncpu_counts(struct ncpu *cpu, uint64_t counts[8]) {
     counts[0] = translated_in; counts[1] = translated_out; counts[2] = cpu->used; counts[3] = misses_direct;
     counts[4] = misses_indirect; counts[5] = data_entries; counts[6] = lendings; counts[7] = cpu->nstubs;
@@ -354,6 +398,7 @@ int64_t ncpu_run(struct ncpu *cpu, uint64_t *r, int64_t budget) {
     taken_up(cpu);
     struct ctx *c = &cpu->ctx;
     uint64_t pc = r[NCPU_PC];
+    cpu->stopped_at = 0;
     if (pc >> 32) return 0;
     // The way it was left at this place, if x30's value was in memory then.
     uint32_t key = ((uint32_t)pc >> 2) & 4095;

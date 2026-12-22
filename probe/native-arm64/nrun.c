@@ -73,10 +73,34 @@ static uint32_t free_run(uint64_t len) {
     }
     return 0;
 }
+// With RUN_LAZY a page has nothing behind it until the guest was stopped at it once, as
+// under a kernel that gives a page its memory when it is first touched: every first touch
+// then ends a run in the middle of an instruction, which is run again from its start.
+// RUN_LAZY=N with N of 4 or more keeps only the last N such pages: the one seen longest
+// ago leaves the sandbox again, so that runs end at instructions of every kind.
+static bool lazy;
+static uint64_t lazy_stops;
+static uint8_t seen_bits[1 << 11];
+static bool seen(uint64_t g) { return seen_bits[g >> 19] >> (g >> 16 & 7) & 1; }
+static uint32_t lately[4096];
+static int lately_most, lately_n;
+static void see(uint64_t g) {
+    uint32_t page = (uint32_t)g & ~0xffffu;
+    seen_bits[page >> 19] |= (uint8_t)(1 << (page >> 16 & 7));
+    if (lately_most < 4) return;
+    int at = lately_n++ % lately_most;
+    if (lately_n > lately_most) {
+        uint32_t old = lately[at];
+        seen_bits[old >> 19] &= (uint8_t)~(1 << (old >> 16 & 7));
+        ncpu_pages_changed(cpu, old, 65536);
+    }
+    lately[at] = page;
+}
 // Where a 64 KiB page of the guest's is in the memory file: at its own address, when any of it is taken.
 static int where(void *arg, uint32_t page, uint64_t *offset) {
     (void)arg;
     if (page >= GUEST_HI || !any(page, 65536)) return 0;
+    if (lazy && !seen(page)) return 0;
     *offset = page;
     return 1;
 }
@@ -160,6 +184,7 @@ static void ended(int code) {
         fprintf(stderr, "[nrun] %.1f ms in all; translated %llu guest instructions into %llu, %llu words of cache; asked the runtime %llu times for a branch's target, %llu times for a jump through a register; the form that keeps x30 in memory entered at %llu places; registers lent in %llu blocks; %llu system calls; entered %llu times\n",
                 (now() - began) * 1e3, (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3], (unsigned long long)n[4],
                 (unsigned long long)n[5], (unsigned long long)n[6], (unsigned long long)calls_made, (unsigned long long)entered);
+        if (lazy) fprintf(stderr, "[nrun] stopped %llu times at a page first touched\n", (unsigned long long)lazy_stops);
     }
     exit(code);
 }
@@ -323,6 +348,9 @@ int main(int argc, char **argv) {
     began = now();
     trace = getenv("RUN_TRACE") != 0;
     stats = getenv("RUN_STATS") != 0;
+    lazy = getenv("RUN_LAZY") != 0;
+    lately_most = lazy ? atoi(getenv("RUN_LAZY")) : 0;
+    if (lately_most > 4096) lately_most = 4096;
     memory_fd = memfd_create("guest", 0);
     if (memory_fd < 0 || ftruncate(memory_fd, GUEST_HI)) { perror("nrun: the guest's memory"); return 2; }
     memory = mmap(NULL, GUEST_HI, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, memory_fd, 0);
@@ -373,8 +401,15 @@ int main(int argc, char **argv) {
             regs[NCPU_STOP] = 0;
             system_call(regs);
         } else if (!ran) {
-            // Nothing here runs an instruction any other way.
             uint64_t pc = regs[NCPU_PC];
+            int64_t stopped = ncpu_stopped_at(cpu);
+            uint64_t want = stopped >= 0 ? (uint64_t)stopped : pc;
+            if (lazy && want < GUEST_HI && any(want & ~0xffffull, 65536) && !seen(want)) {
+                see(want);
+                lazy_stops++;
+                continue;
+            }
+            // Nothing here runs an instruction any other way.
             fprintf(stderr, "nrun: the guest cannot go on at %#llx", (unsigned long long)pc);
             if (pc < GUEST_HI - 4 && any(pc & ~4095ull, 4096)) fprintf(stderr, " (the instruction is %08x)", *(uint32_t *)(memory + pc));
             fprintf(stderr, "; x0 %#llx x1 %#llx x2 %#llx sp %#llx x30 %#llx\n", (unsigned long long)regs[0], (unsigned long long)regs[1], (unsigned long long)regs[2], (unsigned long long)regs[31], (unsigned long long)regs[30]);

@@ -6,7 +6,6 @@
 #   sudo rcheck.py ROOT COMMAND-PREFIX      e.g. sudo rcheck.py ~/root-py /nrun
 import subprocess, sys
 
-root, prefix = sys.argv[1], sys.argv[2:]
 py = "/usr/local/bin/python3"
 bb = "/bin/busybox"
 works = [
@@ -49,16 +48,24 @@ works = [
     [py, "-c", "import sys; sys.exit(3)"],
     [py, "-c", "import os; os.write(2, b'to stderr\\n'); raise SystemExit('bye')"],
 ]
-bad = 0
-for cmd in works:
-    native = subprocess.run(["chroot", root] + cmd, capture_output=True, timeout=300)
-    under = subprocess.run(["chroot", root] + prefix + cmd, capture_output=True, timeout=300)
-    same = (native.returncode, native.stdout, native.stderr) == (under.returncode, under.stdout, under.stderr)
-    label = " ".join(cmd)[:90].replace("\n", "\\n")
-    print(("ok   " if same else "DIFF ") + label, flush=True)
-    if not same:
-        bad += 1
-        print(f"     the processor: exit {native.returncode}, {native.stdout[-200:]!r} {native.stderr[-200:]!r}")
-        print(f"     translated:    exit {under.returncode}, {under.stdout[-200:]!r} {under.stderr[-300:]!r}")
-print(f"{len(works) - bad} of {len(works)} agree")
-sys.exit(1 if bad else 0)
+
+
+def main():
+    root, prefix = sys.argv[1], sys.argv[2:]
+    bad = 0
+    for cmd in works:
+        native = subprocess.run(["chroot", root] + cmd, capture_output=True, timeout=300)
+        under = subprocess.run(["chroot", root] + prefix + cmd, capture_output=True, timeout=300)
+        same = (native.returncode, native.stdout, native.stderr) == (under.returncode, under.stdout, under.stderr)
+        label = " ".join(cmd)[:90].replace("\n", "\\n")
+        print(("ok   " if same else "DIFF ") + label, flush=True)
+        if not same:
+            bad += 1
+            print(f"     the processor: exit {native.returncode}, {native.stdout[-200:]!r} {native.stderr[-200:]!r}")
+            print(f"     translated:    exit {under.returncode}, {under.stdout[-200:]!r} {under.stderr[-300:]!r}")
+    print(f"{len(works) - bad} of {len(works)} agree")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

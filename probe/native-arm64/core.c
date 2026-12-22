@@ -48,6 +48,15 @@ enum { BLOCK_AT = 0x800000, STACK_AT = 0x1000000, STACK_SIZE = 0x800000, HEAP_AT
 #ifndef NOTE_LENT
 #define NOTE_LENT(word, which)
 #endif
+// A way out begins at this word of the cache, and the guest is at `from` when it is taken
+// (its low bit says x30's value is in memory). Nothing is lent there.
+#ifndef NOTE_WAY_OUT
+#define NOTE_WAY_OUT(word, from)
+#endif
+// Nothing is known about this word of the cache any more.
+#ifndef NOTE_NOTHING
+#define NOTE_NOTHING(word)
+#endif
 
 static uint64_t base;
 static uint32_t *cache;
@@ -104,7 +113,9 @@ static void E(uint32_t w) {
 // told to run the instruction at the target some other way.
 enum { TO_ADDRESS, TO_REGISTER, TO_SYSTEM, TO_HOST, TO_ELSEWHERE };
 static bool unreadable, block_refused;
-struct stub { uint8_t kind, reg, call, mode; uint32_t target, site, own, cont; };
+// from: where the guest is when the way out is taken, with x30's way in the low bit, when
+// that is not its target (a jump through a register is at the jump itself).
+struct stub { uint8_t kind, reg, call, mode; uint32_t target, site, own, cont, from; };
 static struct stub *stubs;
 static uint32_t nstubs, *stub_at;
 
@@ -114,6 +125,9 @@ static uint32_t nstubs, *stub_at;
 static uint32_t stub(int entry, struct stub s) {
     uint32_t own = used;
     if (nstubs >= STUBS_MOST) { fprintf(stderr, "no room for another way out of translated code\n"); exit(2); }
+    // The first of its words saves x30 below the guest's stack pointer, which may be
+    // nowhere: what the guest was about to do is then someone else's to run.
+    NOTE_WAY_OUT(own, s.from ? s.from : (s.kind == TO_SYSTEM ? s.target - 4 : s.target) | s.mode);
     E(0xf81f0ffeu);
     E(0xf9400000u | (uint32_t)entry << 10 | BASE << 5 | LR);
     E(0xd63f03c0u);
@@ -479,7 +493,7 @@ static uint32_t translate_some(uint32_t g, int mode) {
             if (call) E(0x14000005u);
             E(pop1(s));
 #endif
-            stub(1, (struct stub){.mode = call ? 0 : mode, .kind = TO_REGISTER, .reg = r, .call = call});
+            stub(1, (struct stub){.mode = call ? 0 : mode, .kind = TO_REGISTER, .reg = r, .call = call, .from = g | (uint32_t)mode});
             stubs[nstubs - 1].cont = at(used);
             if (!call) { translated_out += used - before; break; }
             if (mode) { stub(0, (struct stub){.mode = 0, .kind = TO_ADDRESS, .target = g + 4, .site = used}); translated_out += used - before; break; }
@@ -564,7 +578,8 @@ static uint32_t translate_some(uint32_t g, int mode) {
 #ifdef GIVES_UP
         // Taken back whole: its words, its ways out, and what said where its instructions were.
         for (uint32_t a = g0; a <= g; a += 4) if (in_text(a) && *slot(a) >= at(start) && *slot(a) < at(used)) *slot(a) = 0;
-        for (uint32_t k = start; k <= used; k++) stub_at[k] = 0;
+        // Its words are in the cache the guest can jump into, and were refused: they go too.
+        for (uint32_t k = start; k <= used; k++) { stub_at[k] = 0; NOTE_NOTHING(k); cache[k] = UDF; }
         nstubs = stubs_before;
         used = start;
         block_refused = true;

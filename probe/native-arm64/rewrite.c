@@ -409,14 +409,19 @@ static void plain(uint32_t w) {
             if (vec && (w >> 23 & 1)) size = 4;
             int shift = (w >> 12 & 1) ? size : 0;
             bool to_gp = !vec && (w >> 22 & 3) != 0 && !(size == 3 && (w >> 22 & 3) == 2) && rt != 31;
-            // The address is made in the register being loaded, or in the translator's own; only
-            // where that one already stands for something is a register borrowed over the stack.
-            bool own = false;
 #ifdef TMP_REGISTER
-            own = !to_gp && !names(&d, TMP_REGISTER);
+            // The address is made in the translator's own register. Where that one already
+            // stands for something in this instruction, it is made in the register being
+            // loaded if that is the same one, and else in one borrowed over the stack: a
+            // load that cannot finish leaves every register of the guest's as it was.
+            bool own = !names(&d, TMP_REGISTER);
+            int tmp = own ? TMP_REGISTER : to_gp && rt == TMP_REGISTER ? rt : scratch(&d, -1, -1);
+            bool pushed = tmp != TMP_REGISTER;
+#else
+            // The address is made in the register being loaded, or in one borrowed over the stack.
+            int tmp = to_gp ? rt : scratch(&d, -1, -1);
+            bool pushed = !to_gp;
 #endif
-            int tmp = to_gp ? rt : own ? 13 : scratch(&d, -1, -1);
-            bool pushed = !to_gp && !own;
             if (tmp < 0) { why = "no register to borrow"; return; }
             if (pushed) emit(push1(tmp));
             if (rn == 31 && pushed) { emit(add_imm(tmp, 31, 16)); emit(add_ext(tmp, tmp, rm, option, shift)); }

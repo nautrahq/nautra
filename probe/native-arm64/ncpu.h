@@ -31,6 +31,9 @@ void ncpu_close(struct ncpu *cpu);
 // a count of instructions that is an estimate; 0 when it ran nothing: the instruction at
 // pc is the caller's to run, by other means.
 int64_t ncpu_run(struct ncpu *cpu, uint64_t *registers, int64_t budget);
+// The guest's address that an instruction could not read or write when the last run
+// ended at that instruction, or -1 when it ended for another reason.
+int64_t ncpu_stopped_at(struct ncpu *cpu);
 // The guest's pages from `guest` on are no longer where they were, or are gone.
 void ncpu_pages_changed(struct ncpu *cpu, uint32_t guest, uint64_t length);
 // The guest's code from `guest` on may have changed.
