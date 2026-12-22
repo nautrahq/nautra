@@ -10,13 +10,23 @@
 //
 // Every read and write the kernel makes of a frame goes through this module.
 
-import self.pool
-
 @extern(rs, "host", "nk_placed")
 @extern(wasm, "nautra_kernel", "placed")
 fn host_placed(frames: Bytes) -> Int
 
+// The bytes of the frames from from up to to are given back to the host. It is not
+// pool.host_vacate, since the frames may be in a memory of their own.
+@extern(rs, "host", "nk_vacate")
+@extern(wasm, "nautra_kernel", "vacate_frames")
+fn host_vacate(frames: Bytes, from: Int, to: Int) -> Int
+
 var FRAMES: Buf = bytes.buf(0)
+
+// The frames are in a memory of their own, as the host says when it is told
+// where they are: translated code then names that memory in every access.
+var APART: Bool = false
+
+fn apart() -> Bool = APART
 
 var NEXT: Int = 65536
 
@@ -74,7 +84,7 @@ fn widened() -> Bool = {
   let wide_to = int.min(next, most())
   if wide_to < have + size() then false
   else if bytes.try_grow(FRAMES, wide_to - have) then {
-    let _ = host_placed(FRAMES)
+    APART = host_placed(FRAMES) == 2
     true
   }
   else false
@@ -83,7 +93,7 @@ fn widened() -> Bool = {
 // The frames from lo up to hi become zeros: given back to the host when it
 // can take them, and written with zeros when it cannot (the native kernel).
 fn emptied(lo: Int, hi: Int) -> Unit =
-  if lo < hi and pool.host_vacate(FRAMES, lo, hi) != 1 then {
+  if lo < hi and host_vacate(FRAMES, lo, hi) != 1 then {
     var k = lo
     while k < hi {
       let piece = int.min(size(), hi - k)
