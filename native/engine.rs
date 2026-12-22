@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! class: A — wasmtime/WASI host plumbing. Judgment still here: the run request read into network rules and ranges, the listen and UDP notices, refusal and ending wording (steps 5 to 7).
+//! class: A — wasmtime/WASI host plumbing. Judgment still here: the run request read into network rules and ranges, the listen and UDP notices, refusal and ending wording (steps 6a to 7).
 //! The engine: one WebAssembly workload run under exactly the grants it was
 //! given. Everything that decides *what* a run may do lives in Almide; this
 //! file applies a finished request to wasmtime and reports how the run ended.
@@ -61,8 +61,6 @@ mod outbound;
 mod resolve;
 #[path = "engine/sealed.rs"]
 mod sealed;
-#[path = "engine/serve.rs"]
-mod serve;
 #[path = "engine/tools.rs"]
 mod tools;
 #[path = "engine/trees.rs"]
@@ -85,7 +83,6 @@ mod kernel_net;
 mod usage;
 
 pub use init::nt_init;
-pub use serve::nt_serve;
 
 /// A statically linked build (the Linux releases, against musl) allocates
 /// with mimalloc. Compiling a guest is many small allocations from several
@@ -530,10 +527,6 @@ fn accepted(report: Value, tools: Option<Arc<Tools>>) -> Value {
 /// when the run asked for that ceiling. The component model's async ABI is
 /// always on: a core module or a WASI 0.2 component ignores it, and a WASI 0.3
 /// component cannot load without it.
-fn engine_config(limits: &Limits) -> Config {
-    config_for(limits.fuel > 0, limits.timeout_ms > 0, false)
-}
-
 fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
     let mut config = Config::new();
     config.consume_fuel(fuel);

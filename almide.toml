@@ -22,8 +22,8 @@ proc = ["ps", "kill", "."]
 # Stores that last as long as the process (src/reach.almd, src/host.almd,
 # src/serve.almd): what this process has already said once on stderr, how
 # often the test hook has answered for each name, how many requests each
-# `--only` rule has let out, and the `[invoke]` service its server's handler
-# reads for each request.
+# `--only` rule has let out and how many calls a service's tools have made,
+# and the service (`[invoke]`, `-p`, `[mcp]`) its server's handler reads.
 kv = ["nautra-asked", "nautra-invoke", "nautra-only-spent", "nautra-told", "nautra-told-listen", "nautra-told-udp"]
 # Porta's native sandbox, built in: what confines a tool or a check that is a
 # native command. Its native code is the kernel-facing half of nautra's
@@ -38,12 +38,13 @@ allow = ["IO.stderr", "Env.read"]
 env = ["*"]
 
 [dependencies]
-# Almide's wasm host, on wasmtime: a Wasm run that ends, and `[invoke]`
-# (ADR-0006 steps 3 and 4, src/host.almd, src/serve.almd). Its main branch,
-# pinned to a commit by almide.lock, until the tag after v0.2.0: step 4 needs
-# a run stepped by the program (almide/wasmhost#9) and one run per core
-# (almide/wasmhost#10), which v0.2.0 has not
-# (ADR-0006 §6: a step merges on a tagged wasmhost).
+# Almide's wasm host, on wasmtime: a Wasm run that ends, `[invoke]`, and a
+# component served with -p (ADR-0006 steps 3 to 5, src/host.almd,
+# src/serve.almd). Its main branch, pinned to a commit by almide.lock, until
+# the tag after v0.2.0: step 4 needs a run stepped by the program
+# (almide/wasmhost#9) and one run per core (almide/wasmhost#10), and step 5
+# a served request stepped by the program (almide/wasmhost#12), which v0.2.0
+# has not (ADR-0006 §6: a step merges on a tagged wasmhost).
 wasmhost = { git = "https://github.com/almide/wasmhost", branch = "main" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
@@ -74,8 +75,8 @@ net = ["*"]
 [trust]
 owners = ["github.com/o6lvl4", "github.com/aid-on"]
 
-# The only native code besides wasmhost's is the engine of a run that serves
-# and of a Linux image's run: wasmtime, and the parser it needs
+# The only native code besides wasmhost's is the engine of a Linux image's
+# run and of the tools it calls: wasmtime, and the parser it needs
 # (the wasm binary format, for `inspect`). mimalloc is the allocator of a
 # statically linked build and of no other (native/engine.rs).
 # rustls, tokio-rustls and webpki-roots are the TLS wasmtime-wasi-http already

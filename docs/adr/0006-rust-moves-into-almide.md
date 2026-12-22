@@ -52,9 +52,9 @@ main class, with the judgment still in it and the step (§6) that takes it out.
 
 | File | Lines | Class | Judgment still in it, and where it goes | Step |
 |---|---|---|---|---|
-| `engine.rs` | 1,038 | A | `NetRule`, `Range`, `net_rules`, `open_network`, the listen and UDP notices: `src/reach.almd` and the `socket` policy; refusal and ending wording: `src/host.almd`. `nt_run` itself goes at 6a; the kernel's externs stay | 5, 6a, 7 |
+| `engine.rs` | 1,038 | A | `NetRule`, `Range`, `net_rules`, `open_network`, the listen and UDP notices: `src/reach.almd` and the `socket` policy; refusal and ending wording: `src/host.almd`. `nt_run` itself goes at 6a; the kernel's externs stay | 6a, 6b, 7 |
 | `compiled.rs` | 304 | A | one error's wording | 7 |
-| `ports.rs` | 254 | A | none; replaced by wasmhost's `BindAt` | 5 |
+| `ports.rs` | 254 | A | none; replaced by wasmhost's `BindAt` | 6b |
 | `invoke.rs` | 455 | A | a tool's run, the finish checks, wording: `src/host.almd` | 4 |
 | `usage.rs` | 93 | A | none; wasmhost measures the same (`GuestUsage`) | 6a |
 | `translated.rs` | 1,222 | B | a debugging print, two errors' wording | 7 |
@@ -76,7 +76,7 @@ main class, with the judgment still in it and the step (§6) that takes it out.
 | `resolve.rs` | 369 | J | refused ranges and their wording: `src/reach.almd` (`net.parse_range`, `net.range_holds`, `net.canonical`, `net.lookup_host`); the send to a checked address is wasmhost's `Forward` | 6b |
 | `tools.rs` | 358 | J | `tools.nautra`, budgets, checks, a tool's run: the `request` policy answers with `Answer`, a tool runs under `wasmhost.run_with`, arguments are checked by `src/jsonschema.almd` | 6b |
 | `only.rs` | 226 | J | `--only`: the `request` policy | 6b |
-| `lookup.rs` | 217 | J | which names are looked up, which addresses are kept: the `lookup` policy | 5 |
+| `lookup.rs` | 217 | J | which names are looked up, which addresses are kept: the `lookup` policy | 6b |
 | `journal.rs` | 207 | J | `--record`, replay, resume: `src/journal.almd` | 6b |
 | `scrub.rs` | 166 | J | a secret's value put back as its placeholder: `Forward.replace`, the values chosen in Almide | 6b |
 | `auth.rs` | 109 | J | asking `nautra __auth`: the `request` policy calls `authenticator.answer` directly, and the `__auth` copy goes | 6b |
@@ -290,9 +290,9 @@ request in almide/wasmhost first.
 | 2 | Nautra's engine on wasmtime 51.0.1, the version wasmhost links, so one wasmtime is in the binary; the kernel's host code moved to 51's API. Hello start, the kernel's `echo x` and a compute guest measured before and after | the open pull requests on `engine.rs`, `translated.rs` and `compiled.rs` merged or closed | none (the second wasmtime) |
 | 3 | Every Wasm run that ends but a kernel run, on wasmhost: #188 and its `--audit` and `-w` routing (branch `run-on-wasmhost-audit-wip`). `nt_run` then serves only the kernel, `nautra_kernel` modules, and the servers | wasmhost v0.2.0 (a run that ends driven on a runtime of its own, almide/wasmhost#8); an Almide release with almide/almide#5557, for the documentation's playground build | none |
 | 4 | `[invoke]` on `http.serve_keep_alive` and `wasmhost.invoke_with`; CGI's variables and reply, the token and the checks in `src/serve.almd`. A run's questions are taken in a loop of `src/host.almd`'s own (`wasmhost.step`), since a handler may reach no `var` a policy's closures keep (Almide's E008). A Linux image behind `[invoke]` is run captured by `nt_run_captured` until 6a | W1; a run stepped by the program (almide/wasmhost#9) and one run per core (almide/wasmhost#10), in a tag after v0.2.0 | `invoke.rs`; `/invocations` out of `serve.rs` |
-| 5 | A `wasi:http` component served with `-p`, and tools published as `/mcp`, on the same server; a caller from elsewhere decided in Almide | W2 | `serve.rs`, `ports.rs`, `lookup.rs`; `engine.rs`'s component linker and `wasi:sockets` setup (`open_network`, the listen and UDP notices) |
+| 5 | A `wasi:http` component served with `-p`, and tools published as `/mcp`, on the same server; a caller from elsewhere decided in Almide | W2, and `handle_stepped` (almide/wasmhost#12) | `serve.rs`. `ports.rs`, `lookup.rs` and `engine.rs`'s component linker and `wasi:sockets` setup stay: a tool that a Linux image's run calls is a component the native engine runs (`tools.rs`), until 6b |
 | 6a | A Linux image's run, and a module that imports `nautra_kernel`, on wasmhost with the kernel's imports registered; `gate.rs` still hands requests to `Outbound` | W3 | `nt_run`, `nt_run_captured` and the run core of `engine.rs` (`NetRule` and `Range` stay for `Outbound` until 6b), `usage.rs` |
-| 6b | The kernel's network asks Almide: `net_open` and `net_refused` are questions, `gate.rs` sends each request through wasmhost's outgoing path to the `request` policy. `nautra __auth` and its pipe go from `src/` | W3's `ask` and `send` | `outbound.rs`, `only.rs`, `basic.rs`, `scrub.rs`, `resolve.rs`, `journal.rs`, `tools.rs`, `auth.rs`, `native.rs`, `pipes.rs`, `files.rs`; `NetRule` and `Range` from `engine.rs` |
+| 6b | The kernel's network asks Almide: `net_open` and `net_refused` are questions, `gate.rs` sends each request through wasmhost's outgoing path to the `request` policy. `nautra __auth` and its pipe go from `src/` | W3's `ask` and `send` | `outbound.rs`, `only.rs`, `basic.rs`, `scrub.rs`, `resolve.rs`, `journal.rs`, `tools.rs`, `auth.rs`, `native.rs`, `pipes.rs`, `files.rs`, `ports.rs`, `lookup.rs`; `NetRule` and `Range` from `engine.rs`, and its component linker and `wasi:sockets` setup (`open_network`, the listen and UDP notices) |
 | 7 | Wording out of Rust: codes in place of sentences, process 1's lines as templates, the debugging print in `translated.rs` gone. The three checks of §5 print nothing, no header says `Judgment still here`, and this ADR's status says done | | none |
 
 Steps 4 and 5 may be taken in either order, and so may 6a and the pair 4–5.

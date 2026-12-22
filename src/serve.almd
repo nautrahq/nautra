@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-// `[invoke]`: a workload that ends, published on an address of this machine
-// and run once for each request (ADR-0006 step 4). Almide's own server takes
-// the connections (`http.serve_keep_alive`). The guest is compiled and linked
-// once, when the service starts, and each request is a fresh instance of it
-// from wasmhost's pool, with the request's own view of the host
-// (src/host.almd). Who may call, what a request is told as CGI, what a CGI
-// answer means and every answer's words are decided here.
+// What nautra serves on an address of this machine, on Almide's own server
+// (`http.serve_keep_alive`, ADR-0006 steps 4 and 5):
 //
-// A request is run the way every other run is (`host.run_captured_bytes`)
-// when the service could not prepare its guest (a guest the pool cannot hold,
-// or one that cannot be run at all, which the request is then told), when
-// the guest's file changed since the service started, and when every
-// instance of the pool is in use. A Linux image's run, and a run whose tools
-// or checks include one, is still the native engine's (`host.native_only`).
+// - `[invoke]`: a workload that ends, run once for each request. The guest
+//   is compiled and linked once, when the service starts, and each request
+//   is a fresh instance of it from wasmhost's pool, with the request's own
+//   view of the host (src/host.almd). What a request is told as CGI and what
+//   a CGI answer means are decided here.
+// - `-p`: a wasi:http component, compiled and linked once and handed each
+//   request (`wasmhost.handle_stepped`); what it reaches is decided as for a
+//   run (src/host.almd).
+// - `[mcp]`: a composition's tools, answered as MCP at `/mcp`; each call is
+//   a run of the tool (src/host.almd).
+//
+// Who may call and every answer's words are decided here.
+//
+// An `[invoke]` request is run the way every other run is
+// (`host.run_captured_bytes`) when the service could not prepare its guest
+// (a guest the pool cannot hold, or one that cannot be run at all, which the
+// request is then told), when the guest's file changed since the service
+// started, and when every instance of the pool is in use. A Linux image's
+// run, and a run whose tools or checks include one, is still the native
+// engine's (`host.native_only`).
 
 import fs
 import html
@@ -25,14 +34,13 @@ import wasmhost
 import self.host
 import self.jsontext
 
-// A Linux image's run, captured: the native engine runs it with `stdin` as
-// its input and answers how it ended and what it wrote (ADR-0006 step 6a
-// takes it to wasmhost).
-@extern(rs, "engine", "nt_run_captured")
-fn nt_run_captured(request_json: String, stdin: Bytes) -> String
-
 // The most a request's body may hold, and the most kept of what a run writes.
 let MAX_BYTES = 1048576
+
+// The most the body of a request to a served component may hold. Almide's
+// server reads a body whole before the handler is called, and wasmhost hands
+// it to the component whole (the native server streamed it, with no limit).
+let MAX_SERVED_BODY = 67108864
 
 // How long a connection is kept for its caller's next request.
 let KEEP_ALIVE_MS = 60000
@@ -42,15 +50,28 @@ let MAX_IN_FLIGHT = 1024
 
 // What the handler reads, which it cannot be handed (it reads no local of
 // the function that serves, E095): the service, and the request each run is
-// made from. Each worker reads them once, when it builds its handler. A request holds the run's secrets; the store is this process's
-// own memory and nothing else's.
+// made from (for a component, each request's grants; for tools, theirs).
+// Each worker reads them once, when it builds its handler. A request holds
+// the run's secrets; the store is this process's own memory and nothing
+// else's.
 let SERVICE = kv.store_with_limits("nautra-invoke", { ...kv.limits(), max_value_bytes: 268435456, max_bytes: 536870912 })
 
-// The name the prepared guest is found by, on any thread of this process.
+// The name the prepared guest or the component's handler is found by, on
+// any thread of this process.
 let GUEST = "invoke"
+let HANDLER = "served"
+
+// What a service serves: `[invoke]`'s workload, a component (`-p`), or a
+// composition's tools (`[mcp]`).
+let INVOKE = "invoke"
+let COMPONENT = "component"
+let TOOLS = "tools"
 
 // A service as the handler reads it for each request.
 type Door = {
+  // INVOKE, COMPONENT or TOOLS, and the address it is served on.
+  kind: String,
+  listen: String,
   // Who may call: whoever presents this bearer token ("" for none), and,
   // with `here_only`, only a caller on this machine.
   token: String,
@@ -70,6 +91,8 @@ type Door = {
 }
 
 local fn door_value(d: Door) -> Value = value.object([
+  ("kind", value.string(d.kind)),
+  ("listen", value.string(d.listen)),
   ("token", value.string(d.token)),
   ("here_only", value.bool(d.here_only)),
   ("cgi", value.bool(d.cgi)),
@@ -83,6 +106,8 @@ local fn door_value(d: Door) -> Value = value.object([
 ])
 
 local fn door_of(v: Value) -> Door = Door {
+  kind: value.get_string(v, "kind") ?? INVOKE,
+  listen: value.get_string(v, "listen") ?? "",
   token: value.get_string(v, "token") ?? "",
   here_only: value.get_bool(v, "here_only") ?? true,
   cgi: value.get_bool(v, "cgi") ?? false,
@@ -153,6 +178,8 @@ effect fn publish(request: Value) -> (Int, String) = {
           let path = value.get_string(each, "path") ?? ""
           let cgi = value.get_bool(request, "cgi") ?? false
           let d = Door {
+            kind: INVOKE,
+            listen: listen,
             token: value.get_string(request, "token") ?? "",
             here_only: value.get_bool(request, "here_only") ?? false,
             cgi: cgi,
@@ -171,6 +198,79 @@ effect fn publish(request: Value) -> (Int, String) = {
           // A request is held for as long as its run may take, and a run
           // with no deadline may take as long as it likes.
           let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: if s.timeout_ms > 0 then s.timeout_ms + 60000 else 9223372036854775807, max_body_bytes: MAX_BYTES, host: address }
+          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
+          (0, "")
+        },
+      }
+    },
+  }
+}
+
+// A service with nothing prepared but what its door says.
+local fn plain_door(kind: String, listen: String, request: Value) -> Door = Door {
+  kind: kind,
+  listen: listen,
+  token: value.get_string(request, "token") ?? "",
+  here_only: value.get_bool(request, "here_only") ?? false,
+  cgi: false,
+  native: false,
+  prepared: false,
+  path: value.get_string(request, "path") ?? "",
+  stamp: "",
+  open: true,
+  timeout_ms: int.max(value.get_int(request, "timeout_ms") ?? 0, 0),
+  fuel: int.max(value.get_int(request, "fuel") ?? 0, 0),
+}
+
+/// Serves the wasi:http component of `request` (`-p`) until interrupted:
+/// each request handed to it, what it reaches decided by the request's
+/// grants. Returns the exit code and what went wrong, "" when the service
+/// stopped cleanly.
+effect fn publish_component(request: Value) -> (Int, String) = {
+  let listen = value.get_string(request, "listen") ?? ""
+  match bound(listen) {
+    err(why) => (host.EXIT_REFUSED, why),
+    ok((address, port)) => {
+      let free: Result[Unit, String] = can_listen(address, port, listen)
+      let made: Result[wasmhost.Handler, String] = if result.is_err(free) then err(result.to_err_option(free) ?? "") else host.handler_of(request)
+      match made {
+        err(why) => (host.EXIT_REFUSED, why),
+        ok(h) => {
+          wasmhost.name_handler(h, HANDLER)!
+          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true }
+          kv.set(SERVICE, "door", json.stringify(door_value(d)))!
+          kv.set(SERVICE, "request", json.stringify(request))!
+          eprintln("nautra: serving on http://${listen}")
+          // As for [invoke]: a request is held for as long as its handler may
+          // take.
+          let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: if d.timeout_ms > 0 then d.timeout_ms + 60000 else 9223372036854775807, max_body_bytes: MAX_SERVED_BODY, host: address }
+          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
+          (0, "")
+        },
+      }
+    },
+  }
+}
+
+/// Serves the tools of `request` as MCP (`[mcp]`) until interrupted: each
+/// call is a run of the tool, under its own grants. Returns the exit code and
+/// what went wrong, "" when the service stopped cleanly.
+effect fn publish_tools(request: Value) -> (Int, String) = {
+  let listen = value.get_string(request, "listen") ?? ""
+  match bound(listen) {
+    err(why) => (host.EXIT_REFUSED, why),
+    ok((address, port)) => {
+      let ready: Result[Unit, String] = host.publishes(request)
+      let made: Result[Unit, String] = if result.is_err(ready) then ready else can_listen(address, port, listen)
+      match made {
+        err(why) => (host.EXIT_REFUSED, why),
+        ok(_) => {
+          let d = plain_door(TOOLS, listen, request)
+          kv.set(SERVICE, "door", json.stringify(door_value(d)))!
+          kv.set(SERVICE, "request", json.stringify(request))!
+          eprintln("nautra: tools published at http://${listen}/mcp")
+          // A call runs a tool, which may take as long as it likes.
+          let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: 9223372036854775807, max_body_bytes: MAX_BYTES, host: address }
           http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
           (0, "")
         },
@@ -241,8 +341,84 @@ local fn target_of(req: HttpRequest) -> (String, String) = string.split_once(htt
 effect fn served() -> HttpHandler = {
   let d = door_of(json.parse(kv.get(SERVICE, "door")! ?? "")!)
   let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
-  let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
-  (req) => answer(d, each, guest, req)
+  if d.kind == COMPONENT then {
+    let h = wasmhost.handler_named(HANDLER)!
+    (req) => handed(d, each, h, req)
+  } else if d.kind == TOOLS then (req) => answer_tools(d, each, req)
+  else {
+    let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
+    (req) => answer(d, each, guest, req)
+  }
+}
+
+// ── A served component (`-p`) ───────────────────────────────────────────
+
+/// One request handed to the served component. Anyone who reaches the
+/// address may call, as `-p` has always meant. The request's URL is `http`
+/// and the authority its `Host` header names, or the address served on.
+effect fn handed(d: Door, each: Value, h: wasmhost.Handler?, req: HttpRequest) -> HttpResponse = match h {
+  none => failed_request("the service has no handler"),
+  some(handler) => {
+    let asked = wasmhost.HandlerRequest {
+      method: http.method(req),
+      target: http.path(req),
+      headers: http.headers(req),
+      body: http.body_bytes(req),
+      authority: http.header(req, "host") ?? d.listen,
+    }
+    match host.handled(each, handler, asked) {
+      err(why) => failed_request(why),
+      ok(Responded(served)) => response_of(served.response),
+      ok(NoResponse(run)) => failed_request(host.ended_without(run, d.timeout_ms, d.fuel)),
+      ok(HandlerBusy) => http.with_headers(503, "every instance of the service is in use\n", [("Retry-After", "1")]),
+    }
+  },
+}
+
+// A request the component gave no response to: the caller is told only
+// that it failed, and this process's stderr says why.
+local fn failed_request(why: String) -> HttpResponse = {
+  eprintln("nautra: a request failed: ${why}")
+  http.response(500, bytes.new())
+}
+
+// The component's response as the caller gets it: its status, its headers
+// but those that belong to the connection, which the server sets, and its
+// body.
+// ALMIDE-HTTP (almide/almide#5605, #5606): Almide's http takes a response's
+// type only as a literal in the source (`typed`), so a type outside that
+// table is sent as application/octet-stream; and of a header given more
+// than once, only the last is sent. With a run-time Content-Type and
+// repeated headers, this is `http.with_headers(response.status,
+// response.body, headers)` with the type left among them.
+local fn response_of(response: wasmhost.GuestResponse) -> HttpResponse = {
+  let kind = list.find(response.headers, ((name, _)) => string.to_lower(name) == "content-type") |> option.map(((_, written)) => written)
+  let headers = response.headers |> list.filter(((name, written)) => {
+    let lower = string.to_lower(name)
+    lower != "content-type" and not list.contains(CONNECTION_HEADERS, lower) and is_token(lower) and is_header_text(written)
+  })
+  // A response that names no type is bytes, which no browser runs or renders.
+  typed(response.status, some(kind ?? "application/octet-stream"), response.body, headers)
+}
+
+// ── Published tools (`[mcp]`) ───────────────────────────────────────────
+
+/// One request to the published tools: who may call is checked, and an MCP
+/// request at `/mcp` is answered.
+effect fn answer_tools(d: Door, each: Value, req: HttpRequest) -> HttpResponse = {
+  let (path, _) = target_of(req)
+  // Whether this process is up, for whatever started it. It says nothing
+  // about the tools and runs nothing, so it asks no token.
+  guard not (http.method(req) == "GET" and path == "/ping") else http.json(200, "{\"status\":\"Healthy\"}")
+  let elsewhere = if d.here_only then from_elsewhere(req) else none
+  guard elsewhere == none else said(403, elsewhere ?? "")
+  guard path == "/mcp" or path == "/" else said(404, "the tools are at /mcp")
+  guard http.method(req) == "POST" else http.with_headers(405, "requests are POSTed here\n", [("Allow", "POST")])
+  guard d.token == "" or presents(req, d.token) else http.with_headers(401, "a bearer token is required\n", [("WWW-Authenticate", "Bearer")])
+  match host.answer_published(each, http.body_bytes(req)) {
+    ok((status, text)) => http.json(status, text),
+    err(why) => http.json(500, jsontext.text(value.object([("error", value.string(why))]))),
+  }
 }
 
 /// One request: who may call is checked, then the workload is run once with
@@ -290,18 +466,8 @@ local effect fn run(d: Door, each: Value, guest: wasmhost.Guest?, body: Bytes, e
   }
   match tried {
     some(c) => c,
-    none => if d.native then native_run(with_env(each, env), body)! else host.run_captured_bytes(with_env(each, env), body)!,
-  }
-}
-
-// A run of the native engine's, captured.
-local effect fn native_run(request: Value, body: Bytes) -> host.Captured = {
-  let doc = json.parse(nt_run_captured(json.stringify(request), body))!
-  host.Captured {
-    exit_code: value.get_int(doc, "exit_code") ?? host.EXIT_REFUSED,
-    error: value.get_string(doc, "error") ?? "",
-    stdout: value.get_string(doc, "stdout") ?? "",
-    stderr: value.get_string(doc, "stderr") ?? "",
+    // A run of the native engine's (d.native) is captured there.
+    none => host.run_captured_bytes(with_env(each, env), body)!,
   }
 }
 
@@ -463,7 +629,7 @@ test "a CGI answer's header block" {
 }
 
 test "a door read back from the store is the door written" {
-  let d = Door { token: "t", here_only: true, cgi: false, native: false, prepared: true, path: "/w/a.wasm", stamp: "1:2:3:4:5", open: false, timeout_ms: 2000, fuel: 7 }
+  let d = Door { kind: COMPONENT, listen: "[::1]:8080", token: "t", here_only: true, cgi: false, native: false, prepared: true, path: "/w/a.wasm", stamp: "1:2:3:4:5", open: false, timeout_ms: 2000, fuel: 7 }
   assert_eq(door_of(json.parse(json.stringify(door_value(d))) ?? value.null()), d)
 }
 
