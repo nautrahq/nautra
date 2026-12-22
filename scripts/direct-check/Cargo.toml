@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Makes the table of instruction shapes that native/engine/direct_arm64.rs reads, and
+# compares that file and direct_verify.rs with the LFI verifier and its decoder on every
+# one of the 2^32 instruction words. It is not part of nautra's build: it needs a
+# checkout of lfi-verifier that has been built once (LFI_VERIFIER names it).
+[package]
+name = "direct-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[workspace]
