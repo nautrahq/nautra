@@ -147,8 +147,12 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
         else if ((w & 0x3b200000u) == 0x38000000u) w = w & ~(3u << 10) & ~(0x1ffu << 12);
         else { why = "a kept register with a stack operand of another form"; return; }
     }
-    int sc[4];
-    for (int i = 0; i <= k; i++) {
+    bool reads_sp = false;
+    for (int o = 1; o < 5; o++) if (d->ops[o].type == DA_OP_REGSP && d->ops[o].reg == 31) reads_sp = true;
+    if (reads_sp && (w >> 5 & 31) != 31) { why = "the stack pointer read in a field that cannot be renamed"; return; }
+    int m = k + 1 + (reads_sp ? 1 : 0);
+    int sc[5];
+    for (int i = 0; i < m; i++) {
         sc[i] = -1;
         static const int order[] = {9, 10, 11, 12, 13, 14, 15, 8, 16, 17, 7, 6};
         for (unsigned j = 0; j < sizeof order / sizeof order[0] && sc[i] < 0; j++) {
@@ -162,7 +166,7 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
     uint32_t v = w;
     for (int i = 0; i < k; i++)
         if (!renamed(v, regs[i], sc[i + 1], &v)) { why = "a kept register in a field that cannot be renamed"; return; }
-    int room = k > 1 ? 32 : 16;
+    int room = 16 * ((m + 1) / 2);
     // An operand addressed from the stack pointer sits further up while the borrowed registers are saved.
     struct Da64Inst e;
     memset(&e, 0, sizeof e);
@@ -191,14 +195,19 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
     if (before) move_sp(before);
     // Borrow: the first pair goes down with the stack pointer, the rest above it.
     emit(0xa9800000u | ((uint32_t)(-room / 8) & 0x7f) << 15 | (uint32_t)sc[1] << 10 | 31 << 5 | a);
-    if (k == 2) emit(str_off(sc[2], 31, 16));
-    if (k == 3) emit(0xa9010000u | (uint32_t)sc[3] << 10 | 31 << 5 | sc[2]);
+    for (int i = 2; i < m; i += 2) {
+        if (i + 1 < m) emit(0xa9000000u | (uint32_t)(i) << 15 | (uint32_t)sc[i + 1] << 10 | 31 << 5 | sc[i]);
+        else emit(str_off(sc[i], 31, 8 * i));
+    }
+    if (reads_sp) { emit(add_imm(sc[m - 1], 31, room)); v = set_rn(v, sc[m - 1]); }
     emit(ldr_off(a, CTX, 16));
     emit(add_uxtw(ADDR, BASE, a));
     for (int i = 0; i < k; i++) emit(ldr_off(sc[i + 1], ADDR, home_of(regs[i])));
 #define GIVE_BACK() do { \
-        if (k == 2) emit(ldr_off(sc[2], 31, 16)); \
-        if (k == 3) emit(0xa9410000u | (uint32_t)sc[3] << 10 | 31 << 5 | sc[2]); \
+        for (int i = 2; i < m; i += 2) { \
+            if (i + 1 < m) emit(0xa9400000u | (uint32_t)(i) << 15 | (uint32_t)sc[i + 1] << 10 | 31 << 5 | sc[i]); \
+            else emit(ldr_off(sc[i], 31, 8 * i)); \
+        } \
         emit(0xa8c00000u | ((uint32_t)(room / 8) & 0x7f) << 15 | (uint32_t)sc[1] << 10 | 31 << 5 | a); \
     } while (0)
     if (jump) {
@@ -213,7 +222,7 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
         // The test goes to a copy of the giving back that then takes the branch.
         bool tb = g == DA64G_TBZ;
         uint32_t to = tb ? (w >> 5 & 0x3fff) : (w >> 5 & 0x7ffff);
-        int back = k == 1 ? 1 : 2;
+        int back = 1 + (m - 1) / 2;
         int64_t off = tb ? ((int64_t)(to ^ 0x2000) - 0x2000) : ((int64_t)(to ^ 0x40000) - 0x40000);
         uint32_t here = (uint32_t)(back + 2);
         emit(tb ? (v & ~(0x3fffu << 5)) | here << 5 : (v & ~(0x7ffffu << 5)) | here << 5);
