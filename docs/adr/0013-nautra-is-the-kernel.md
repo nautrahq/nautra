@@ -141,8 +141,10 @@ pass, ADR-0010's kernel, `nautra __linux` and `nautra-guest` are removed.
 Steps 1 to 4 are done, and step 6 for glibc, threads, Node.js and Go; a Java
 virtual machine has not been tried to the end. The address space is the
 table of pages of §3 (2026-12-19); the pages every process of a run has
-touched are in one block of just under 2 GiB (2026-12-21), which still
-shares one Wasm memory of 4 GiB with the kernel's own.
+touched are in one block (2026-12-21), in a Wasm memory apart from the
+kernel's own: a 32-bit one, or a 64-bit one for a guest given more than
+4,080 MiB. In a browser both are in one memory, and the block ends just under
+2 GiB.
 `--linux` runs every image on nautra's kernel,
 network and secrets included. ADR-0010's path, its helper and the
 `nautra_linux` dependency are removed, so a nautra binary carries no code of

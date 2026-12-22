@@ -187,7 +187,10 @@ hour.
 - A program that pins a certificate, or has a trust store built into it and
   reads none of the variables above, cannot connect.
 - One processor. Threads take turns on it, so work spread over threads is
-  right but no faster. A guest has no more than 4 GiB.
+  right but no faster.
+- Memory shared between processes (`MAP_SHARED`) is at most 2 GiB for each
+  mapping. A guest otherwise has what `-m` says, 1 GiB when it is not given;
+  past 4,080 MiB it runs a few percent slower.
 - Work that starts many large programs at once can need more than 1 GiB:
   `go run`, which starts a compiler and a linker, does. Give it `-m 3g`.
 - x86-64 images, systemd, and anything that mounts, loads a module or makes a
