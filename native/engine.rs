@@ -906,7 +906,7 @@ fn prepare<T: 'static>(store: &mut Store<T>, limits: &Limits, deadline: &Deadlin
 fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, deadline: &Deadline, net: Option<kernel_net::KernelNet>, layers: kernel_layers::Layers) -> Ended {
     static MODULES: LazyLock<Mutex<HashMap<(bool, bool, [u8; 32]), Module>>> = LazyLock::new(Default::default);
     let module = compiled(&MODULES, limits, bytes, || compiled::code::<Module>(kept, engine, bytes).map_err(|error| format!("not a runnable module: {error}")))?;
-    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0), module.exports().any(|export| export.name() == translated::APART)), net, layers });
+    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0), translated::Keeps::of(&module)), net, layers });
     store.limiter(|ctx| &mut ctx.limits);
     prepare(&mut store, limits, deadline, false);
     let linker = module_linker(engine)?;

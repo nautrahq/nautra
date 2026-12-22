@@ -163,7 +163,7 @@ effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pair
     + ["--"] + launch.args
   let given = g.mounts |> list.enumerate |> list.map(((k, mt)) => { ...mt, guest: "${MOUNTS}/${k}" })
   let kept_mounts = if kept == "" then [] else [grants.Mount { host: kept_dir, guest: KEPT, readonly: true, staged: false }]
-  let held = { ...g, mounts: [layers_mount] + kept_mounts + given, memory_bytes: 4294967296 - 65536, workdir: "" }
+  let held = { ...g, mounts: [layers_mount] + kept_mounts + given, memory_bytes: int.max(4294967296 - 65536, guest + 2147483648), workdir: "" }
   value.merge(engine.request(kernel, ["nautra_kernel"] + words, own, held, secrets, auths), value.object([("kernel", value.bool(true)), ("kernel_net", value.bool(kernel_names(g) != [] or g.listen != []))]))
 }
 

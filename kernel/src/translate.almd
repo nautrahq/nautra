@@ -339,7 +339,7 @@ fn ea(mut out: Buf) -> Unit = {
   g(out, l_ma())
   g(out, l_fb())
   o(out, 124)
-  o(out, 167)
+  if not frames.wide() then o(out, 167)
 }
 
 // A load or store of the guest's bytes, at ea() plus at.
@@ -1945,7 +1945,7 @@ fn bundle(regions: List[Built]) -> (Bytes, Bytes, Bytes) = {
       bytes.append_int(spans, hi, I64Le)
     }
   }
-  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body), frames.apart()), bytes.freeze(heads), bytes.freeze(spans))
+  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body), if frames.wide() then 4 else if frames.apart() then 0 else -1), bytes.freeze(heads), bytes.freeze(spans))
 }
 
 fn vlo(mut out: Buf, n: Int) -> Unit = regload(out, vat(n))

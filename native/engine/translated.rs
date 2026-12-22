@@ -360,16 +360,10 @@ impl Drop for Translated {
     }
 }
 
-/// Where translated code is kept, for the two kinds of kernel.
-const KEPT: &str = "translated-9";
-const KEPT_APART: &str = "translated-9-apart";
-
 impl Translated {
-    /// `apart`: the kernel keeps its frames in a memory of their own, so what is
-    /// translated for it is not for another.
-    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), apart: bool) -> Self {
+    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), keeps: Keeps) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join(if apart { KEPT_APART } else { KEPT }));
+        made.kept = dir.map(|dir| dir.join(keeps.dir()));
         made.flags = flags;
         made
     }
@@ -438,7 +432,8 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
 /// A kernel built to keep them in a memory of their own exports it (`APART`).
 /// The handle, the length and the place are then the same as in the other
 /// build: the length is read from the first memory, and the place is one in
-/// that memory.
+/// that memory. Where the memory has 64-bit addresses the length is a global
+/// of its own (`APART_LEN`), since it may not fit the header's 32 bits.
 #[derive(Clone, Copy)]
 pub(super) struct Frames {
     pub memory: Memory,
@@ -454,11 +449,51 @@ impl Frames {
 
 /// The name of the memory a kernel exports for its frames alone.
 pub(super) const APART: &str = "buf:FRAMES";
+const APART_LEN: &str = "buf:FRAMES.len";
+
+/// How a kernel keeps its frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Keeps {
+    /// In its one memory.
+    Together,
+    /// In a memory of their own.
+    Apart,
+    /// In one with 64-bit addresses.
+    Wide,
+}
+
+impl Keeps {
+    pub(super) fn of(module: &Module) -> Keeps {
+        match module.get_export(APART) {
+            Some(wasmtime::ExternType::Memory(memory)) if memory.is_64() => Keeps::Wide,
+            Some(wasmtime::ExternType::Memory(_)) => Keeps::Apart,
+            _ => Keeps::Together,
+        }
+    }
+
+    /// Where what is translated for such a kernel is kept: it is not for another.
+    fn dir(self) -> &'static str {
+        match self {
+            Keeps::Together => "translated-9",
+            Keeps::Apart => "translated-9-apart",
+            Keeps::Wide => "translated-9-wide",
+        }
+    }
+
+    const ALL: [Keeps; 3] = [Keeps::Together, Keeps::Apart, Keeps::Wide];
+
+    fn of_dir(dir: &Path) -> Keeps {
+        Keeps::ALL.into_iter().find(|keeps| dir.ends_with(keeps.dir())).unwrap_or(Keeps::Together)
+    }
+}
 
 pub(super) fn frames_at(caller: &mut Caller<'_, ModuleCtx>, handle: i32) -> Result<Frames, Error> {
     let first = memory(caller)?;
     let at = handle as u32 as usize;
-    let len = word(first.data(&*caller), at + 4).unwrap_or(0) as usize;
+    let len = match caller.get_export(APART_LEN) {
+        Some(Extern::Global(len)) => len.get(&mut *caller).i64().and_then(|len| usize::try_from(len).ok()).unwrap_or(0),
+        _ => word(first.data(&*caller), at + 4).unwrap_or(0) as usize,
+    };
     let memory = match caller.get_export(APART) {
         Some(Extern::Memory(apart)) => apart,
         _ => first,
@@ -624,9 +659,9 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 const TYPES: [u8; 39] = [4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
 const FIRST_REGION: usize = 3;
 
-fn imports(apart: bool) -> Vec<u8> {
-    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", &[2, 0, 0][..])];
-    let used = &all[..if apart { 5 } else { 4 }];
+fn imports(keeps: Keeps) -> Vec<u8> {
+    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", if keeps == Keeps::Wide { &[2, 4, 0][..] } else { &[2, 0, 0][..] })];
+    let used = &all[..if keeps == Keeps::Together { 4 } else { 5 }];
     let mut out = vec![used.len() as u8];
     for (name, kind) in used {
         out.extend_from_slice(&[3, b'e', b'n', b'v']);
@@ -637,10 +672,10 @@ fn imports(apart: bool) -> Vec<u8> {
     out
 }
 
-fn combine(helper: &[u8], parts: &[Vec<u8>], apart: bool) -> Vec<u8> {
+fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
     let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
     section(&mut out, 1, &TYPES);
-    section(&mut out, 2, &imports(apart));
+    section(&mut out, 2, &imports(keeps));
     let mut funcs = Vec::new();
     put_leb(&mut funcs, parts.len() + 1);
     funcs.push(3);
@@ -700,7 +735,7 @@ fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<K
     if parts.is_empty() {
         return;
     }
-    let combined = combine(&helper, &parts, dir.ends_with(KEPT_APART));
+    let combined = combine(&helper, &parts, Keeps::of_dir(&dir));
     let digest = compiled::mark(&combined);
     if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
         return;
@@ -921,7 +956,7 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    for kept in [KEPT, KEPT_APART].into_iter().filter(|kept| from.join(kept).exists()) {
+    for kept in Keeps::ALL.map(Keeps::dir).into_iter().filter(|kept| from.join(kept).exists()) {
         seed_kept(&from.join(kept), &to.join(kept));
     }
 }
@@ -1240,7 +1275,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
     )?;
     linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
         caller.data_mut().translated.frames = Some(frames);
-        if matches!(caller.get_export(APART), Some(Extern::Memory(_))) { 2 } else { 1 }
+        match caller.get_export(APART) {
+            Some(Extern::Memory(apart)) if apart.ty(&caller).is_64() => 3,
+            Some(Extern::Memory(_)) => 2,
+            _ => 1,
+        }
     })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {

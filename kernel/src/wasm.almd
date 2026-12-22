@@ -91,17 +91,17 @@ fn access_in(mut out: Buf, code: Int, align: Int, memory: Int, offset: Int) -> U
   uleb(out, offset)
 }
 
-// The module of translated regions: the imports (with apart one more, the memory
-// the guests' frames are in), then helper (type 3, (i32,
+// The module of translated regions: the imports (with apart not -1 one
+// more, the memory the guests' frames are in: 0 for a 32-bit one, 4 for a 64-bit), then helper (type 3, (i32,
 // i64, i64) -> i64, function 2, with one i64 local), then each body as
 // function 3 and on, exported by its number. A body has locals i64s and,
 // after them, one i32.
-fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], apart: Bool) -> Bytes = {
+fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], apart: Int) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
   section(out, 1, bytes.from_list([4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
   var imports = bytes.new_buf()
-  uleb(imports, if apart then 5 else 4)
+  uleb(imports, if apart >= 0 then 5 else 4)
   name(imports, "env")
   name(imports, "memory")
   bytes.append_bytes(imports, bytes.from_list([2, 0, 0]))
@@ -114,10 +114,10 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], apart: Bool) -> Byt
   name(imports, "env")
   name(imports, "crypto")
   bytes.append_bytes(imports, bytes.from_list([0, 2]))
-  if apart then {
+  if apart >= 0 then {
     name(imports, "env")
     name(imports, "frames")
-    bytes.append_bytes(imports, bytes.from_list([2, 0, 0]))
+    bytes.append_bytes(imports, bytes.from_list([2, apart, 0]))
   }
   section(out, 2, imports)
   var funcs = bytes.new_buf()
