@@ -389,7 +389,7 @@ impl Translated {
     }
 }
 
-const PAYLOAD: usize = 12;
+pub(super) const PAYLOAD: usize = 12;
 const AT_CACHE: usize = 400;
 const CACHE_SLOTS: usize = 65536;
 const AT_PC: usize = 256;
@@ -428,7 +428,7 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
 /// Where the block the kernel keeps guests' frames in (kernel/src/frames.almd)
 /// starts in its memory, and how long it is. The kernel says where the block
 /// is each time it is made or grows; until then there is none, and it is empty.
-fn frames(caller: &Caller<'_, ModuleCtx>, memory: Memory) -> (usize, usize) {
+pub(super) fn frames(caller: &Caller<'_, ModuleCtx>, memory: Memory) -> (usize, usize) {
     let at = caller.data().translated.frames;
     at.and_then(|at| block(memory.data(caller), at)).unwrap_or((0, 0))
 }
@@ -1189,7 +1189,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
     )?;
     linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
         caller.data_mut().translated.frames = Some(frames);
-        1
+        super::direct::pad(frames)
     })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {
@@ -1274,6 +1274,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
     })?;
     linker.func_wrap("nautra_kernel", "clear", |mut caller: Caller<'_, ModuleCtx>, space: i64, lo: i64, hi: i64| -> i64 {
         let gone = caller.data_mut().translated.clear(space, lo, hi);
+        super::direct::cleared(&mut caller.data_mut().direct, space, lo, hi);
         if gone > 0 {
             wipe(&mut caller);
         }

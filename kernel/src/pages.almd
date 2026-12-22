@@ -51,6 +51,37 @@ fn forget(mut m: Buf, a: Int) -> Unit = {
 
 fn word(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
 
+// A host that runs a space on the processor itself maps its pages into a sandbox, from
+// the frames, and has to learn when a page's frame is no longer the one it mapped.
+// Each space carries a number of its own (at 2064), a count of the times a page of
+// it gave its frame back (at 2072), and the last 64 pages that did (from 2080). A
+// host that has missed fewer than 64 takes those pages out of its sandbox, and
+// otherwise all of them. When a space ends the host is told its number.
+@extern(rs, "host", "nk_direct_gone")
+@extern(wasm, "nautra_kernel", "direct_gone")
+fn host_gone(ident: Int) -> Int
+
+fn ident_at() -> Int = 2064
+
+fn changes_at() -> Int = 2072
+
+fn changed_at() -> Int = 2080
+
+var IDENTS: Int = 0
+
+// The space gets a number no other has had, and nothing of it has changed yet.
+fn numbered(mut m: Buf) -> Unit = {
+  IDENTS = IDENTS + 1
+  bytes.put_int(m, ident_at(), IDENTS, I64Le)
+  bytes.put_int(m, changes_at(), 0, I64Le)
+}
+
+fn changed(mut m: Buf, a: Int) -> Unit = {
+  let n = word(m, changes_at())
+  bytes.put_int(m, changed_at() + int.band(n, 63) * 8, page_of(a), I64Le)
+  bytes.put_int(m, changes_at(), n + 1, I64Le)
+}
+
 // Where the part of each lower table that names frames is kept: for table i
 // (the one that starts at first() + 524288 * i) a word for the first slot
 // that was given a frame and a word for the end of the last, both 0 while
@@ -171,6 +202,7 @@ fn whole(m: Bytes, a: Int, n: Int) -> Bool = n >= 0 and int.band(a, 65535) + n <
 fn fresh(least: Int) -> Bytes = {
   var m = bytes.thaw(pool.blank(int.max(least, first() + 16 * 65536)))
   bytes.put_int(m, next_at(), first(), I64Le)
+  numbered(m)
   bytes.freeze(m)
 }
 
@@ -225,6 +257,7 @@ fn release(mut m: Buf, a: Int) -> Unit =
     bytes.put_int(m, slot, 0, I64Le)
     forget(m, a)
     frames.given(f)
+    changed(m, a)
     bytes.put_int(m, held_at(), word(m, held_at()) - 1, I64Le)
   }
 
@@ -256,6 +289,7 @@ fn copied(m: Span) -> Bytes = {
   var out = bytes.thaw(pool.blank(bytes.len(m)))
   bytes.copy_from(out, m, 0, 0, next)
   bytes.copy_from(out, bytes.zeros(4096), remembered(), 0, 4096)
+  numbered(out)
   var kept = 0
   // Frames that lie one after another, and whose copies do too, are copied
   // in one piece: from is where such a run starts, to where its copy does.
@@ -379,6 +413,7 @@ test "unmarked pages give their frames back and are no longer the guest's; zeroe
 // to the pool, as zeros.
 fn given_back(mut m: Buf) -> Unit =
   if bytes.len(m) > 0 then {
+    let _ = host_gone(word(m, ident_at()))
     let n = word(m, next_at())
     var lo = 0
     var hi = 0

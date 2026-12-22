@@ -9,5 +9,5 @@ repository = "https://github.com/nautrahq/nautra"
 [permissions]
 allow = ["FS.read", "IO.stdin", "IO.stdout", "IO.stderr", "Env.read", "Time", "Rand", "Abort", "FS.write"]
 fs = { read = ["/"], write = ["/nautra-mounts", "/nautra-kept"] }
-env = ["NAUTRA_KERNEL_TRACE", "NAUTRA_KERNEL_JIT", "NAUTRA_KERNEL_STATS", "NAUTRA_KERNEL_HOT"]
+env = ["NAUTRA_KERNEL_TRACE", "NAUTRA_KERNEL_JIT", "NAUTRA_KERNEL_STATS", "NAUTRA_KERNEL_NATIVE", "NAUTRA_KERNEL_HOT"]
 native = ["."]

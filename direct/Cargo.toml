@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# An experiment (nautra run --linux with NAUTRA_KERNEL_NATIVE=1): a guest's arm64
+# code run on the processor itself, in a sandbox, every block of it translated
+# into the form the LFI verifier takes and verified before it runs. The C under
+# c/ is built only for Linux on arm64; elsewhere `available()` answers false.
+[package]
+name = "nautra-direct"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 AND MIT AND BSD-3-Clause"
+publish = false
+build = "build.rs"
+
+[build-dependencies]
+cc = "1"

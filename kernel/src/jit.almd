@@ -21,6 +21,21 @@ fn clear(space: Int, lo: Int, hi: Int) -> Int
 @extern(wasm, "nautra_kernel", "drop")
 fn forget(id: Int) -> Int
 
+// The guest run on the processor itself, in a sandbox the host keeps for the space m
+// belongs to: from the registers in m until a system call (m then says so, as the
+// interpreter would have left it) or until something it cannot run. It answers how
+// many instructions ran, about; 0 when none did, and the one at pc is run here; less
+// when the host has no such way of running.
+@extern(rs, "host", "nk_direct_enter")
+@extern(wasm, "nautra_kernel", "direct_enter")
+fn direct_enter(space: Int, m: Bytes, budget: Int) -> Int
+
+var DIRECT: Bool = false
+
+fn directly(on: Bool) -> Unit = {
+  DIRECT = on
+}
+
 type Region = { id: Int, lo: Int, hi: Int, spans: List[(Int, Int)] }
 
 fn overlaps(r: Region, lo: Int, hi: Int) -> Bool = r.lo < hi and lo < r.hi and list.any(r.spans, ((a, b)) => a < hi and lo < b)
@@ -104,8 +119,10 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
     let here = cpu.pc(m)
     let fresh_head = here != expect
     let asks = on and fresh_head and (map.contains(done, here) or not map.contains(heat, here))
-    let ran = if asks then enter(j.space, m, m, j.cache, left) else 0
-    if ran < 0 then on = false
+    let ran = if DIRECT then direct_enter(j.space, m, left) else if asks then enter(j.space, m, m, j.cache, left) else 0
+    if ran < 0 then {
+      if DIRECT then DIRECT = false else on = false
+    }
     else if ran > 0 then {
       cpu.put(m, cpu.at_count(), cpu.word(m, cpu.at_count()) + ran)
       left = left - ran
@@ -114,7 +131,7 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
       exited = true
       expect = -1
     } else {
-      if on and fresh_head then {
+      if on and not DIRECT and fresh_head then {
         let h = (map.get(heat, here) ?? 0) + 1
         heat[here] = h
         if h == j.hot then match translate.region(m, here, j.space, heat, done) {
