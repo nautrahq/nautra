@@ -243,6 +243,10 @@ effect fn publish_component(request: Value) -> (Int, String) = {
           eprintln("nautra: serving on http://${listen}")
           // As for [invoke]: a request is held for as long as its handler may
           // take.
+          // ALMIDE-HTTP (almide/almide#5605): a stop waits for the requests
+          // in flight, as long as they take. With `stop_timeout_ms` in
+          // ServeLimits, this adds `stop_timeout_ms: 0`, and SIGTERM ends
+          // the service at once, as it did.
           let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: if d.timeout_ms > 0 then d.timeout_ms + 60000 else 9223372036854775807, max_body_bytes: MAX_SERVED_BODY, host: address }
           http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
           (0, "")
@@ -270,6 +274,13 @@ effect fn publish_tools(request: Value) -> (Int, String) = {
           kv.set(SERVICE, "request", json.stringify(request))!
           eprintln("nautra: tools published at http://${listen}/mcp")
           // A call runs a tool, which may take as long as it likes.
+          // ALMIDE-HTTP (almide/almide#5605): a body is read whole before
+          // the handler sees the token, so callers that never finish one
+          // hold every place, and a stop waits for the calls in flight. With
+          // `handler_reads_body` and `stop_timeout_ms` in ServeLimits, this
+          // adds `handler_reads_body: true, stop_timeout_ms: 0`, and
+          // answer_tools reads the body with `http.receive(req)` after the
+          // token is checked.
           let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: 9223372036854775807, max_body_bytes: MAX_BYTES, host: address }
           http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
           (0, "")
@@ -386,12 +397,13 @@ local fn failed_request(why: String) -> HttpResponse = {
 // The component's response as the caller gets it: its status, its headers
 // but those that belong to the connection, which the server sets, and its
 // body.
-// ALMIDE-HTTP (almide/almide#5605, #5606): Almide's http takes a response's
+// ALMIDE-HTTP (almide/almide#5606, #5604): Almide's http takes a response's
 // type only as a literal in the source (`typed`), so a type outside that
 // table is sent as application/octet-stream; and of a header given more
-// than once, only the last is sent. With a run-time Content-Type and
-// repeated headers, this is `http.with_headers(response.status,
-// response.body, headers)` with the type left among them.
+// than once, only the last is sent. With `[trust] media = { "self" =
+// ["*/*"] }` in almide.toml (#5606), the last line is
+// `http.with_headers(response.status, http.typed(kind ?? …, response.body),
+// headers)`, and with #5604 every repeated header is sent as it is.
 local fn response_of(response: wasmhost.GuestResponse) -> HttpResponse = {
   let kind = list.find(response.headers, ((name, _)) => string.to_lower(name) == "content-type") |> option.map(((_, written)) => written)
   let headers = response.headers |> list.filter(((name, written)) => {
