@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rewrites each instruction of an ELF file's executable sections into the form the
+// LFI verifier takes, and has the verifier check every result. It lays nothing out
+// anew: branches keep their offsets, so this answers what each instruction becomes
+// and how much longer the code gets, not yet how the pieces are joined.
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "disarm64.h"
+#include "lfiv.h"
+
+typedef struct { unsigned char e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version; uint64_t e_entry, e_phoff, e_shoff; uint32_t e_flags; uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; } Elf64_Ehdr;
+typedef struct { uint32_t sh_name, sh_type; uint64_t sh_flags, sh_addr, sh_offset, sh_size; uint32_t sh_link, sh_info; uint64_t sh_addralign, sh_entsize; } Elf64_Shdr;
+
+enum { CTX = 25, BASE = 27, ADDR = 28, LR = 30, SP = 31 };
+// A thread's block, found through the context register's one slot: its thread
+// pointer, and the guest's values of the registers the verifier keeps for itself.
+enum { T_POINTER = 0, HOME25 = 8, HOME27 = 16, HOME28 = 24 };
+#define NOP 0xd503201f
+#define UDF 0x00000000
+
+static uint32_t out[64];
+static int n;
+static const char *why;
+static void emit(uint32_t w) { if (n < 64) out[n++] = w; }
+
+static uint32_t add_uxtw(int rd, int rn, int rm) { return 0x8b204000u | rm << 16 | rn << 5 | rd; }
+static uint32_t add_ext(int rd, int rn, int rm, int option, int imm3) { return 0x8b200000u | rm << 16 | option << 13 | imm3 << 10 | rn << 5 | rd; }
+static uint32_t add_reg(int rd, int rn, int rm) { return 0x8b000000u | rm << 16 | rn << 5 | rd; }
+static uint32_t add_imm(int rd, int rn, unsigned imm) { return 0x91000000u | imm << 10 | rn << 5 | rd; }
+static uint32_t sub_imm(int rd, int rn, unsigned imm) { return 0xd1000000u | imm << 10 | rn << 5 | rd; }
+static void add_simm(int rd, int rn, long v) {
+    unsigned long m = v < 0 ? -v : v;
+    if (m >= 4096) { why = "an offset of 4096 or more"; return; }
+    if (m) emit(v < 0 ? sub_imm(rd, rn, m) : add_imm(rd, rn, m));
+}
+static uint32_t push1(int s) { return 0xf81f0fe0u | s; }
+static uint32_t pop1(int s) { return 0xf84107e0u | s; }
+static uint32_t ldr_off(int rt, int rn, int off) { return 0xf9400000u | (off / 8) << 10 | rn << 5 | rt; }
+static uint32_t str_off(int rt, int rn, int off) { return 0xf9000000u | (off / 8) << 10 | rn << 5 | rt; }
+static uint32_t ldr_uxtw(int rt, int rm) { return 0xf8604800u | rm << 16 | BASE << 5 | rt; }
+static uint32_t set_rn(uint32_t w, int r) { return (w & ~(0x1fu << 5)) | r << 5; }
+static uint32_t set_rd(uint32_t w, int r) { return (w & ~0x1fu) | r; }
+
+static bool is_mem(int t) { return t >= DA_OP_MEMUOFF && t <= DA_OP_MEMINC; }
+static bool is_gp(int t) { return t == DA_OP_REGGP || t == DA_OP_REGGPINC || t == DA_OP_REGGPEXT || t == DA_OP_REGSP; }
+static bool reserved(int r) { return r == CTX || r == BASE || r == ADDR; }
+
+// Whether the instruction names general register r, as an operand or in an address.
+static bool names(struct Da64Inst *d, int r) {
+    for (int o = 0; o < 5; o++) {
+        int t = d->ops[o].type;
+        if ((is_gp(t) || is_mem(t)) && d->ops[o].reg == r && !(t == DA_OP_REGSP && r == 31)) return true;
+        if ((t == DA_OP_MEMREG || t == DA_OP_MEMREGPOST) && d->ops[o].memreg.offreg == r) return true;
+    }
+    return false;
+}
+static int scratch(struct Da64Inst *d, int not1, int not2) {
+    static const int order[] = {9, 10, 11, 12, 13, 14, 15, 8, 16, 17, 7, 6};
+    for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
+        if (!names(d, order[i]) && order[i] != not1 && order[i] != not2) return order[i];
+    return -1;
+}
+
+// The instruction with register from replaced by to wherever a register field holds
+// it, checked by decoding the result: nothing but that register may have changed.
+static bool renamed(uint32_t w, int from, int to, uint32_t *res) {
+    struct Da64Inst before, want, got;
+    memset(&before, 0, sizeof before);
+    da64_decode(w, &before);
+    want = before;
+    for (int o = 0; o < 5; o++) {
+        int t = want.ops[o].type;
+        if ((is_gp(t) || is_mem(t)) && want.ops[o].reg == from) want.ops[o].reg = to;
+        if ((t == DA_OP_MEMREG || t == DA_OP_MEMREGPOST) && want.ops[o].memreg.offreg == from) want.ops[o].memreg.offreg = to;
+    }
+    static const int at[] = {0, 5, 10, 16};
+    for (int set = 1; set < 16; set++) {
+        uint32_t v = w;
+        bool fits = true;
+        for (int f = 0; f < 4; f++)
+            if (set >> f & 1) {
+                if ((w >> at[f] & 31) != (uint32_t)from) fits = false;
+                v = (v & ~(0x1fu << at[f])) | (uint32_t)to << at[f];
+            }
+        if (!fits) continue;
+        memset(&got, 0, sizeof got);
+        da64_decode(v, &got);
+        if (memcmp(&got, &want, sizeof got) == 0) { *res = v; return true; }
+    }
+    return false;
+}
+
+static char said[200];
+static void say(char *msg, size_t len) { if (!said[0]) snprintf(said, sizeof said, "%s", msg); }
+static struct LFIVOptions opts = {.box = LFI_BOX_FULL, .err = say};
+static bool passes(uint32_t *code, int count) {
+    said[0] = 0;
+    return lfiv_verify_arm64((char *)code, (size_t)count * 4, 0x2000000, &opts);
+}
+
+// The stack pointer moved by an amount, with no register to spare: a store of zeros
+// below it or a load from it, each moving it as it goes.
+static void move_sp(long by) {
+    int steps = 0;
+    while (by < 0 && steps++ < 6) {
+        long k = -by > 512 ? 512 : -by;
+        if (k % 16) { why = "a stack pointer moved by an odd amount"; return; }
+        emit(0xa9800000u | ((uint32_t)(-k / 8) & 0x7f) << 15 | 31 << 10 | 31 << 5 | 31);
+        by += k;
+    }
+    while (by > 0 && steps++ < 6) {
+        long k = by > 240 ? 240 : by;
+        emit(0xf8400400u | (uint32_t)k << 12 | 31 << 5 | 31);
+        by -= k;
+    }
+    if (by) why = "a stack pointer moved a long way";
+}
+
+static void plain(uint32_t w);
+
+// An instruction that names registers the verifier keeps: their guest values live in
+// the thread's block, are brought into registers borrowed for the instruction, and
+// go back afterwards.
+static int home_of(int r) { return r == CTX ? HOME25 : r == BASE ? HOME27 : HOME28; }
+
+static void with_homes(uint32_t w, struct Da64Inst *d) {
+    int regs[3], k = 0;
+    static const int all[] = {CTX, BASE, ADDR};
+    for (int i = 0; i < 3; i++) if (names(d, all[i])) regs[k++] = all[i];
+    int g = DA64_GROUP(d->mnem);
+    bool test = g == DA64G_CBZ || g == DA64G_TBZ;
+    bool jump = d->mnem == DA64I_BR || d->mnem == DA64I_BLR || d->mnem == DA64I_RET;
+    if (d->ops[0].type == DA_OP_REGSP && d->ops[0].reg == 31 && (w & 31) == 31) { why = "the stack pointer written from a kept register"; return; }
+    // A save or a load that also moves the stack pointer is done as two: the move, and the save or load.
+    long before = 0, after = 0;
+    for (int o = 0; o < 5; o++) {
+        int t = d->ops[o].type;
+        if ((t != DA_OP_MEMSOFFPRE && t != DA_OP_MEMSOFFPOST) || d->ops[o].reg != 31) continue;
+        if (t == DA_OP_MEMSOFFPRE) before = d->ops[o].simm16; else after = d->ops[o].simm16;
+        if ((w & 0x3a000000u) == 0x28000000u) w = (w & ~(3u << 23) & ~(0x7fu << 15)) | 2u << 23;
+        else if ((w & 0x3b200000u) == 0x38000000u) w = w & ~(3u << 10) & ~(0x1ffu << 12);
+        else { why = "a kept register with a stack operand of another form"; return; }
+    }
+    int sc[4];
+    for (int i = 0; i <= k; i++) {
+        sc[i] = -1;
+        static const int order[] = {9, 10, 11, 12, 13, 14, 15, 8, 16, 17, 7, 6};
+        for (unsigned j = 0; j < sizeof order / sizeof order[0] && sc[i] < 0; j++) {
+            bool taken = names(d, order[j]);
+            for (int q = 0; q < i; q++) if (sc[q] == order[j]) taken = true;
+            if (!taken) sc[i] = order[j];
+        }
+        if (sc[i] < 0) { why = "no register to borrow"; return; }
+    }
+    int a = sc[0];
+    uint32_t v = w;
+    for (int i = 0; i < k; i++)
+        if (!renamed(v, regs[i], sc[i + 1], &v)) { why = "a kept register in a field that cannot be renamed"; return; }
+    int room = k > 1 ? 32 : 16;
+    // An operand addressed from the stack pointer sits further up while the borrowed registers are saved.
+    struct Da64Inst e;
+    memset(&e, 0, sizeof e);
+    da64_decode(v, &e);
+    for (int o = 0; o < 5; o++) {
+        if (!is_mem(e.ops[o].type) || e.ops[o].reg != 31) continue;
+        if ((v & 0x3b000000u) == 0x39000000u) {
+            int size = v >> 30 & 3;
+            if ((v >> 26 & 1) && (v >> 23 & 1)) size = 4;
+            uint32_t imm = (v >> 10 & 0xfff) + (room >> size);
+            if (imm > 0xfff || (room & ((1 << size) - 1))) { why = "a stack offset out of reach once moved"; return; }
+            v = (v & ~(0xfffu << 10)) | imm << 10;
+        } else if ((v & 0x3b800000u) == 0x29000000u) {
+            int scale = (v >> 26 & 1) ? 2 + (v >> 30 & 3) : 2 + (v >> 31 & 1);
+            int imm = ((int)(v >> 15 & 0x7f) ^ 0x40) - 0x40;
+            imm += room >> scale;
+            if (imm > 63 || imm < -64) { why = "a stack offset out of reach once moved"; return; }
+            v = (v & ~(0x7fu << 15)) | ((uint32_t)imm & 0x7f) << 15;
+        } else if ((v & 0x3b200c00u) == 0x38000000u) {
+            int imm = ((int)(v >> 12 & 0x1ff) ^ 0x100) - 0x100;
+            imm += room;
+            if (imm > 255) { why = "a stack offset out of reach once moved"; return; }
+            v = (v & ~(0x1ffu << 12)) | ((uint32_t)imm & 0x1ff) << 12;
+        } else { why = "a kept register with a stack operand of another form"; return; }
+    }
+    if (before) move_sp(before);
+    // Borrow: the first pair goes down with the stack pointer, the rest above it.
+    emit(0xa9800000u | ((uint32_t)(-room / 8) & 0x7f) << 15 | (uint32_t)sc[1] << 10 | 31 << 5 | a);
+    if (k == 2) emit(str_off(sc[2], 31, 16));
+    if (k == 3) emit(0xa9010000u | (uint32_t)sc[3] << 10 | 31 << 5 | sc[2]);
+    emit(ldr_off(a, CTX, 16));
+    emit(add_uxtw(ADDR, BASE, a));
+    for (int i = 0; i < k; i++) emit(ldr_off(sc[i + 1], ADDR, home_of(regs[i])));
+#define GIVE_BACK() do { \
+        if (k == 2) emit(ldr_off(sc[2], 31, 16)); \
+        if (k == 3) emit(0xa9410000u | (uint32_t)sc[3] << 10 | 31 << 5 | sc[2]); \
+        emit(0xa8c00000u | ((uint32_t)(room / 8) & 0x7f) << 15 | (uint32_t)sc[1] << 10 | 31 << 5 | a); \
+    } while (0)
+    if (jump) {
+        // The target is carried in the address register over the giving back of what was borrowed.
+        if (k != 1) { why = "a jump through a kept register with another beside it"; return; }
+        emit(add_uxtw(ADDR, BASE, sc[1]));
+        GIVE_BACK();
+        emit(set_rn(v, ADDR));
+        return;
+    }
+    if (test) {
+        // The test goes to a copy of the giving back that then takes the branch.
+        bool tb = g == DA64G_TBZ;
+        uint32_t to = tb ? (w >> 5 & 0x3fff) : (w >> 5 & 0x7ffff);
+        int back = k == 1 ? 1 : 2;
+        int64_t off = tb ? ((int64_t)(to ^ 0x2000) - 0x2000) : ((int64_t)(to ^ 0x40000) - 0x40000);
+        uint32_t here = (uint32_t)(back + 2);
+        emit(tb ? (v & ~(0x3fffu << 5)) | here << 5 : (v & ~(0x7ffffu << 5)) | here << 5);
+        GIVE_BACK();
+        emit(0x14000000u | (uint32_t)(back + 2));
+        GIVE_BACK();
+        emit(0x14000000u | ((uint32_t)off & 0x3ffffff));
+        return;
+    }
+    plain(v);
+    emit(add_uxtw(ADDR, BASE, a));
+    for (int i = 0; i < k; i++) emit(str_off(sc[i + 1], ADDR, home_of(regs[i])));
+    GIVE_BACK();
+    if (after) move_sp(after);
+}
+
+// An instruction that names none of the kept registers.
+static void plain(uint32_t w) {
+    struct Da64Inst d;
+    da64_decode(w, &d);
+    int g = DA64_GROUP(d.mnem);
+    if (d.mnem == DA64I_SVC) {
+        // The system call: a call of the runtime, with the link register kept on the stack.
+        emit(push1(LR)); emit(ldr_off(LR, BASE, 0)); emit(0xd63f0000u | LR << 5); emit(pop1(LR));
+        return;
+    }
+    if ((w & 0xffffffe0u) == 0xd53bd040u) { int r = w & 31; emit(ldr_off(r, CTX, 16)); emit(ldr_uxtw(r, r)); return; }
+    if ((w & 0xffffffe0u) == 0xd51bd040u) {
+        int s = scratch(&d, -1, -1);
+        emit(push1(s)); emit(ldr_off(s, CTX, 16)); emit(add_uxtw(ADDR, BASE, s)); emit(str_off(w & 31, ADDR, T_POINTER)); emit(pop1(s));
+        return;
+    }
+    if (d.mnem == DA64I_SYS && (w & 0xffffffe0u) == 0xd50b7420u) { emit(add_uxtw(ADDR, BASE, w & 31)); emit(set_rd(w, ADDR)); return; }
+    if (d.mnem == DA64I_SYS) { emit(NOP); return; }
+    if ((w & 0xfffff01fu) == 0xd503201fu && !passes(&w, 1)) { emit(NOP); return; }
+
+    // The stack pointer written.
+    if (d.ops[0].type == DA_OP_REGSP && d.ops[0].reg == 31 && (w & 0x1f) == 31 && !is_mem(d.ops[1].type) && !is_mem(d.ops[2].type)) {
+        bool imm = d.mnem == DA64I_ADD_IMM || d.mnem == DA64I_SUB_IMM;
+        int rn = w >> 5 & 31;
+        long by = imm ? (long)(w >> 10 & 0xfff) << ((w >> 22 & 1) ? 12 : 0) : 0;
+        if (d.mnem == DA64I_SUB_IMM) by = -by;
+        if (imm && (by <= 1440 && by >= -3072) && by % 16 == 0) {
+            if (rn != 31) emit(add_uxtw(SP, BASE, rn));
+            move_sp(by);
+            if (!n) emit(NOP);
+            return;
+        }
+        int s = scratch(&d, -1, -1);
+        if (s < 0) { why = "no register to borrow"; return; }
+        emit(push1(s));
+        uint32_t v = set_rd(w, s);
+        bool reads_sp = (d.ops[1].type == DA_OP_REGSP && d.ops[1].reg == 31) || (d.mnem != DA64I_AND_IMM && rn == 31 && (imm || d.mnem == DA64I_ADD_EXT || d.mnem == DA64I_SUB_EXT));
+        if (reads_sp) { emit(add_imm(s, 31, 16)); v = set_rn(v, s); }
+        emit(v);
+        emit(add_uxtw(ADDR, BASE, s));
+        emit(pop1(s));
+        emit(add_uxtw(SP, BASE, ADDR));
+        return;
+    }
+
+    // A jump or call through a register.
+    if ((d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET) && (w >> 5 & 31) != ADDR && (w >> 5 & 31) != LR) {
+        emit(add_uxtw(ADDR, BASE, w >> 5 & 31));
+        emit(set_rn(w, ADDR));
+        return;
+    }
+
+    // Memory.
+    for (int o = 0; o < 5; o++) {
+        struct Da64Op *op = &d.ops[o];
+        int t = op->type, rn = op->reg;
+        if (!is_mem(t)) continue;
+        if (t == DA_OP_MEMUOFF || t == DA_OP_MEMSOFF) {
+            if (rn == 31 || rn == ADDR) break;
+            emit(add_uxtw(ADDR, BASE, rn)); emit(set_rn(w, ADDR));
+            return;
+        }
+        if (t == DA_OP_MEMSOFFPRE || t == DA_OP_MEMSOFFPOST) {
+            if (rn == 31 || rn == ADDR) break;
+            emit(add_uxtw(ADDR, BASE, rn)); emit(set_rn(w, ADDR)); add_simm(rn, rn, op->simm16);
+            return;
+        }
+        if (t == DA_OP_MEMREG) {
+            int rm = w >> 16 & 31, option = w >> 13 & 7, rt = w & 31, size = w >> 30 & 3;
+            bool vec = w >> 26 & 1;
+            if (vec && (w >> 23 & 1)) size = 4;
+            int shift = (w >> 12 & 1) ? size : 0;
+            bool to_gp = !vec && (w >> 22 & 3) != 0 && !(size == 3 && (w >> 22 & 3) == 2) && rt != 31;
+            int tmp = to_gp ? rt : scratch(&d, -1, -1);
+            if (tmp < 0) { why = "no register to borrow"; return; }
+            if (!to_gp) emit(push1(tmp));
+            if (rn == 31 && !to_gp) { emit(add_imm(tmp, 31, 16)); emit(add_ext(tmp, tmp, rm, option, shift)); }
+            else emit(add_ext(tmp, rn, rm, option, shift));
+            emit((w & ~(0x1fu << 5) & ~(0x1fu << 16) & ~(7u << 13) & ~(1u << 12)) | BASE << 5 | (uint32_t)tmp << 16 | 2 << 13);
+            if (!to_gp) emit(pop1(tmp));
+            return;
+        }
+        if (t == DA_OP_MEMINC || t == DA_OP_MEMREGPOST) {
+            if (rn == 31) { why = "a vector load or store that moves the stack pointer"; return; }
+            emit(add_uxtw(ADDR, BASE, rn));
+            emit((w & ~(1u << 23) & ~(0x1fu << 16) & ~(0x1fu << 5)) | ADDR << 5);
+            if (t == DA_OP_MEMINC) add_simm(rn, rn, op->simm16);
+            else emit(add_reg(rn, rn, w >> 16 & 31));
+            return;
+        }
+    }
+    emit(w);
+}
+
+enum { SAME, LONGER, DATA, FAILED };
+static int rewrite(uint32_t w) {
+    struct Da64Inst d;
+    n = 0;
+    why = 0;
+    da64_decode(w, &d);
+    if (d.mnem == DA64I_UNKNOWN) { emit(UDF); return DATA; }
+    if (names(&d, CTX) || names(&d, BASE) || names(&d, ADDR)) with_homes(w, &d);
+    else plain(w);
+    if (why) return FAILED;
+    // Whatever left the link register changed has it made an address in the sandbox again.
+    if (!passes(out, n) && strstr(said, "x30 is unguarded at end")) emit(add_uxtw(LR, BASE, LR));
+    if (!passes(out, n)) { why = said; return FAILED; }
+    return n == 1 && out[0] == w ? SAME : LONGER;
+}
+
+int main(int argc, char **argv) {
+    int fd = open(argv[1], O_RDONLY);
+    struct stat st;
+    fstat(fd, &st);
+    uint8_t *file = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    Elf64_Ehdr *eh = (Elf64_Ehdr *)file;
+    Elf64_Shdr *sh = (Elf64_Shdr *)(file + eh->e_shoff);
+    uint64_t in = 0, total_out = 0, kinds[4] = {0}, by_len[65] = {0};
+    struct { char text[96]; uint64_t count; char sample[96]; } reasons[64];
+    int nreasons = 0;
+    uint32_t *whole = malloc((size_t)st.st_size * 8);
+    uint64_t whole_n = 0;
+    for (int s = 0; s < eh->e_shnum; s++) {
+        if (!(sh[s].sh_flags & 4) || sh[s].sh_type != 1) continue;
+        uint32_t *words = (uint32_t *)(file + sh[s].sh_offset);
+        for (uint64_t i = 0; i < sh[s].sh_size / 4; i++) {
+            int kind = rewrite(words[i]);
+            in++;
+            kinds[kind]++;
+            if (kind == FAILED) {
+                char key[96];
+                snprintf(key, sizeof key, "%s", why);
+                char *colon = strstr(key, ": ");
+                if (colon && strstr(colon + 2, ": ")) memmove(key, strstr(colon + 2, ": ") + 2, strlen(strstr(colon + 2, ": ") + 2) + 1);
+                int r = 0;
+                while (r < nreasons && strcmp(reasons[r].text, key)) r++;
+                if (r == nreasons && nreasons < 64) {
+                    struct Da64Inst d;
+                    da64_decode(words[i], &d);
+                    snprintf(reasons[r].text, sizeof reasons[r].text, "%s", key);
+                    da64_format(&d, reasons[r].sample);
+                    reasons[r].count = 0;
+                    nreasons++;
+                }
+                if (r < 64) reasons[r].count++;
+                whole[whole_n++] = UDF;
+                total_out++;
+                continue;
+            }
+            total_out += n;
+            by_len[n]++;
+            for (int k = 0; k < n; k++) whole[whole_n++] = out[k];
+        }
+    }
+    printf("%s\n  instructions in: %llu, out: %llu, %.1f%% longer\n", argv[1], (unsigned long long)in, (unsigned long long)total_out, 100.0 * (total_out - in) / in);
+    printf("  kept as they are %.2f%%, rewritten %.2f%%, data in the text %.2f%%, not yet rewritten %.3f%% (%llu)\n", 100.0 * kinds[SAME] / in, 100.0 * kinds[LONGER] / in, 100.0 * kinds[DATA] / in, 100.0 * kinds[FAILED] / in, (unsigned long long)kinds[FAILED]);
+    printf("  lengths of what one instruction became:");
+    for (int k = 1; k < 65; k++) if (by_len[k]) printf(" %d:%.2f%%", k, 100.0 * by_len[k] / in);
+    printf("\n");
+    for (int r = 0; r < nreasons; r++) printf("  not yet: %6llu  %s   e.g. %s\n", (unsigned long long)reasons[r].count, reasons[r].text, reasons[r].sample);
+    said[0] = 0;
+    bool all = lfiv_verify_arm64((char *)whole, whole_n * 4, 0x2000000, &opts);
+    printf("  the whole of it given to the verifier at once: %s%s%s\n", all ? "accepted" : "rejected", all ? "" : ": ", all ? "" : said);
+    return 0;
+}
