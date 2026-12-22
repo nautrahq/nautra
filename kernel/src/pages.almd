@@ -309,7 +309,7 @@ fn copied(m: Span) -> Bytes = {
     while at < end {
       let f = word(m, at)
       if f > 0 then {
-        let mine = frames.taken()
+        let mine = frames.taken_to_fill()
         if mine == 0 then bytes.put_int(out, at, -1, I64Le)
         else {
           if n > 0 and f == from + n and mine == to + n then n = n + frames.size()
