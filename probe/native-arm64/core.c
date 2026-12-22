@@ -127,11 +127,11 @@ static uint32_t translate(uint32_t g, int mode);
 #ifdef SWAP_REGISTERS
 static const int swap_hot[] = {25, 27, 28}, swap_cold[] = {18, 15, 14};
 static bool in_swap(int r) { for (int i = 0; i < 3; i++) if (swap_hot[i] == r || swap_cold[i] == r) return true; return false; }
-static bool swapped(uint32_t w, uint32_t *res) {
+static bool swapped(uint32_t w, uint32_t *res, struct Da64Inst *as) {
     uint32_t v = w;
-    struct Da64Inst first;
-    da64_decode(w, &first);
-    if (first.mnem == DA64I_UNKNOWN || !(named(&first) & (1u << 25 | 1u << 27 | 1u << 28 | 1u << 18 | 1u << 15 | 1u << 14))) { *res = w; return true; }
+    memset(as, 0, sizeof *as);
+    da64_decode(w, as);
+    if (as->mnem == DA64I_UNKNOWN || !(named(as) & (1u << 25 | 1u << 27 | 1u << 28 | 1u << 18 | 1u << 15 | 1u << 14))) { *res = w; return true; }
     for (int i = 0; i < 3; i++) {
         struct Da64Inst d;
         memset(&d, 0, sizeof d);
@@ -150,14 +150,17 @@ static bool swapped(uint32_t w, uint32_t *res) {
         }
     }
     *res = v;
+    memset(as, 0, sizeof *as);
+    da64_decode(v, as);
     return true;
 }
 #else
-static bool swapped(uint32_t w, uint32_t *res) { *res = w; return true; }
+static bool swapped(uint32_t w, uint32_t *res, struct Da64Inst *as) { *res = w; memset(as, 0, sizeof *as); da64_decode(w, as); return true; }
 #endif
-static uint32_t guest_word(uint32_t g) {
+// The guest's instruction at g as the translator reads it, and what it decodes to.
+static uint32_t guest_word(uint32_t g, struct Da64Inst *as) {
     uint32_t w = *(uint32_t *)(base + g), v;
-    if (!swapped(w, &v)) fatal("registers that cannot change places in this instruction", g, w);
+    if (!swapped(w, &v, as)) fatal("registers that cannot change places in this instruction", g, w);
     return v;
 }
 // Whether a register's guest value is always in the thread's block (x30's is only in the second way).
@@ -213,23 +216,114 @@ static bool only_left_with(uint32_t g) {
     return false;
 }
 
+// A block that names a kept register often has it lent a register the block does not
+// name at all: on the way in that register's own value is put aside in the thread's
+// block and the kept register's value read into it, the block's instructions are read
+// with the one in place of the other, and on every way out the two go back. So code that
+// uses every register in long straight runs, as hashing does, pays at the ends of a
+// block and not at each instruction. Only the block's first instruction can be jumped
+// to from outside while anything is lent.
+enum { SPILL = 64 };
+struct lending { int n, h[4], f[4]; };
+static uint32_t block_w[512];
+static struct Da64Inst block_d[512];
+static int block_n;
+static bool lend_nothing;
+static uint64_t lendings;
+#ifdef TMP_REGISTER
+static void lend(struct lending *l, bool in) {
+    if (!l->n) return;
+    E(ldr_off(TMP_REGISTER, CTX, 16));
+    E(add_uxtw(ADDR, BASE, TMP_REGISTER));
+    for (int i = 0; i < l->n; i++) {
+        if (in) { E(str_off(l->f[i], ADDR, SPILL + 8 * i)); E(ldr_off(l->f[i], ADDR, home_of(l->h[i]))); }
+        else { E(str_off(l->f[i], ADDR, home_of(l->h[i]))); E(ldr_off(l->f[i], ADDR, SPILL + 8 * i)); }
+    }
+}
+// The instruction with each kept register that is lent one replaced by it.
+static uint32_t lent(struct lending *l, uint32_t w, uint32_t g) {
+    for (int i = 0; i < l->n; i++) {
+        struct Da64Inst d;
+        memset(&d, 0, sizeof d);
+        da64_decode(w, &d);
+        if (d.mnem != DA64I_UNKNOWN && (named(&d) >> l->h[i] & 1) && !renamed(w, l->h[i], l->f[i], &w)) fatal("a kept register that cannot be lent another here", g, w);
+    }
+    return w;
+}
+// What is lent in the block that starts at g: the block is read through once before any
+// of it is translated, and what was read is kept for the translating.
+static void plan(uint32_t g, struct lending *l) {
+    l->n = 0;
+    uint32_t all = 0;
+    int uses[32] = {0}, leaves = 0, count = 0;
+    for (; count < 512; count++, g += 4) {
+        if (!in_text(g) || (count && *slot_in(g, link_kept))) break;
+        struct Da64Inst *d = &block_d[count];
+        uint32_t w = block_w[count] = guest_word(g, d);
+        if (d->mnem == DA64I_UNKNOWN) continue;
+        uint32_t m = named(d);
+        all |= m;
+        for (int i = 0; i < KEPT; i++) if (m >> kept[i] & 1) uses[kept[i]]++;
+        bool direct = (w & 0x7c000000u) == 0x14000000u;
+        if ((direct && (w >> 31)) || d->mnem == DA64I_BLR || d->mnem == DA64I_SVC) leaves++;
+        if ((direct && !(w >> 31)) || d->mnem == DA64I_RET || d->mnem == DA64I_BR) { count++; break; }
+    }
+    block_n = count;
+    if (lend_nothing) return;
+    for (int i = 0; i < KEPT && l->n < 4; i++) {
+        int h = kept[i], f = -1;
+        // Lending costs a few instructions at each end of the block and around each call in it.
+        if (uses[h] < 3 + 3 * leaves) continue;
+        for (int r = 0; r < 30 && f < 0; r++) {
+            if ((all >> r & 1) || (kept_mask() >> r & 1)) continue;
+            bool gone = false;
+            for (int k = 0; k < l->n; k++) if (l->f[k] == r) gone = true;
+            if (!gone) f = r;
+        }
+        if (f < 0) break;
+        bool can = true;
+        for (int k = 0; k < count && can; k++) {
+            struct Da64Inst *d = &block_d[k];
+            uint32_t v;
+            if (d->mnem == DA64I_UNKNOWN || d->mnem == DA64I_RET || d->mnem == DA64I_BR || d->mnem == DA64I_BLR) continue;
+            if ((named(d) >> h & 1) && !renamed(block_w[k], h, f, &v)) can = false;
+        }
+        if (!can) continue;
+        l->h[l->n] = h;
+        l->f[l->n++] = f;
+    }
+    if (l->n) lendings++;
+}
+#else
+static void lend(struct lending *l, bool in) { (void)l; (void)in; }
+static uint32_t lent(struct lending *l, uint32_t w, uint32_t g) { (void)l; (void)g; return w; }
+static void plan(uint32_t g, struct lending *l) { (void)g; l->n = 0; block_n = 0; }
+#endif
+
 static uint32_t translate(uint32_t g, int mode) {
     if (*slot(g)) return *slot(g);
     link_kept = mode;
     if (!in_text(g)) fatal("a jump out of the guest's code", g, 0);
-    uint32_t start = used;
+    uint32_t start = used, g0 = g, body = used;
     struct later waits[600];
     int nwaits = 0;
+    struct lending l;
+    plan(g, &l);
     for (int count = 0;; count++, g += 4) {
         if (!in_text(g)) { E(UDF); break; }
-        if (count && *slot(g)) { E(branch(0x14000000u, used, (*slot(g) - CACHE_AT) / 4)); break; }
-        if (count >= 512) { stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
-        *slot(g) = at(used);
+        if (count && *slot(g)) { lend(&l, false); E(branch(0x14000000u, used, (*slot(g) - CACHE_AT) / 4)); break; }
+        if (count >= 512) { lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
+        if (!l.n || !count) *slot(g) = at(used);
         NOTE_ORIGIN(used, g);
-        uint32_t w = guest_word(g);
+        if (!count) { lend(&l, true); body = used; }
+        // Jumps through a register are read as the guest wrote them: what was lent goes back first.
         struct Da64Inst d;
-        memset(&d, 0, sizeof d);
-        da64_decode(w, &d);
+        uint32_t w0, w;
+        if (count < block_n) { w0 = block_w[count]; d = block_d[count]; }
+        else w0 = guest_word(g, &d);
+        w = w0;
+        bool through = d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET;
+        if (l.n && !through) { w = lent(&l, w0, g); memset(&d, 0, sizeof d); da64_decode(w, &d); }
         translated_in++;
         uint32_t before = used;
         bool any_kept = (named(&d) & kept_mask()) != 0;
@@ -237,11 +331,17 @@ static uint32_t translate(uint32_t g, int mode) {
             uint32_t to = g + (uint32_t)((int32_t)(w << 6) >> 4);
             bool call = w >> 31;
             if (!call) {
-                if (*slot(to)) E(branch(0x14000000u, used, (*slot(to) - CACHE_AT) / 4));
-                else stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = used});
+                // A jump back to the block's own start stays with what is lent.
+                if (l.n && to == g0) E(branch(0x14000000u, used, body));
+                else {
+                    lend(&l, false);
+                    if (*slot(to)) E(branch(0x14000000u, used, (*slot(to) - CACHE_AT) / 4));
+                    else stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = used});
+                }
                 translated_out += used - before;
                 break;
             }
+            lend(&l, false);
             if (mode) {
                 // The callee is entered with its return address in x30 itself, and so is what follows the call.
                 if (*slot_in(to, 0)) E(branch(0x94000000u, used, (*slot_in(to, 0) - CACHE_AT) / 4));
@@ -252,6 +352,7 @@ static uint32_t translate(uint32_t g, int mode) {
             }
             if (*slot(to)) E(branch(0x94000000u, used, (*slot(to) - CACHE_AT) / 4));
             else { waits[nwaits++] = (struct later){used, to, 2}; E(0x94000000u); }
+            lend(&l, true);
         } else if ((w & 0xff000010u) == 0x54000000u || ((w & 0x7e000000u) == 0x34000000u && !any_kept) || ((w & 0x7e000000u) == 0x36000000u && !any_kept)) {
             bool tb = (w & 0x7e000000u) == 0x36000000u;
             int32_t off = tb ? (int32_t)(w << 13) >> 18 << 2 : (int32_t)(w << 8) >> 13 << 2;
@@ -268,6 +369,7 @@ static uint32_t translate(uint32_t g, int mode) {
         } else if ((d.mnem == DA64I_RET || d.mnem == DA64I_BR) && (w >> 5 & 31) == LR) {
             // A return, or a jump through x30 as longjmp makes: in the second way x30's value is
             // in the thread's block, and the rewriter brings it from there.
+            lend(&l, false);
             if (mode) { if (rewrite(w) == FAILED) fatal(why, g, w); for (int i = 0; i < n; i++) E(out[i]); }
             else E(w);
             translated_out += used - before;
@@ -275,9 +377,11 @@ static uint32_t translate(uint32_t g, int mode) {
         } else if (d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET) {
             int r = w >> 5 & 31;
             bool call = d.mnem == DA64I_BLR;
+            lend(&l, false);
             if (r == LR) {
                 if (mode) fatal("a call through x30 while its value is kept in memory", g, w);
                 E(w);
+                lend(&l, true);
                 continue;
             }
             bool homed = has_home(r);
@@ -309,6 +413,7 @@ static uint32_t translate(uint32_t g, int mode) {
             stubs[nstubs - 1].cont = at(used);
             if (!call) { translated_out += used - before; break; }
             if (mode) { stub(0, (struct stub){.mode = 0, .kind = TO_ADDRESS, .target = g + 4, .site = used}); translated_out += used - before; break; }
+            lend(&l, true);
         } else if ((w & 0x1f000000u) == 0x10000000u) {
             // adr and adrp: the address they stand for, made from the sandbox's base.
             int64_t imm = ((int64_t)(int32_t)(((w >> 5 & 0x7ffff) << 2 | (w >> 29 & 3)) << 11)) >> 11;
@@ -341,13 +446,16 @@ static uint32_t translate(uint32_t g, int mode) {
             address(r, value);
             E((opc == 1 ? 0xf8604800u : opc == 0 ? 0xb8604800u : 0xb8a04800u) | (uint32_t)r << 16 | BASE << 5 | r);
         } else if (d.mnem == DA64I_SVC) {
+            lend(&l, false);
             stub(2, (struct stub){.kind = TO_SYSTEM});
+            lend(&l, true);
         } else {
             if (rewrite(w) == FAILED) fatal(why, g, w);
             if (!mode && n && out[n - 1] == add_uxtw(LR, BASE, LR) && !(is_frame_load(w) ? only_left_with(g) : only_returned(g))) {
                 // x30 is written and then carried over a branch or read: from here the guest's x30
                 // lives in the thread's block. What it holds now is put there first.
                 data_entries++;
+                lend(&l, false);
                 E(push1(9)); E(ldr_off(9, CTX, 16)); E(add_uxtw(ADDR, BASE, 9)); E(str_off(LR, ADDR, HOME30)); E(pop1(9));
                 stub(0, (struct stub){.mode = 1, .kind = TO_ADDRESS, .target = g, .site = used});
                 translated_out += used - before;
@@ -356,7 +464,8 @@ static uint32_t translate(uint32_t g, int mode) {
             for (int i = 0; i < n; i++) E(out[i]);
         }
         translated_out += used - before;
-        if (nwaits >= 590) { stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g + 4, .site = used}); break; }
+        // A test's branch reaches 32 KiB: the block ends while its ways out are still that near.
+        if (nwaits >= (l.n ? 300 : 590) || used - start > 4000) { lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g + 4, .site = used}); break; }
     }
     link_kept = false;
     // What the block's branches wait for: a place that asks for the target the first time it is taken.
@@ -364,7 +473,14 @@ static uint32_t translate(uint32_t g, int mode) {
         uint32_t site = waits[i].site, to = waits[i].target;
         uint32_t there;
         if (*slot(to) && waits[i].kind >= 2) there = (*slot(to) - CACHE_AT) / 4;
-        else there = stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = waits[i].kind == 2 ? site : used, .call = waits[i].kind == 2});
+        else if (waits[i].kind == 2) there = stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = site, .call = 1});
+        else if (l.n && to == g0) there = body;
+        else {
+            // A branch that leaves the block gives back what was lent on its way.
+            there = used;
+            lend(&l, false);
+            stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = used});
+        }
         uint32_t delta = there - site;
         if (waits[i].kind == 0) cache[site] = (cache[site] & ~(0x7ffffu << 5)) | (delta & 0x7ffff) << 5;
         else if (waits[i].kind == 1) cache[site] = (cache[site] & ~(0x3fffu << 5)) | (delta & 0x3fff) << 5;

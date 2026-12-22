@@ -174,6 +174,39 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
         why = "the stack pointer written from a kept register";
         return;
     }
+#ifdef TMP_REGISTER
+    // One kept register, and nothing that tests or jumps: its value is brought into the
+    // translator's own register, with nothing borrowed and the stack left alone. It is put
+    // back afterwards where the address register still holds the thread's block. Where the
+    // instruction took that register for an address of its own, the value is put back
+    // only if it cannot have changed: the kept register was part of an address, or what a
+    // store stored.
+    if (k == 1 && !test && !jump) {
+        int h = regs[0], kept_n = n;
+        uint32_t v = w;
+        bool writes_back = false, in_address_only = true;
+        for (int o = 0; o < 5; o++) {
+            int t = d->ops[o].type;
+            if (is_gp(t) && d->ops[o].reg == h) in_address_only = false;
+            if (is_mem(t) && d->ops[o].reg == h && t != DA_OP_MEMUOFF && t != DA_OP_MEMSOFF && t != DA_OP_MEMREG) writes_back = true;
+            if (is_mem(t) && d->ops[o].reg == 31 && t != DA_OP_MEMUOFF && t != DA_OP_MEMSOFF && t != DA_OP_MEMREG) writes_back = true;
+        }
+        bool store = ((w & 0x3a000000u) == 0x28000000u && !(w >> 22 & 1)) || ((w & 0x3a000000u) == 0x38000000u && !(w >> 26 & 1) && !(w >> 22 & 3));
+        if (!writes_back && (h == TMP_REGISTER || renamed(w, h, TMP_REGISTER, &v))) {
+            emit(ldr_off(TMP_REGISTER, CTX, 16));
+            emit(add_uxtw(ADDR, BASE, TMP_REGISTER));
+            emit(ldr_off(TMP_REGISTER, ADDR, home_of(h)));
+            int from = n;
+            plain(v);
+            bool address_taken = false;
+            for (int i = from; i < n; i++) if ((out[i] & 0xffe0ffffu) == add_uxtw(ADDR, BASE, 0)) address_taken = true;
+            if (!why && !address_taken) { emit(str_off(TMP_REGISTER, ADDR, home_of(h))); return; }
+            if (!why && (in_address_only || store)) return;
+        }
+        n = kept_n;
+        why = 0;
+    }
+#endif
     // A save or a load that also moves the stack pointer is done as two: the move, and the save or load.
     long before = 0, after = 0;
     for (int o = 0; o < 5; o++) {
@@ -306,12 +339,17 @@ static void plain(uint32_t w) {
         int rn = w >> 5 & 31;
         long by = imm ? (long)(w >> 10 & 0xfff) << ((w >> 22 & 1) ? 12 : 0) : 0;
         if (d.mnem == DA64I_SUB_IMM) by = -by;
-        if (imm && (by <= 1440 && by >= -3072) && by % 16 == 0) {
-            if (rn != 31) emit(add_uxtw(SP, BASE, rn));
+        // Moved from where it is, it goes by stores of zeros below it or loads above it: what
+        // lies under the stack pointer is nobody's. Made from another register it may land
+        // among what is in use (a frame being left), so nothing may be written on the way.
+        if (imm && rn == 31 && (by <= 1440 && by >= -3072) && by % 16 == 0) {
             move_sp(by);
             if (!n) emit(NOP);
             return;
         }
+#ifdef TMP_REGISTER
+        if (rn != 31) { emit(set_rd(w, TMP_REGISTER)); emit(add_uxtw(SP, BASE, TMP_REGISTER)); return; }
+#endif
         int s = scratch(&d, -1, -1);
         if (s < 0) { why = "no register to borrow"; return; }
         emit(push1(s));

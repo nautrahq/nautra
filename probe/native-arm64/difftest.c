@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Runs each rewritten instruction beside the instruction it stands for, from the same
 // registers and memory, and compares what both leave: registers, flags, vector
 // registers, the stack pointer and memory. Instructions come from the ELF files named.
@@ -145,8 +144,12 @@ int main(int argc, char **argv) {
             // What it was rewritten to: the kept registers' values are in the thread's block.
             memcpy(sb_state, init, STATE);
             uint64_t *gb = (uint64_t *)(sb_state + G0);
-            block[HOME25 / 8] = gb[25]; block[HOME27 / 8] = gb[27]; block[HOME28 / 8] = gb[28];
+            for (int k = 0; k < KEPT; k++) block[home_of(kept[k]) / 8] = gb[kept[k]];
             gb[25] = (uint64_t)ctx; gb[27] = base; gb[28] = base;
+#ifdef TMP_REGISTER
+            // The translator's own register holds nothing the rewritten instruction may count on.
+            gb[TMP_REGISTER] = rnd();
+#endif
             memcpy(win, fresh, WSZ);
             if (sigsetjmp(out_of_it, 1)) {
                 b_faulted++;
@@ -154,7 +157,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             ((void (*)(void *))code_b)(sb_state);
-            gb[25] = block[HOME25 / 8]; gb[27] = block[HOME27 / 8]; gb[28] = block[HOME28 / 8];
+            for (int k = 0; k < KEPT; k++) gb[kept[k]] = block[home_of(kept[k]) / 8];
             uint64_t *ga = (uint64_t *)(sa_state + G0);
             uint64_t spa = *(uint64_t *)(sa_state + G_SP), spb = *(uint64_t *)(sb_state + G_SP), sp0 = *(uint64_t *)(init + G_SP);
             const char *what = 0;

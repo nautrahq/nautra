@@ -257,10 +257,10 @@ static bool profiling;
 static void ended(int code) {
     if (profiling) profile();
     if (stats) {
-        fprintf(stderr, "[run] %.1f ms in all; translated %llu guest instructions into %llu (%.0f%% longer), %u words of cache; asked the runtime %llu times for a branch's target, %llu times for a jump through a register; the form that keeps x30 in memory entered at %llu places; %llu system calls\n",
+        fprintf(stderr, "[run] %.1f ms in all; translated %llu guest instructions into %llu (%.0f%% longer), %u words of cache; asked the runtime %llu times for a branch's target, %llu times for a jump through a register; the form that keeps x30 in memory entered at %llu places; registers lent in %llu blocks; %llu system calls\n",
                 (now() - began) * 1e3, (unsigned long long)translated_in, (unsigned long long)translated_out,
                 translated_in ? 100.0 * (double)(translated_out - translated_in) / (double)translated_in : 0.0, used,
-                (unsigned long long)misses_direct, (unsigned long long)misses_indirect, (unsigned long long)data_entries, (unsigned long long)calls_made);
+                (unsigned long long)misses_direct, (unsigned long long)misses_indirect, (unsigned long long)data_entries, (unsigned long long)lendings, (unsigned long long)calls_made);
     }
     exit(code);
 }
@@ -484,6 +484,7 @@ int main(int argc, char **argv) {
     began = now();
     trace = getenv("RUN_TRACE") != 0;
     stats = getenv("RUN_STATS") != 0;
+    lend_nothing = getenv("RUN_LEND_NOTHING") != 0;
     const uint64_t G = 1ull << 32;
     char *all = mmap(NULL, 3 * G, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (all == MAP_FAILED) { perror("run: the sandbox"); return 2; }
