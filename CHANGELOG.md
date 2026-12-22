@@ -87,7 +87,7 @@ Releases before this file was started are described on the
   own version, where it was `0.1.0`. What a caller can see differs as for
   `[invoke]`: every answer carries `X-Content-Type-Options: nosniff`; a
   component's response whose `Content-Type` is not one Almide's server can
-  state (`application/xml`, `text/event-stream`, `text/html` and others) is
+  state (`application/xml`, `text/event-stream`, `image/svg+xml` and others) is
   sent as `application/octet-stream`, and a header it gives twice is sent
   once, with its last value; a response with no type is
   `application/octet-stream`. A component's response is sent whole once it
@@ -96,7 +96,11 @@ Releases before this file was started are described on the
   limit); a request with no `Host` is told the address served on, where it
   was a 500; a request the component gives no response to is a 500 with no
   body, as before, and stderr says why (`the run passed its 3000 ms
-  deadline`). An `[mcp]` body over 1 MiB is refused with
+  deadline`). A component's grants are read once when the service starts,
+  and a name they grant is resolved then, where each instance resolved it;
+  a grant that cannot be read (a name that does not resolve) stops the
+  service from starting, where each request failed. An `[mcp]` body over
+  1 MiB is refused with
   `413 Content Too Large`. Told to stop (SIGTERM), either service lets the
   requests in flight end first, and a second signal stops it at once.
 
