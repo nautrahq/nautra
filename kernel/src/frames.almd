@@ -57,14 +57,20 @@ var GENTLE: Bool = true
 
 fn size() -> Int = 65536
 
-// The most bytes the frames of all spaces may take together: 64 KiB short of
-// 2 GiB, the longest a block of bytes can be in a 32-bit memory.
-fn most() -> Int = 2147418112
+// The most bytes the frames of all spaces may take together. In the kernel's
+// one memory that is 64 KiB short of 2 GiB, the longest a block of bytes can be
+// there. In a memory of their own it is 16 MiB short of the 4 GiB a 32-bit one
+// can grow to: the block starts a little way into it.
+fn most() -> Int = if APART then 4278190080 else 2147418112
 
 // What a space is allowed says how the block should grow (widened), and how
 // much the spare frames may hold: a quarter of it, and 64 MiB at most.
 fn expect(allowed: Int) -> Unit = {
   GENTLE = allowed <= 536870912
+  // The first of the block, which has the host say where it is.
+  if bytes.len(FRAMES) == 0 then {
+    let _ = widened()
+  }
   KEEP = int.min(67108864, allowed / 4)
 }
 
