@@ -21,6 +21,10 @@
 //!       place with the ones the C it was written from does (built in when NAUTRA_PROBE
 //!       names the prototype's folder), both ways x30 can be kept.
 //!
+//!   direct-check blocks PROGRAM...
+//!       compares the blocks direct_translate.rs makes of the code of arm64 programs or
+//!       libraries (ELF files) with the ones the C makes, needing NAUTRA_PROBE as well.
+//!
 //!   direct-check word HEX...
 //!       shows both for single words.
 
@@ -33,6 +37,10 @@ mod arm64;
 mod verify;
 #[path = "../../../native/engine/direct_rewrite.rs"]
 mod rewrite;
+#[path = "../../../native/engine/direct_translate.rs"]
+mod translate;
+#[cfg(probe)]
+mod blocks;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -673,6 +681,8 @@ fn main() {
             let number = |n: usize, or: u64| args.get(n).map_or(or, |s| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("a number in hex"));
             if args[1] == "rewritten" { rewritten(number(2, 0), number(3, 1 << 32)) } else { rewritten_part(number(2, 0), number(3, 1 << 32)) }
         }
+        #[cfg(probe)]
+        Some("blocks") => args[2..].iter().for_each(|path| blocks::compared(path)),
         Some("runs") => runs(args.get(2).map_or(20_000_000, |s| s.parse().expect("a number"))),
         Some("word") => {
             for arg in &args[2..] {

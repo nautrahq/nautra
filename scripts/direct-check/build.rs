@@ -11,13 +11,16 @@ fn main() {
     // The prototype's C, where NAUTRA_PROBE names the folder it is in: only the
     // comparisons with it need it.
     println!("cargo:rerun-if-changed=rewrite_c.c");
+    println!("cargo:rerun-if-changed=translate_c.c");
     println!("cargo:rerun-if-env-changed=NAUTRA_PROBE");
     println!("cargo:rustc-check-cfg=cfg(probe)");
     let probe = std::env::var("NAUTRA_PROBE").ok();
     let mut build = cc::Build::new();
     if let Some(probe) = &probe {
         println!("cargo:rustc-cfg=probe");
-        build.file("rewrite_c.c").include(probe);
+        println!("cargo:rerun-if-changed={probe}/core.c");
+        println!("cargo:rerun-if-changed={probe}/rewrite.c");
+        build.file("rewrite_c.c").file("translate_c.c").include(probe);
     }
     build
         .file("oracle.c")
