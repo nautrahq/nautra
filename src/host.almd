@@ -130,8 +130,10 @@ type Pending = { key: String, fields: List[(String, Value)], seq: Int }
 // What one run keeps between the questions it is asked: its record, the
 // calls its tools have left (-1: no ceiling), the requests in flight, and
 // the Basic credentials it has sent, each encoded with the one its workload
-// wrote.
-type State = { journal: journal.Journal?, left: Int, used: List[(String, Int)], pending: List[Pending], basic: List[(String, String)] }
+// wrote. A service's requests share its tools' calls (`shared`, the name
+// they are counted under in SPENT; "" for a run, which counts its own in
+// `left` and `used`).
+type State = { journal: journal.Journal?, left: Int, used: List[(String, Int)], pending: List[Pending], basic: List[(String, String)], shared: String = "" }
 
 // What was decided about one request before it was sent: why not, the
 // secrets put on it, how it is to be authenticated, its headers as they
@@ -663,7 +665,8 @@ local fn only_admits(n: Network, r: wasmhost.GuestRequest) -> List[Int]?! = {
 }
 
 // How many requests each rule has let out, for the life of this process: a
-// tool that is run for each call spends from the same count.
+// tool that is run for each call spends from the same count. A service's
+// tool calls are counted here too, under SERVICE_CALLS.
 let SPENT = kv.store("nautra-only-spent")
 
 // Counts a request that is about to go out against the first of `rules`
@@ -1013,6 +1016,39 @@ local effect fn run_tool(t: Tools, tool: Tool, arguments: Value, a: Audit) -> Va
 // Takes one call from a budget (-1: none); none when it is used up.
 local fn spend(left: Int) -> Int? = if left < 0 then some(left) else if left == 0 then none else some(left - 1)
 
+// Counts one call against a ceiling shared by a service's requests (0: no
+// ceiling), under `key` in SPENT; false when the ceiling is reached, and
+// the call is not counted.
+local effect fn spend_shared(key: String, max: Int) -> Bool = {
+  if max <= 0 then true
+  else if kv.incr(SPENT, key, 1)! <= max then true
+  else {
+    let _ = kv.incr(SPENT, key, -1)
+    false
+  }
+}
+
+// Takes one call from the run's calls, then from the tool's: the state
+// after, and "run" or "tool" for the budget that was used up ("" when both
+// had one). A tool whose own calls are used up has still spent one of the
+// run's, as it always has.
+local effect fn take_call(st: State, t: Tools, tool: Tool) -> (State, String) = {
+  if st.shared != "" then {
+    if not spend_shared("${st.shared}/calls", t.max_calls)! then (st, "run")
+    else if not spend_shared("${st.shared}/tool/${tool.name}", tool.max_calls)! then (st, "tool")
+    else (st, "")
+  } else match spend(st.left) {
+    none => (st, "run"),
+    some(left) => {
+      let used = list.find(st.used, ((named, _)) => named == tool.name) |> option.map(((_, n)) => n) ?? (if tool.max_calls > 0 then tool.max_calls else -1)
+      match spend(used) {
+        none => ({ ...st, left: left }, "tool"),
+        some(tool_left) => ({ ...st, left: left, used: (st.used |> list.filter(((named, _)) => named != tool.name)) + [(tool.name, tool_left)] }, ""),
+      }
+    },
+  }
+}
+
 // An exchange carried out under the run's record, when it has one.
 local effect fn exchanged(st: State, begin: Value, live: effect () -> Value) -> (State, Value) = match st.journal {
   none => (st, live()!),
@@ -1064,28 +1100,24 @@ local effect fn call_tool(st: State, t: Tools, params: Value, a: Audit) -> (Stat
       // already has the schema, and a refusal that only says "invalid" gets
       // the same call sent again.
       let wrong = violations(tool.input, arguments)
-      let used = list.find(st.used, ((named, _)) => named == name) |> option.map(((_, left)) => left) ?? (if tool.max_calls > 0 then tool.max_calls else -1)
       if not list.is_empty(wrong) then {
         tool_record(a, name, "deny", [("reason", value.string("invalid arguments"))])!
         (st, ok(failed("invalid arguments for ${name}:\n${list.join(wrong, "\n")}")))
-      } else match spend(st.left) {
-        none => {
+      } else match take_call(st, t, tool)! {
+        (_, "run") => {
           tool_record(a, name, "deny", [("reason", value.string("the run's tool calls are used up"))])!
           (st, ok(failed("this run has used up its tool calls")))
         },
-        some(left) => match spend(used) {
-          none => {
-            tool_record(a, name, "deny", [("reason", value.string("the tool's calls are used up"))])!
-            ({ ...st, left: left }, ok(failed("${name} has used up its calls for this run")))
-          },
-          some(tool_left) => {
-            let spent = { ...st, left: left, used: (st.used |> list.filter(((named, _)) => named != name)) + [(name, tool_left)] }
-            // Under a record, the tool is run once, when the run is first
-            // made; a replay is given the result it produced then.
-            let live: effect () -> Value = () => run_tool(t, tool, arguments, a)!
-            let (moved, result) = exchanged(spent, value.object([("kind", value.string("tool")), ("name", value.string(name)), ("arguments", arguments)]), live)!
-            (moved, ok(left_record(result)))
-          },
+        (left, "tool") => {
+          tool_record(a, name, "deny", [("reason", value.string("the tool's calls are used up"))])!
+          (left, ok(failed("${name} has used up its calls for this run")))
+        },
+        (spent, _) => {
+          // Under a record, the tool is run once, when the run is first
+          // made; a replay is given the result it produced then.
+          let live: effect () -> Value = () => run_tool(t, tool, arguments, a)!
+          let (moved, result) = exchanged(spent, value.object([("kind", value.string("tool")), ("name", value.string(name)), ("arguments", arguments)]), live)!
+          (moved, ok(left_record(result)))
         },
       }
     },
@@ -1155,18 +1187,12 @@ local fn report_of(ended: wasmhost.GuestEnd, timeout_ms: Int, fuel: Int) -> Repo
 
 // Why a run could not start, as nautra has always said it.
 local fn not_started(reason: String) -> String = {
-  let bare = string.strip_prefix(reason, "wasmhost.run_with: ") ?? (string.strip_prefix(reason, "wasmhost.run: ") ?? reason)
+  let bare = list.fold(["wasmhost.start_with: ", "wasmhost.run: ", "wasmhost.invoke_stepped: ", "wasmhost.invoke: "], reason, (text, prefix) => string.strip_prefix(text, prefix) ?? text)
   match string.strip_prefix(bare, "cannot open the directory ") {
     some(rest) => "cannot mount ${rest}",
     none => string.replace(bare, "the module exports no `_start`; a guest is a WASI command", "the module exports no `_start`; nautra runs WASI commands"),
   }
 }
-
-// The run's record as it stands. (Read through a call: a match on a field
-// of a captured `var` is compiled to a borrow where a value is wanted.)
-local fn journal_now(s: State) -> journal.Journal? = s.journal
-
-local fn basic_now(s: State) -> List[(String, String)] = s.basic
 
 local fn not_read(b: wasmhost.GuestBody) -> Bool = match b {
   BodyNotRead => true,
@@ -1179,14 +1205,32 @@ local fn is_component(wasm: Bytes) -> Bool =
 // A run made ready: its guest, its settings, its network and its tools.
 type Ready = { wasm: Bytes, command: wasmhost.GuestCommand, network: Network, tools: Tools?, journal: journal.Journal?, open: Bool }
 
-local effect fn ready(request: Value, given: String?) -> Ready = {
+// `prepared`: the run is of a guest a service prepared (src/serve.almd),
+// which was read, given its directories and kept code, and held to having
+// wasi:http for its tools when the service started; none of that is done
+// again for each of its runs.
+local effect fn ready(request: Value, given: Bytes?, prepared: Bool) -> Ready = {
   let path = value.get_string(request, "path") |> option.to_result("run request has no path")!
-  let wasm = fs.read_bytes(path) |> result.map_err((e) => "cannot read ${path}: ${e}")!
+  let wasm = if prepared then bytes.new() else fs.read_bytes(path) |> result.map_err((e) => "cannot read ${path}: ${e}")!
   let a = audit_of(request)!
   let opened = journal.open(request)!
   let tools = tools_of(request)!
+  let command = command_of(request, given, prepared)!
+  let network = network_of(request, a)!
+  guard prepared or tools == none or is_component(wasm) else err("tools are reached over wasi:http, which a core module does not have: build the workload as a component")!
+  // A run that reaches nothing, records nothing and has no tools needs no
+  // policy: wasmhost refuses its sockets, lookups and requests itself.
+  let closed = network.mode == "none" and a.path == "" and list.is_empty(network.binds) and tools == none and opened == none and list.is_empty(network.secrets) and list.is_empty(network.auths)
+  Ready { wasm: wasm, command: command, network: network, tools: tools, journal: opened, open: not closed }
+}
+
+// A guest's settings, read from its request: its arguments, environment,
+// stdin (`given`: captured, with this as its stdin), directories, limits and
+// kept code. A guest a service prepared (`prepared`) was given its
+// directories and kept code when it was prepared.
+local effect fn command_of(request: Value, given: Bytes?, prepared: Bool) -> wasmhost.GuestCommand = {
   var dirs: List[wasmhost.Preopen] = []
-  for mount in value.get_array(request, "mounts") ?? [] {
+  for mount in if prepared then [] else value.get_array(request, "mounts") ?? [] {
     match (value.get_string(mount, "host"), value.get_string(mount, "guest")) {
       (some(host), some(guest)) => {
         let made: Result[wasmhost.Preopen, String] = if value.get_bool(mount, "readonly") ?? false then wasmhost.preopen_read(host, guest) else wasmhost.preopen_write(host, guest)
@@ -1198,22 +1242,20 @@ local effect fn ready(request: Value, given: String?) -> Ready = {
       _ => err("a mount needs a host and a guest path")!,
     }
   }
-  let network = network_of(request, a)!
-  guard tools == none or is_component(wasm) else err("tools are reached over wasi:http, which a core module does not have: build the workload as a component")!
   // Compiled code is kept where the request says (ADR-0009), in a directory
   // of the user's alone that engine.run makes; one that is not there keeps
   // nothing, and the guest is compiled as it was.
   let kept = value.get_string(request, "compiled") ?? ""
-  let compiled_dir = if kept == "" or not fs.is_dir(kept) then none else result.to_option(wasmhost.preopen_write(kept, "/compiled"))
+  let compiled_dir = if prepared or kept == "" or not fs.is_dir(kept) then none else result.to_option(wasmhost.preopen_write(kept, "/compiled"))
   // `-w` (main.almd, checked against the mounts there): a component is told
   // it as its initial directory and every guest as PWD, which wasmhost adds
   // to the environment itself, last, where main.almd put it.
   let workdir = value.get_string(request, "workdir") ?? ""
   let env = pairs_of(request, "env") |> list.filter(((name, _)) => workdir == "" or name != "PWD")
-  let command = wasmhost.GuestCommand {
+  wasmhost.GuestCommand {
     args: strings(request, "args"),
     env: env,
-    stdin: given |> option.map(bytes.from_string),
+    stdin: given,
     inherit_stdin: given == none and (value.get_bool(request, "stdin") ?? false),
     capture: if given == none then 0 else MAX_BYTES,
     dirs: dirs,
@@ -1223,146 +1265,197 @@ local effect fn ready(request: Value, given: String?) -> Ready = {
     compiled_dir: compiled_dir,
     workdir: workdir,
   }
-  // A run that reaches nothing, records nothing and has no tools needs no
-  // policy: wasmhost refuses its sockets, lookups and requests itself.
-  let closed = network.mode == "none" and a.path == "" and list.is_empty(network.binds) and tools == none and opened == none and list.is_empty(network.secrets) and list.is_empty(network.auths)
-  Ready { wasm: wasm, command: command, network: network, tools: tools, journal: opened, open: not closed }
 }
 
-// The guest run under the policy that decides what it reaches. Returns how
-// it ended, what it wrote when captured, and what the run kept.
-local effect fn guest(r: Ready) -> (wasmhost.GuestRun, State) = {
+// A run of a guest a service prepared: none when as many of its instances
+// as the pool holds are in use, and nothing of it ran.
+local fn finished(invoked: wasmhost.GuestInvoked) -> wasmhost.GuestRun? = match invoked {
+  Finished(ran) => some(ran),
+  PoolFull => none,
+}
+
+// What one outgoing request is answered, and what the run keeps of it: the
+// tools endpoint answers it here; any other is decided (`decide`), written
+// in the record when there is one, and refused or sent on.
+local effect fn request_reply(n: Network, tools: Tools?, st: State, asked: wasmhost.GuestRequest) -> (wasmhost.GuestReply, State) = {
+  if string.to_lower(asked.host) == TOOLS_HOST then match tools {
+    // A request to the tools endpoint is answered here, never sent
+    // anywhere. A guest that was given no tools is refused, as for any
+    // host that was not granted.
+    none => (Refuse, st),
+    some(t) => match asked.body {
+      BodyNotRead => (ReadBody(MAX_BYTES), st),
+      BodyTooLarge => (Refuse, st),
+      BodyRead(body) => {
+        let (moved, status, text) = answer_tools(st, t, body, n.audit)!
+        (Answer(wasmhost.GuestResponse { status: status, headers: [("content-type", "application/json")], body: bytes.from_string(text) }), moved)
+      },
+    },
+  } else {
+    // A request under a record is read whole, to say exactly what was
+    // asked; one a scheme signs is read whole to hash it. It is read before
+    // anything is decided, so that it is decided once.
+    let signed = list.any(n.auths, (g) => g.body and same_host(g.host, asked.host) and g.port == asked.port)
+    let wanted = if st.journal != none then MAX_RECORDED_BODY else if signed then MAX_HASHED_BODY else 0
+    if wanted > 0 and not_read(asked.body) then (ReadBody(wanted), st) else {
+      let v = decide(n, st.basic, asked)!
+      let decided = { ...st, basic: v.basic }
+      let fields = [
+        ("kind", value.string("http")),
+        ("decision", value.string(if v.refusal == none then "allow" else "deny")),
+        ("method", value.string(asked.method)),
+        ("scheme", value.string(if asked.scheme == "https" then "https" else "http")),
+        ("host", value.string(asked.host)),
+        ("port", value.int(asked.port)),
+        ("path", value.string(asked.path)),
+        ("secrets", value.array(v.secrets |> list.map(value.string))),
+      ] + (match v.auth {
+        some(grant) => [("auth", value.string(grant.scheme))],
+        none => [],
+      })
+      let scrub = scrubbing(n, v.basic)
+      match decided.journal {
+        none => match carry_out(n, asked, v, fields, false)! {
+          Stopped(reply, _) => (reply, decided),
+          // What became of it is waited for only to be written in the
+          // audit.
+          Sending(addresses, headers, kept_fields) => (
+            Forward(wasmhost.GuestForward { addresses: addresses, headers: headers, keep: false, replace: scrub }),
+            if n.audit.path != "" then { ...decided, pending: decided.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: 0 }] } else decided,
+          ),
+        },
+        some(j) => {
+          // What was asked is the method, the URL and a digest of the body;
+          // headers are not part of it, so no secret is.
+          let body = match asked.body {
+            BodyRead(read) => read,
+            _ => bytes.new(),
+          }
+          let begin = value.object([("kind", value.string("http")), ("method", value.string(asked.method)), ("url", value.string(url_of(asked))), ("body_sha256", value.string(hash.sha256_hex(body)))])
+          let (moved, step) = journal.next(j, begin)!
+          let recorded = { ...decided, journal: some(moved) }
+          match step {
+            Recorded(answer) => (recorded_reply(answer), recorded),
+            Left(_) => (Refuse, recorded),
+            Live(seq) => match carry_out(n, asked, v, fields, true)! {
+              Stopped(reply, answer) => {
+                journal.ended(moved, seq, answer)!
+                (reply, recorded)
+              },
+              Sending(addresses, headers, kept_fields) => (
+                Forward(wasmhost.GuestForward { addresses: addresses, headers: headers, keep: true, replace: scrub }),
+                { ...recorded, pending: recorded.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: seq }] },
+              ),
+            },
+          }
+        },
+      }
+    }
+  }
+}
+
+// What became of a request sent on, written in the audit and the record
+// when the request waits for it there. Nothing of it can fail the run: a
+// line that cannot be written is dropped.
+local effect fn sent_noted(n: Network, st: State, asked: wasmhost.GuestRequest, outcome: wasmhost.GuestSent) -> State = {
+  let key = request_key(asked)
+  match list.find_index(st.pending, (p) => p.key == key) {
+    none => st,
+    some(at) => {
+      let p = list.get(st.pending, at) ?? Pending { key: key, fields: [], seq: 0 }
+      let left = { ...st, pending: list.take(st.pending, at) + list.drop(st.pending, at + 1) }
+      let (more, answer) = match outcome {
+        Received(got) => (
+          [("address", value.string(got.address)), ("status", value.int(got.status))],
+          value.object([
+            ("status", value.int(got.status)),
+            ("headers", value.array(got.headers |> list.map(((name, written)) => value.array([value.string(name), value.string(written)])))),
+            ("body", value.string(base64.encode(got.body ?? bytes.new()))),
+          ]),
+        ),
+        NotSent(why) => ([("error", value.string(why))], value.object([("error", value.string(why))])),
+      }
+      let _ = record(n.audit, p.fields + more)
+      if p.seq > 0 then match left.journal {
+        some(j) => {
+          let _ = journal.ended(j, p.seq, answer)
+        },
+        none => (),
+      }
+      left
+    },
+  }
+}
+
+// The guest run under the policy that decides what it reaches, or the guest
+// a service prepared run so (none: every instance of its pool was in use).
+// Each question the guest's network asks is taken here, one at a time, and
+// answered from what the run has kept so far. A policy function that fails
+// refuses: the socket is denied, the name not found, the request refused.
+// Returns how it ended, what it wrote when captured, and what the run kept.
+local effect fn guest(r: Ready, prepared: Prepared?) -> (wasmhost.GuestRun?, State) = {
   let n = r.network
   var st = State { journal: r.journal, left: match r.tools {
     some(t) if t.max_calls > 0 => t.max_calls,
     _ => -1,
   }, used: [], pending: [], basic: [] }
-  if not r.open then (wasmhost.run(r.wasm, r.command)!, st) else {
-    let socket: effect (String, String, Int) -> wasmhost.GuestSocket = (used, address, port) => socket_use(n, used, address, port)!
-    let lookup: effect (String) -> List[String]? = (name) => name_lookup(n, name)!
-    let request: effect (wasmhost.GuestRequest) -> wasmhost.GuestReply = (asked) => {
-      if string.to_lower(asked.host) == TOOLS_HOST then match r.tools {
-        // A request to the tools endpoint is answered here, never sent
-        // anywhere. A guest that was given no tools is refused, as for
-        // any host that was not granted.
-        none => Refuse,
-        some(t) => match asked.body {
-          BodyNotRead => ReadBody(MAX_BYTES),
-          BodyTooLarge => Refuse,
-          BodyRead(body) => {
-            let (moved, status, text) = answer_tools(st, t, body, n.audit)!
-            st = moved
-            Answer(wasmhost.GuestResponse { status: status, headers: [("content-type", "application/json")], body: bytes.from_string(text) })
-          },
-        },
-      } else {
-        // A request under a record is read whole, to say exactly what was
-        // asked; one a scheme signs is read whole to hash it. It is read
-        // before anything is decided, so that it is decided once.
-        let signed = list.any(n.auths, (g) => g.body and same_host(g.host, asked.host) and g.port == asked.port)
-        let wanted = if journal_now(st) != none then MAX_RECORDED_BODY else if signed then MAX_HASHED_BODY else 0
-        if wanted > 0 and not_read(asked.body) then ReadBody(wanted) else {
-          let v = decide(n, basic_now(st), asked)!
-          st = { ...st, basic: v.basic }
-          let fields = [
-            ("kind", value.string("http")),
-            ("decision", value.string(if v.refusal == none then "allow" else "deny")),
-            ("method", value.string(asked.method)),
-            ("scheme", value.string(if asked.scheme == "https" then "https" else "http")),
-            ("host", value.string(asked.host)),
-            ("port", value.int(asked.port)),
-            ("path", value.string(asked.path)),
-            ("secrets", value.array(v.secrets |> list.map(value.string))),
-          ] + (match v.auth {
-            some(grant) => [("auth", value.string(grant.scheme))],
-            none => [],
-          })
-          let scrub = scrubbing(n, v.basic)
-          let recording = journal_now(st)
-          match recording {
-            none => match carry_out(n, asked, v, fields, false)! {
-              Stopped(reply, _) => reply,
-              Sending(addresses, headers, kept_fields) => {
-                // What became of it is waited for only to be written in
-                // the audit.
-                if n.audit.path != "" then {
-                  st = { ...st, pending: st.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: 0 }] }
-                }
-                Forward(wasmhost.GuestForward { addresses: addresses, headers: headers, keep: false, replace: scrub })
-              },
-            },
-            some(j) => {
-              // What was asked is the method, the URL and a digest of the
-              // body; headers are not part of it, so no secret is.
-              let body = match asked.body {
-                BodyRead(read) => read,
-                _ => bytes.new(),
-              }
-              let begin = value.object([("kind", value.string("http")), ("method", value.string(asked.method)), ("url", value.string(url_of(asked))), ("body_sha256", value.string(hash.sha256_hex(body)))])
-              let (moved, step) = journal.next(j, begin)!
-              st = { ...st, journal: some(moved) }
-              match step {
-                Recorded(answer) => recorded_reply(answer),
-                Left(_) => Refuse,
-                Live(seq) => match carry_out(n, asked, v, fields, true)! {
-                  Stopped(reply, answer) => {
-                    journal.ended(moved, seq, answer)!
-                    reply
-                  },
-                  Sending(addresses, headers, kept_fields) => {
-                    st = { ...st, pending: st.pending + [Pending { key: request_key(asked), fields: kept_fields, seq: seq }] }
-                    Forward(wasmhost.GuestForward { addresses: addresses, headers: headers, keep: true, replace: scrub })
-                  },
-                },
-              }
-            },
-          }
-        }
-      }
+  let call = (p: Prepared) => wasmhost.GuestCall { stdin: r.command.stdin, env: p.env }
+  if not r.open then (match prepared {
+    none => some(wasmhost.run(r.wasm, r.command)!),
+    some(p) => finished(wasmhost.invoke(p.guest, call(p))!),
+  }, st) else {
+    let sockets = asks_sockets(n)
+    let lookups = asks_lookups(n)
+    let started = match prepared {
+      none => wasmhost.start_with(r.wasm, r.command, sockets, lookups)!,
+      some(p) => wasmhost.invoke_stepped(p.guest, call(p), sockets, lookups)!,
     }
-    let sent: effect (wasmhost.GuestRequest, wasmhost.GuestSent) -> Unit = (asked, outcome) => if not list.is_empty(st.pending) then {
-      let key = request_key(asked)
-      match list.find_index(st.pending, (p) => p.key == key) {
-        none => (),
-        some(at) => {
-          let p = list.get(st.pending, at) ?? Pending { key: key, fields: [], seq: 0 }
-          st = { ...st, pending: list.take(st.pending, at) + list.drop(st.pending, at + 1) }
-          let (more, answer) = match outcome {
-            Received(got) => (
-              [("address", value.string(got.address)), ("status", value.int(got.status))],
-              value.object([
-                ("status", value.int(got.status)),
-                ("headers", value.array(got.headers |> list.map(((name, written)) => value.array([value.string(name), value.string(written)])))),
-                ("body", value.string(base64.encode(got.body ?? bytes.new()))),
-              ]),
-            ),
-            NotSent(why) => ([("error", value.string(why))], value.object([("error", value.string(why))])),
-          }
-          record(n.audit, p.fields + more)!
-          if p.seq > 0 then {
-            let recording = journal_now(st)
-            match recording {
-              some(j) => journal.ended(j, p.seq, answer)!,
-              none => (),
-            }
-          }
+    var next = wasmhost.step(started, none)!
+    var ran: wasmhost.GuestRun? = none
+    var going = true
+    while going {
+      match next {
+        Ends(e) => {
+          ran = finished(e)
+          going = false
+        },
+        Asks(q) => {
+          let (answer, moved) = answer_question(n, r.tools, st, q)!
+          st = moved
+          next = wasmhost.step(started, some(answer))!
         },
       }
     }
-    let policy = wasmhost.GuestPolicy {
-      sockets: n.mode == "list" or n.audit.path != "" or not list.is_empty(n.binds),
-      // A run given no network but an audit file still says which names it
-      // asked for: each is refused and recorded.
-      lookups: n.mode != "none" or n.audit.path != "",
-      socket: socket,
-      lookup: lookup,
-      request: request,
-      sent: sent,
-    }
-    let ran = wasmhost.run_with(r.wasm, r.command, policy)!
     (ran, st)
   }
 }
+
+// One question a guest's network asks, answered from what the run has kept
+// so far, and what it keeps after. A policy function that fails refuses:
+// the socket is denied, the name not found, the request refused.
+local effect fn answer_question(n: Network, tools: Tools?, st: State, q: wasmhost.GuestQuestion) -> (wasmhost.GuestAnswer, State) = match q {
+  AskSocket(used, address, port) => (SocketIs(match socket_use(n, used, address, port) {
+    ok(decided) => decided,
+    err(_) => Deny,
+  }), st),
+  AskLookup(name) => (LookupIs(match name_lookup(n, name) {
+    ok(found) => found,
+    err(_) => none,
+  }), st),
+  AskRequest(asked) => match request_reply(n, tools, st, asked) {
+    ok((reply, moved)) => (RequestIs(reply), moved),
+    err(_) => (RequestIs(Refuse), st),
+  },
+  TellSent(asked, outcome) => (Noted, sent_noted(n, st, asked, outcome)!),
+}
+
+// Whether a run's sockets are asked about: it has a network, an audit that
+// says what it tried, or a port it listens on. Its name lookups are asked
+// about when it has a network or an audit; one given no network but an audit
+// still says which names it asked for, each refused.
+local fn asks_sockets(n: Network) -> Bool = n.mode == "list" or n.audit.path != "" or not list.is_empty(n.binds)
+
+local fn asks_lookups(n: Network) -> Bool = n.mode != "none" or n.audit.path != ""
 
 // What a guest used, as wasmhost measured it, with the time since the run
 // was taken (`began`, from datetime.monotonic_ns) and whether its deadline
@@ -1378,17 +1471,20 @@ local fn used_of(ran: wasmhost.GuestRun, wall_ns: Int) -> audit.Usage = audit.Us
   memory_limit_hit: ran.usage.memory_limit_hit,
 }
 
-// Runs a request to its end. `given`: the run is captured, with this as its
-// stdin; otherwise it has this process's stdout and stderr.
-local effect fn run_request(request: Value, given: String?) -> (Report, Bytes, Bytes) = {
+// Runs a request to its end, or a run of the guest a service prepared
+// (`prepared`; none when its pool had no instance free, and nothing ran).
+// `given`: the run is captured, with this as its stdin; otherwise it has this
+// process's stdout and stderr.
+local effect fn run_on(request: Value, given: Bytes?, prepared: Prepared?) -> (Report, Bytes, Bytes)? = {
   // The run's wall time counts from here, before the guest is read or
   // compiled, to its end; what --timeout counts.
   let began = datetime.monotonic_ns()
-  match ready(request, given) {
-    err(reason) => (refused(reason), bytes.new(), bytes.new()),
-    ok(r) => match guest(r) {
-      err(reason) => (refused(not_started(reason)), bytes.new(), bytes.new()),
-      ok((ran, st)) => {
+  match ready(request, given, prepared != none) {
+    err(reason) => some((refused(reason), bytes.new(), bytes.new())),
+    ok(r) => match guest(r, prepared) {
+      err(reason) => some((refused(not_started(reason)), bytes.new(), bytes.new())),
+      ok((none, _)) => none,
+      ok((some(ran), st)) => {
         // Read before any check runs: what the guest itself used.
         let used = used_of(ran, datetime.monotonic_ns() - began)
         var report = { ...report_of(ran.ended, r.command.timeout_ms, r.command.fuel), used: some(used) }
@@ -1411,10 +1507,17 @@ local effect fn run_request(request: Value, given: String?) -> (Report, Bytes, B
           },
           _ => (),
         }
-        (report, ran.stdout, ran.stderr)
+        some((report, ran.stdout, ran.stderr))
       },
     },
   }
+}
+
+// Runs a request to its end: run_on of a guest nothing prepared, which
+// always runs.
+local effect fn run_request(request: Value, given: Bytes?) -> (Report, Bytes, Bytes) = match run_on(request, given, none)! {
+  some(ran) => ran,
+  none => (refused(not_started("")), bytes.new(), bytes.new()),
 }
 
 /// Whether a request is one only the native engine applies yet, or a run
@@ -1440,12 +1543,12 @@ effect fn run(request: Value) -> Report = {
 // A native tool or check: this executable once more, with the arguments the
 // request was prepared with (native.almd), the call's arguments on stdin,
 // and what it wrote kept up to MAX_BYTES of each.
-local effect fn run_native(native: Value, stdin: String) -> Captured = {
+local effect fn run_native(native: Value, stdin: Bytes) -> Captured = {
   let args = strings(native, "args")
   let exe = process.current_exe() |> result.map_err((e) => "cannot find nautra's own binary to run a native command: ${e}")
   match exe {
     err(why) => Captured { exit_code: EXIT_REFUSED, error: why, stdout: "", stderr: "" },
-    ok(program) => match process.output_bytes(process.ProcessCommand { cmd: process.current_exe()!, args: args }, bytes.from_string(stdin), MAX_BYTES) {
+    ok(program) => match process.output_bytes(process.ProcessCommand { cmd: process.current_exe()!, args: args }, stdin, MAX_BYTES) {
       err(why) => Captured { exit_code: EXIT_REFUSED, error: "cannot start ${program}: ${why}", stdout: "", stderr: "" },
       ok(ran) => Captured { exit_code: ran.code, error: "", stdout: bytes.to_string_lossy(ran.stdout), stderr: bytes.to_string_lossy(ran.stderr) },
     },
@@ -1455,12 +1558,247 @@ local effect fn run_native(native: Value, stdin: String) -> Captured = {
 /// Runs a workload with `stdin` as its input and returns what it wrote. This
 /// is how a tool or a check is called, whether it is a Wasm image or a
 /// native command handed to Porta.
-effect fn run_captured(request: Value, stdin: String) -> Captured = {
+effect fn run_captured(request: Value, stdin: String) -> Captured = run_captured_bytes(request, bytes.from_string(stdin))!
+
+local fn captured(report: Report, out: Bytes, errors: Bytes) -> Captured =
+  Captured { exit_code: report.exit_code, error: report.error, stdout: bytes.to_string_lossy(out), stderr: bytes.to_string_lossy(errors) }
+
+// ── A service: one run for each request (`[invoke]`, src/serve.almd) ─────
+
+/// A guest a service prepared once, and the variables one request adds to
+/// its environment (CGI's, src/serve.almd).
+type Prepared = { guest: wasmhost.Guest, env: List[(String, String)] }
+
+/// What a service makes ready once, from the request each of its runs is
+/// made from: its guest compiled and linked for wasmhost's pool, with the
+/// request's arguments, environment, directories and kept code (none: the
+/// guest is one the pool cannot hold, or it cannot be run at all, which
+/// each request is then told as a run that ends would be); whether a run of
+/// it needs a policy (`open`); and the deadline and fuel its ending is told
+/// in.
+type Service = { guest: wasmhost.Guest?, open: Bool, timeout_ms: Int, fuel: Int }
+
+/// The service of `request`. err: the audit file cannot be opened, or the
+/// tools cannot be read, which is said when the service starts rather than
+/// at its first request.
+effect fn service(request: Value) -> Service = {
+  let _ = audit_of(request)!
+  let _ = tools_of(request)!
+  match ready(request, some(bytes.new()), false) {
+    err(_) => Service { guest: none, open: true, timeout_ms: 0, fuel: 0 },
+    ok(r) => {
+      let command = { ...r.command, stdin: none, inherit_stdin: false, capture: MAX_BYTES }
+      let guest = match wasmhost.prepare(r.wasm, command, 0) {
+        ok(Ready(g)) => some(g),
+        _ => none,
+      }
+      Service { guest: guest, open: r.open, timeout_ms: r.command.timeout_ms, fuel: r.command.fuel }
+    },
+  }
+}
+
+/// One run of a service's prepared guest, given `stdin`: the same run
+/// `run_captured` makes of `request`, with its policy, its record and its
+/// finish checks. none when every instance the pool holds is in use, and
+/// nothing ran.
+effect fn invoke(request: Value, stdin: Bytes, p: Prepared) -> Captured? = match run_on(request, some(stdin), some(p))! {
+  some((report, out, errors)) => some(captured(report, out, errors)),
+  none => none,
+}
+
+/// One run of a service's prepared guest that reaches nothing, records
+/// nothing and has no tools (`Service.open` false), so needs no policy and
+/// nothing of its request read again. none when every instance the pool
+/// holds is in use.
+effect fn invoke_closed(s: Service, stdin: Bytes, p: Prepared) -> Captured? = match wasmhost.invoke(p.guest, wasmhost.GuestCall { stdin: some(stdin), env: p.env }) {
+  err(reason) => some(captured(refused(not_started(reason)), bytes.new(), bytes.new())),
+  ok(PoolFull) => none,
+  ok(Finished(ran)) => some(captured(report_of(ran.ended, s.timeout_ms, s.fuel), ran.stdout, ran.stderr)),
+}
+
+/// run_captured, with stdin as the bytes they are. A Linux image's run, or a
+/// run whose tools or checks include one, is the native engine's
+/// (`native_only`); it is reached here by a tool a service publishes, and by
+/// `[invoke]`.
+effect fn run_captured_bytes(request: Value, stdin: Bytes) -> Captured = {
   let native = value.get(request, "native") ?? value.null()
   if is_object(native) then run_native(native, stdin)!
+  else if native_only(request) then native_captured(request, stdin)!
   else {
     let (report, out, errors) = run_request(request, some(stdin))!
-    Captured { exit_code: report.exit_code, error: report.error, stdout: bytes.to_string_lossy(out), stderr: bytes.to_string_lossy(errors) }
+    captured(report, out, errors)
+  }
+}
+
+// A Linux image's run, captured: the native engine runs it with `stdin` as
+// its input and answers how it ended and what it wrote (ADR-0006 step 6a
+// takes it to wasmhost).
+@extern(rs, "engine", "nt_run_captured")
+fn nt_run_captured(request_json: String, stdin: Bytes) -> String
+
+local effect fn native_captured(request: Value, stdin: Bytes) -> Captured = {
+  let doc = json.parse(nt_run_captured(json.stringify(request), stdin))!
+  Captured {
+    exit_code: value.get_int(doc, "exit_code") ?? EXIT_REFUSED,
+    error: value.get_string(doc, "error") ?? "",
+    stdout: value.get_string(doc, "stdout") ?? "",
+    stderr: value.get_string(doc, "stderr") ?? "",
+  }
+}
+
+// ── A service of a wasi:http component (`-p`) or of tools (`[mcp]`) ──────
+// src/serve.almd takes the connections and says who may call; what one
+// request may reach, and what a tool call means, is decided here, as for a
+// run's own.
+
+// The name a service's tool calls are counted under in SPENT: its tools
+// have the calls of the whole service, as a run's have the calls of the
+// run. A process serves one service.
+let SERVICE_CALLS = "service"
+
+// What a service of the request has to start with, the same for every one
+// of its requests: its audit file opened, and its tools read.
+local effect fn service_ready(request: Value) -> Tools? = {
+  let _ = audit_of(request)!
+  tools_of(request)!
+}
+
+// Why a wasi:http component cannot be served, as nautra says it.
+local fn not_served(reason: String) -> String = {
+  let bare = string.strip_prefix(reason, "wasmhost.prepare_handler: ") ?? reason
+  if string.starts_with(bare, "the component exports no wasi:http handler") then "-p publishes an HTTP service, and this component exports no wasi:http handler"
+  else match string.strip_prefix(bare, "cannot open the directory ") {
+    some(rest) => "cannot mount ${rest}",
+    none => bare,
+  }
+}
+
+/// The wasi:http component a service publishes with `-p`, compiled and
+/// linked once: its handler, with the arguments, environment, directories,
+/// limits and kept code the request grants. Each request has an instance of
+/// its own, but for a WASI 0.3 handler, whose instance serves one request
+/// after another and keeps what each leaves in it. err: what keeps the
+/// service from starting, as nautra says it.
+effect fn handler_of(request: Value) -> wasmhost.Handler = {
+  let path = value.get_string(request, "path") ?? ""
+  let wasm = fs.read_bytes(path) |> result.map_err((e) => "cannot read ${path}: ${e}")!
+  guard is_component(wasm) else err("-p publishes an HTTP service, and this is a core module with no HTTP handler")!
+  let _ = service_ready(request)!
+  guard (value.get_string(value.get(request, "journal") ?? value.null(), "path") ?? "") == "" else err("a published service takes requests from outside, which a record cannot replay: --record is for a run that ends")!
+  // A handler has no stdin, and writes to this process's stdout and stderr.
+  let command = { ...command_of(request, none, false)!, stdin: none, inherit_stdin: false, capture: 0 }
+  wasmhost.prepare_handler(wasm, command, 0, true) |> result.map_err(not_served)!
+}
+
+/// Whether a run of the request reaches nothing, records nothing and has no
+/// tools, read from the request itself: a served component's requests then
+/// need no policy, and nothing of the request is read again for each
+/// (`handled_closed`).
+fn is_closed(request: Value) -> Bool = {
+  let net = value.get(request, "net") ?? value.null()
+  let none_of = (key: String) => list.is_empty(value.get_array(request, key) ?? [])
+  (value.get_string(net, "mode") ?? "none") == "none"
+    and list.is_empty(value.get_array(net, "bind") ?? [])
+    and (value.get_string(request, "audit") ?? "") == ""
+    and none_of("tools") and none_of("checks") and none_of("secrets") and none_of("auth") and none_of("only")
+    and (value.get_string(value.get(request, "journal") ?? value.null(), "path") ?? "") == ""
+}
+
+/// One request to a served component whose run is closed (`is_closed`):
+/// every socket is denied, every name not found and every outgoing request
+/// refused, as wasmhost does for a run with no policy.
+effect fn handled_closed(h: wasmhost.Handler, asked: wasmhost.HandlerRequest) -> wasmhost.GuestHandled = {
+  let s = wasmhost.handle_stepped(h, asked, false, false)!
+  var next = wasmhost.step_handler(s, none)!
+  var ended: wasmhost.GuestHandled = HandlerBusy
+  var going = true
+  while going {
+    match next {
+      HandlerEnds(e) => {
+        ended = e
+        going = false
+      },
+      HandlerAsks(q) => {
+        let answer = match q {
+          AskSocket(_, _, _) => SocketIs(Deny),
+          AskLookup(_) => LookupIs(none),
+          AskRequest(_) => RequestIs(Refuse),
+          TellSent(_, _) => Noted,
+        }
+        next = wasmhost.step_handler(s, some(answer))!
+      },
+    }
+  }
+  ended
+}
+
+/// What a served component's requests are decided by: its network, read
+/// from the request's grants with each granted name resolved, and its tools.
+/// A service's server reads it once for each of its workers, as the native
+/// server read it once for each instance; nothing in it changes while the
+/// service runs but what a granted name resolves to. `recorded`: the
+/// addresses a name resolved to that the grants refuse are written in the
+/// audit; the service does so once, when it starts, and its workers do not.
+type ServedPolicy = { network: Network, tools: Tools? }
+
+effect fn served_policy(request: Value, recorded: Bool) -> ServedPolicy = {
+  let a = audit_of(request)!
+  let tools = tools_of(request)!
+  let n = network_of(request, if recorded then a else { ...a, path: "" })!
+  ServedPolicy { network: { ...n, audit: a }, tools: tools }
+}
+
+/// One request to a served component's handler, its network decided by the
+/// service's policy as a run's is, one socket, name lookup and outgoing
+/// request at a time; its tools are the service's, their calls counted for
+/// the whole service. err when the request could not be handed in.
+effect fn handled(p: ServedPolicy, h: wasmhost.Handler, asked: wasmhost.HandlerRequest) -> wasmhost.GuestHandled = {
+  let n = p.network
+  let tools = p.tools
+  var st = State { journal: none, left: -1, used: [], pending: [], basic: [], shared: SERVICE_CALLS }
+  let s = wasmhost.handle_stepped(h, asked, asks_sockets(n), asks_lookups(n))!
+  var next = wasmhost.step_handler(s, none)!
+  var ended: wasmhost.GuestHandled = HandlerBusy
+  var going = true
+  while going {
+    match next {
+      HandlerEnds(e) => {
+        ended = e
+        going = false
+      },
+      HandlerAsks(q) => {
+        let (answer, moved) = answer_question(n, tools, st, q)!
+        st = moved
+        next = wasmhost.step_handler(s, some(answer))!
+      },
+    }
+  }
+  ended
+}
+
+/// What a guest that ended without a response had to say for itself.
+fn ended_without(run: wasmhost.GuestRun, timeout_ms: Int, fuel: Int) -> String = {
+  let report = report_of(run.ended, timeout_ms, fuel)
+  if report.error != "" then report.error else "it ended with exit code ${report.exit_code} and gave no response"
+}
+
+/// Checks that the tools a service publishes (`[mcp]`) can be served: its
+/// audit file opens, and it has tools.
+effect fn publishes(request: Value) -> Unit = {
+  guard service_ready(request)! != none else err("there are no tools to publish")!
+}
+
+/// One MCP request to the tools a service publishes, answered as
+/// `tools.nautra` answers a run's guest: an HTTP status and a body (empty for
+/// a notification). The calls are counted for the whole service.
+effect fn answer_published(request: Value, body: Bytes) -> (Int, String) = {
+  let a = audit_of(request)!
+  match tools_of(request)! {
+    none => err("there are no tools to publish")!,
+    some(t) => {
+      let (_, status, text) = answer_tools(State { journal: none, left: -1, used: [], pending: [], basic: [], shared: SERVICE_CALLS }, t, body, a)!
+      (status, text)
+    },
   }
 }
 
@@ -1475,7 +1813,10 @@ test "how a guest's ending is reported" {
   assert_eq(report_of(PastDeadline, 50, 0), Report { exit_code: 124, error: "stopped: the run passed its 50 ms deadline", replayed: 0 })
   assert_eq(report_of(OutOfFuel, 0, 9), Report { exit_code: 137, error: "stopped: the run used up its fuel (9)", replayed: 0 })
   assert_eq(report_of(Trapped("wasm trap: unreachable"), 0, 0).error, "trapped: wasm trap: unreachable")
-  assert_eq(not_started("wasmhost.run_with: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.start_with: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.run: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.invoke_stepped: cannot open the directory /x: gone"), "cannot mount /x: gone")
+  assert_eq(not_started("wasmhost.invoke: cannot open the directory /x: gone"), "cannot mount /x: gone")
 }
 
 test "a Basic credential is read however its scheme is spelled" {
@@ -1509,4 +1850,27 @@ test "a published port is placed in the family of the socket" {
   assert(not listens_at((V4(0, 0, 0, 0), 80), V6([0, 0, 0, 0, 0, 0, 0, 1]), 80))
   assert_eq(socket_address("[::1]:8080"), some((V6([0, 0, 0, 0, 0, 0, 0, 1]), 8080)))
   assert_eq(with_port(V6([0, 0, 0, 0, 0, 0, 0, 1]), 80), "[::1]:80")
+}
+
+test "a served component's policy is read once, and what it refuses of a name is written in the audit only when asked" {
+  let dir = fs.create_temp_dir("nautra-policy-")!
+  let file = "${dir}/audit.jsonl"
+  let request = value.object([
+    ("audit", value.string(file)),
+    ("net", value.object([
+      ("mode", value.string("list")),
+      ("allow", value.array([value.object([("host", value.string("localhost")), ("port", value.int(80))])])),
+      ("refused", value.array([value.string("127.0.0.0/8"), value.string("::1/128")])),
+    ])),
+  ])
+  let quiet = served_policy(request, false)!
+  // A worker's policy writes nothing, and still records what its requests do.
+  assert_eq(fs.read_text(file)!, "")
+  assert_eq(quiet.network.audit.path, file)
+  assert_eq(quiet.network.rules, [])
+  assert_eq(quiet.tools, none)
+  let _ = served_policy(request, true)!
+  let written = fs.read_text(file)!
+  assert(string.contains(written, "\"kind\":\"lookup\"") and string.contains(written, "\"decision\":\"deny\"") and string.contains(written, "localhost resolves to"))
+  let _ = fs.remove_all(dir)
 }

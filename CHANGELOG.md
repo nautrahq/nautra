@@ -55,6 +55,55 @@ Releases before this file was started are described on the
   service (`-p` for an HTTP component, `[mcp]`, `[invoke]`), a Linux image's
   run, and a module that imports `nautra_kernel` are applied as before.
 
+- `[invoke]` is served by Almide's own HTTP server (`http.serve_keep_alive`)
+  and runs each request on Almide's `wasmhost` package (ADR-0006, step 4):
+  the guest is compiled and linked once when the service starts, and each
+  request is a fresh instance of it from the pool, as before. Who may call,
+  the token, CGI's variables and what a CGI answer means are decided in
+  `src/serve.almd`; the answers, the audit lines and the exit codes are the
+  same. What a caller can see differs in a few ways: every answer carries
+  `X-Content-Type-Options: nosniff`, and one with no body type is
+  `text/plain; charset=utf-8`; a body over 1 MiB is refused with
+  `413 Content Too Large` before the token is read; an HTTP/1.1 request with
+  no `Host` is a 400; a connection is kept for 60 s for its caller's next
+  request. A CGI answer's `Content-Type` is one Almide's server can state:
+  the common text, JSON, image, audio, video and font types as written,
+  `text/html` as `text/html; charset=utf-8`, and any other type as
+  `application/octet-stream`; a header the answer gives twice is sent once,
+  with its last value; a `Status` outside 200 to 599 is the workload's
+  mistake, a 502; `SERVER_PROTOCOL` is always `HTTP/1.1`. A service told to stop
+  (SIGTERM) lets the runs in flight end first, and a second signal stops it
+  at once. At most 1,024 connections are held, a caller still sending its
+  body among them, before its token is read. A Linux image
+  behind `[invoke]` is run by nautra's own engine, as before.
+
+- An HTTP component published with `-p`, and a composition's tools
+  published with `[mcp]`, are served by the same server as `[invoke]`
+  (ADR-0006, step 5). The component is compiled and linked once and handed
+  each request through Almide's `wasmhost` package; what it reaches is
+  decided as for any run, with the same audit lines, and its tools' calls
+  are counted for the whole service, as before. An `[mcp]` call is answered
+  as before; `serverInfo.version` in the answer to `initialize` is nautra's
+  own version, where it was `0.1.0`. What a caller can see differs as for
+  `[invoke]`: every answer carries `X-Content-Type-Options: nosniff`; a
+  component's response whose `Content-Type` is not one Almide's server can
+  state (`application/xml`, `text/event-stream`, `image/svg+xml` and others) is
+  sent as `application/octet-stream`, and a header it gives twice is sent
+  once, with its last value; a response with no type is
+  `application/octet-stream`. A component's response is sent whole once it
+  has ended, where it was streamed; a request's body is read whole before
+  the component is given it, at most 64 MiB (it was streamed, with no
+  limit); a request with no `Host` is told the address served on, where it
+  was a 500; a request the component gives no response to is a 500 with no
+  body, as before, and stderr says why (`the run passed its 3000 ms
+  deadline`). A component's grants are read once when the service starts,
+  and a name they grant is resolved then, where each instance resolved it;
+  a grant that cannot be read (a name that does not resolve) stops the
+  service from starting, where each request failed. An `[mcp]` body over
+  1 MiB is refused with
+  `413 Content Too Large`. Told to stop (SIGTERM), either service lets the
+  requests in flight end first, and a second signal stops it at once.
+
 ### Fixed
 
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest
