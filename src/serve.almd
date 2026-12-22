@@ -237,7 +237,7 @@ effect fn publish_component(request: Value) -> (Int, String) = {
         err(why) => (host.EXIT_REFUSED, why),
         ok(h) => {
           wasmhost.name_handler(h, HANDLER)!
-          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true }
+          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: not host.is_closed(request) }
           kv.set(SERVICE, "door", json.stringify(door_value(d)))!
           kv.set(SERVICE, "request", json.stringify(request))!
           eprintln("nautra: serving on http://${listen}")
@@ -366,7 +366,8 @@ effect fn handed(d: Door, each: Value, h: wasmhost.Handler?, req: HttpRequest) -
       body: http.body_bytes(req),
       authority: http.header(req, "host") ?? d.listen,
     }
-    match host.handled(each, handler, asked) {
+    let handed_in: Result[wasmhost.GuestHandled, String] = if d.open then host.handled(each, handler, asked) else host.handled_closed(handler, asked)
+    match handed_in {
       err(why) => failed_request(why),
       ok(Responded(served)) => response_of(served.response),
       ok(NoResponse(run)) => failed_request(host.ended_without(run, d.timeout_ms, d.fuel)),

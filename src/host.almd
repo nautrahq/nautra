@@ -1690,6 +1690,48 @@ effect fn handler_of(request: Value) -> wasmhost.Handler = {
   wasmhost.prepare_handler(wasm, command, 0, true) |> result.map_err(not_served)!
 }
 
+/// Whether a run of the request reaches nothing, records nothing and has no
+/// tools, read from the request itself: a served component's requests then
+/// need no policy, and nothing of the request is read again for each
+/// (`handled_closed`).
+fn is_closed(request: Value) -> Bool = {
+  let net = value.get(request, "net") ?? value.null()
+  let none_of = (key: String) => list.is_empty(value.get_array(request, key) ?? [])
+  (value.get_string(net, "mode") ?? "none") == "none"
+    and list.is_empty(value.get_array(net, "bind") ?? [])
+    and (value.get_string(request, "audit") ?? "") == ""
+    and none_of("tools") and none_of("checks") and none_of("secrets") and none_of("auth") and none_of("only")
+    and (value.get_string(value.get(request, "journal") ?? value.null(), "path") ?? "") == ""
+}
+
+/// One request to a served component whose run is closed (`is_closed`):
+/// every socket is denied, every name not found and every outgoing request
+/// refused, as wasmhost does for a run with no policy.
+effect fn handled_closed(h: wasmhost.Handler, asked: wasmhost.HandlerRequest) -> wasmhost.GuestHandled = {
+  let s = wasmhost.handle_stepped(h, asked, false, false)!
+  var next = wasmhost.step_handler(s, none)!
+  var ended: wasmhost.GuestHandled = HandlerBusy
+  var going = true
+  while going {
+    match next {
+      HandlerEnds(e) => {
+        ended = e
+        going = false
+      },
+      HandlerAsks(q) => {
+        let answer = match q {
+          AskSocket(_, _, _) => SocketIs(Deny),
+          AskLookup(_) => LookupIs(none),
+          AskRequest(_) => RequestIs(Refuse),
+          TellSent(_, _) => Noted,
+        }
+        next = wasmhost.step_handler(s, some(answer))!
+      },
+    }
+  }
+  ended
+}
+
 /// One request to a served component's handler, its network decided by the
 /// request's grants as a run's is, one socket, name lookup and outgoing
 /// request at a time; its tools are the service's, their calls counted for
