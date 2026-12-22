@@ -99,6 +99,30 @@ fn by_register(i: Int) -> Int =
 
 var SIZES: Map[Int, Int] = map.new()
 
+var OWNER: Map[Int, Int] = map.new()
+
+var MERGES: Map[Int, Int] = map.new()
+
+fn merge_line() -> String = "would merge: units ${map.get(MERGES, 0) ?? 0} instructions ${map.get(MERGES, 1) ?? 0} merges ${map.get(MERGES, 2) ?? 0} recompiled ${map.get(MERGES, 3) ?? 0} refused-twice ${map.get(MERGES, 4) ?? 0}"
+
+fn would_merge(space: Int, start: Int, mine: Int, targets: List[Int]) -> Unit = {
+  MERGES[0] = (map.get(MERGES, 0) ?? 0) + 1
+  MERGES[1] = (map.get(MERGES, 1) ?? 0) + mine
+  let owners = targets |> list.filter_map((t) => map.get(OWNER, sized(space, t))) |> list.unique
+  var total = mine
+  for o in owners {
+    let size = map.get(SIZES, sized(space, o)) ?? unit_budget()
+    let times = map.get(MERGES, 1000000000 + o) ?? 0
+    if total + size <= unit_budget() and times < 2 then {
+      total = total + size
+      MERGES[2] = (map.get(MERGES, 2) ?? 0) + 1
+      MERGES[3] = (map.get(MERGES, 3) ?? 0) + size
+      MERGES[1000000000 + o] = times + 1
+    }
+    else if times >= 2 then MERGES[4] = (map.get(MERGES, 4) ?? 0) + 1
+  }
+}
+
 fn sized(space: Int, head: Int) -> Int = int.bor(int.bshl(space, 40), head)
 
 fn by_target(space: Int, mine: Int, heat: Map[Int, Int], done: Map[Int, Int], start: Int, places: List[Int], full: Bool, callee: Bool, t: Int) -> Int = {
@@ -1809,7 +1833,10 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     let full = mine >= unit_budget()
     for h in heads {
       SIZES[sized(space, h)] = mine
+      OWNER[sized(space, h)] = start
     }
+    SIZES[sized(space, start)] = mine
+    would_merge(space, start, mine, pieces |> list.flat_map((p) => p.next) |> list.filter((t) => map.contains(done, t) and not list.contains(heads, t)))
     because(code, 12)
     tally(code, 0)
     o(code, 2)
