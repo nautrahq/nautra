@@ -108,8 +108,3 @@ libc = "0.2"
 # (native/engine/trees.rs).
 cap-std = "4.0.3"
 cap-fs-ext = "=4.0.3"
-# An experiment (NAUTRA_KERNEL_NATIVE=1, Linux on arm64): a Linux guest's code
-# run on the processor itself, in a sandbox, each block verified before it runs
-# (native/engine/direct.rs). It carries C: the translator, the LFI verifier
-# and the decoder the verifier reads instructions with.
-nautra-direct = { path = "direct" }

@@ -61,6 +61,12 @@ fn word(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
 @extern(wasm, "nautra_kernel", "direct_gone")
 fn host_gone(ident: Int) -> Int
 
+// When one space is made a copy of another (fork), the host is told both numbers: the
+// child goes on in the middle of what its parent was running.
+@extern(rs, "host", "nk_direct_forked")
+@extern(wasm, "nautra_kernel", "direct_forked")
+fn host_forked(parent: Int, child: Int) -> Int
+
 fn ident_at() -> Int = 2064
 
 fn changes_at() -> Int = 2072
@@ -290,6 +296,7 @@ fn copied(m: Span) -> Bytes = {
   bytes.copy_from(out, m, 0, 0, next)
   bytes.copy_from(out, bytes.zeros(4096), remembered(), 0, 4096)
   numbered(out)
+  let _ = host_forked(word(m, ident_at()), word(out, ident_at()))
   var kept = 0
   // Frames that lie one after another, and whose copies do too, are copied
   // in one piece: from is where such a run starts, to where its copy does.

@@ -387,6 +387,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
     // A browser has no way to run the guests' code on the processor itself.
     direct_enter: () => -1n,
     direct_gone: () => 0n,
+    direct_forked: () => 0n,
     vacate: (m, from, to) => {
       const { base, len } = block(m);
       if (from < 0n || to > BigInt(len) || from > to) return 0n;

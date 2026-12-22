@@ -4,8 +4,8 @@
 //! An experiment, asked for with `NAUTRA_KERNEL_NATIVE=1` and there only on
 //! Linux on arm64: a guest's code is run on the processor itself, every block
 //! of it translated into the form the LFI verifier takes and verified before it
-//! runs (the `nautra-direct` crate), where it is otherwise translated to
-//! WebAssembly. Its system calls go to the kernel as before, and so does every
+//! runs (direct_translate.rs, direct_verify.rs, direct_sandbox.rs), where it
+//! is otherwise translated to WebAssembly. Its system calls go to the kernel as before, and so does every
 //! instruction that cannot be run that way.
 //!
 //! The kernel's memory is then a file that is only in memory, and not pages
@@ -19,13 +19,70 @@
 //! space is gone.
 
 use std::collections::HashMap;
-use std::os::raw::{c_int, c_void};
+#[cfg(target_os = "linux")]
+use std::ffi::c_void;
+use std::os::raw::c_int;
 use std::sync::{Arc, Mutex};
 
 use wasmtime::{Caller, Error, LinearMemory, Linker, Memory, MemoryCreator, MemoryRequest};
 
 use super::translated::{block, frames, memory};
 use super::ModuleCtx;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "direct_arm64.rs"]
+mod arm64;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "direct_rewrite.rs"]
+mod rewrite;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "direct_sandbox.rs"]
+mod sandbox;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "direct_translate.rs"]
+mod translate;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "direct_verify.rs"]
+mod verify;
+
+/// Where no guest can run this way: there is never a sandbox.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+mod sandbox {
+    pub(super) const REGISTERS: usize = 128;
+
+    pub(super) trait Pages {
+        fn place(&self, page: u32) -> Option<u64>;
+    }
+
+    pub(super) struct Sandbox<P>(P);
+
+    impl<P: Pages> Sandbox<P> {
+        pub(super) fn new(_memory: i32, pages: P, _made: Option<()>) -> Option<Box<Sandbox<P>>> {
+            let _ = pages.place(0);
+            None
+        }
+        pub(super) fn made(&self) {}
+        pub(super) fn pages_mut(&mut self) -> &mut P {
+            &mut self.0
+        }
+        pub(super) fn counts(&self) -> (u64, usize) {
+            (0, 0)
+        }
+        pub(super) fn pages_changed(&mut self, _from: u32, _to: u32) {}
+        pub(super) fn code_changed(&mut self, _from: u32, _to: u32) -> bool {
+            true
+        }
+        pub(super) fn run(&mut self, _registers: &mut [u64; REGISTERS], _budget: i64) -> i64 {
+            0
+        }
+    }
+
+    pub(super) fn available() -> bool {
+        false
+    }
+}
+
+use sandbox::{Pages, Sandbox, REGISTERS};
 
 /// Where a space's bytes keep its number, how many of its pages gave their
 /// frames back, and which the last of them were (kernel/src/pages.almd).
@@ -36,11 +93,11 @@ const CHANGED: usize = 2080;
 /// its first 4 GiB starts.
 const TOP: usize = 65536;
 /// What a sandbox has for the guest: its first GiB.
-const REACH: u64 = 1 << 30;
+const REACH: u32 = 1 << 30;
 
 /// The run asked for this, and it can be done here.
 pub(super) fn wanted() -> bool {
-    std::env::var("NAUTRA_KERNEL_NATIVE").as_deref() == Ok("1") && unsafe { nautra_direct::ncpu_available() } == 1
+    std::env::var("NAUTRA_KERNEL_NATIVE").as_deref() == Ok("1") && sandbox::available()
 }
 
 /// The memories that are files: where each starts, and its file.
@@ -191,7 +248,6 @@ pub(super) fn pad(frames: i32) -> i64 {
 /// What the function that answers where a page is reads: the kernel's memory,
 /// where in it the space's bytes are, and where the frames are. It is read in
 /// a signal's handler, while the guest runs and the kernel does not.
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct View {
     memory: *const u8,
@@ -201,33 +257,29 @@ struct View {
     frames_len: usize,
 }
 
-unsafe extern "C" fn place(arg: *mut c_void, page: u32, offset: *mut u64) -> c_int {
-    let view = unsafe { &*(arg as *const View) };
-    let word = |at: usize| -> i64 {
-        if at.checked_add(8).is_none_or(|end| end > view.table_len) {
-            return 0;
+impl Pages for View {
+    fn place(&self, page: u32) -> Option<u64> {
+        let word = |at: usize| -> i64 {
+            if at.checked_add(8).is_none_or(|end| end > self.table_len) {
+                return 0;
+            }
+            unsafe { std::ptr::read_unaligned(self.memory.add(self.table + at) as *const i64) }
+        };
+        let lower = word(TOP);
+        if lower <= 0 {
+            return None;
         }
-        unsafe { std::ptr::read_unaligned(view.memory.add(view.table + at) as *const i64) }
-    };
-    let lower = word(TOP);
-    if lower <= 0 {
-        return 0;
+        let frame = word(lower as usize + (page as usize >> 16) * 8);
+        if frame <= 0 || frame as usize + 65536 > self.frames_len {
+            return None;
+        }
+        let at = self.frames + frame as usize;
+        (at % 65536 == 0).then_some(at as u64)
     }
-    let frame = word(lower as usize + (page as usize >> 16) * 8);
-    if frame <= 0 || frame as usize + 65536 > view.frames_len {
-        return 0;
-    }
-    let at = view.frames + frame as usize;
-    if at % 65536 != 0 {
-        return 0;
-    }
-    unsafe { *offset = at as u64 };
-    1
 }
 
 struct Space {
-    cpu: *mut nautra_direct::Ncpu,
-    view: Box<View>,
+    sandbox: Box<Sandbox<View>>,
     /// How many of its pages had given their frames back when it last ran.
     seen: i64,
     /// Which code the kernel said it runs (kernel/src/jit.almd, `space`).
@@ -240,6 +292,17 @@ struct Space {
 #[derive(Default)]
 pub(super) struct Direct {
     spaces: HashMap<i64, Space>,
+    /// Children that were forked and have not run yet.
+    children: HashMap<i64, Child>,
+    /// The memory file of the kernel, once a space ran.
+    file: Option<c_int>,
+}
+
+/// What a child goes on with: its parent's code, as it was at the fork. Its
+/// return addresses are places in it.
+struct Child {
+    sandbox: Box<Sandbox<View>>,
+    code: i64,
 }
 
 // The sandboxes are reached only through the store they belong to.
@@ -250,11 +313,9 @@ impl Space {
     /// says first how much was translated in it.
     fn closed(self, ident: i64) {
         if std::env::var_os("NAUTRA_KERNEL_NATIVE_STATS").is_some() {
-            let mut n = [0u64; 8];
-            unsafe { nautra_direct::ncpu_counts(self.cpu, n.as_mut_ptr()) };
-            eprintln!("[direct] space {ident}: entered {} times; {} guest instructions translated into {}, {} words of cache", self.entered, n[0], n[1], n[2]);
+            let (guest, words) = self.sandbox.counts();
+            eprintln!("[direct] space {ident}: entered {} times; its code: {guest} guest instructions translated, {words} words of cache", self.entered);
         }
-        unsafe { nautra_direct::ncpu_close(self.cpu) };
     }
 }
 
@@ -287,51 +348,58 @@ fn entered(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, code: i64, m: i32
     let (ident, changes) = (long(data, table + IDENT), long(data, table + CHANGES));
     let _one = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let view = View { memory: whole as *const u8, table, table_len, frames: frames_at, frames_len };
+    ctx.direct.file = Some(fd);
+    // Without translated code the kernel does not number the code either, and
+    // programs could not be told apart by it.
+    if code <= 0 {
+        return -1;
+    }
+    let child = ctx.direct.children.remove(&ident);
     let space = match ctx.direct.spaces.entry(ident) {
         std::collections::hash_map::Entry::Occupied(had) => had.into_mut(),
         std::collections::hash_map::Entry::Vacant(none) => {
-            let view = Box::new(view);
-            let cpu = unsafe { nautra_direct::ncpu_open(fd, place, &*view as *const View as *mut c_void) };
-            if cpu.is_null() {
-                return -1;
-            }
-            none.insert(Space { cpu, view, seen: changes, code, entered: 0 })
+            let (sandbox, code) = match child {
+                Some(child) => (Some(child.sandbox), child.code),
+                None => (Sandbox::new(fd, view, None), code),
+            };
+            let Some(sandbox) = sandbox else { return -1 };
+            none.insert(Space { sandbox, seen: 0, code, entered: 0 })
         }
     };
-    *space.view = view;
+    *space.sandbox.pages_mut() = view;
     // Pages that gave their frames back since it last ran are in the sandbox
     // no longer, and what was translated from them is found no longer.
     let missed = changes - space.seen;
+    let mut kept = true;
     if !(0..=64).contains(&missed) {
-        unsafe {
-            nautra_direct::ncpu_pages_changed(space.cpu, 0, REACH);
-            nautra_direct::ncpu_code_changed(space.cpu, 0, REACH);
-        }
+        space.sandbox.pages_changed(0, REACH);
+        kept = space.sandbox.code_changed(0, REACH);
     } else {
         for k in space.seen..changes {
             let page = long(data, table + CHANGED + (k & 63) as usize * 8);
             if (0..REACH as i64).contains(&page) {
-                unsafe {
-                    nautra_direct::ncpu_pages_changed(space.cpu, page as u32, 65536);
-                    nautra_direct::ncpu_code_changed(space.cpu, page as u32, 65536);
-                }
+                space.sandbox.pages_changed(page as u32, page as u32 + 65536);
+                kept &= space.sandbox.code_changed(page as u32, page as u32 + 65536);
             }
         }
     }
     space.seen = changes;
     space.entered += 1;
     if space.code != code {
-        unsafe { nautra_direct::ncpu_code_changed(space.cpu, 0, REACH) };
+        kept &= space.sandbox.code_changed(0, REACH);
         space.code = code;
+    }
+    if !kept {
+        return -1;
     }
     // The registers go in and out as words that start where a word may: the
     // block they are in starts anywhere.
-    let mut registers = [0u64; nautra_direct::REGISTERS];
-    let Some(kept) = data.get_mut(table..table + nautra_direct::REGISTERS * 8) else { return -1 };
+    let mut registers = [0u64; REGISTERS];
+    let Some(kept) = data.get_mut(table..table + REGISTERS * 8) else { return -1 };
     for (word, bytes) in registers.iter_mut().zip(kept.chunks_exact(8)) {
         *word = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
     }
-    let ran = unsafe { nautra_direct::ncpu_run(space.cpu, registers.as_mut_ptr(), budget) };
+    let ran = space.sandbox.run(&mut registers, budget);
     for (word, bytes) in registers.iter().zip(kept.chunks_exact_mut(8)) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
@@ -346,10 +414,23 @@ pub(super) fn cleared(direct: &mut Direct, code: i64, lo: i64, hi: i64) {
         return;
     }
     let _one = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (lo, hi) = (lo.max(0) as u64, (hi as u64).min(REACH));
-    for space in direct.spaces.values().filter(|space| space.code == code) {
-        unsafe { nautra_direct::ncpu_code_changed(space.cpu, lo as u32, hi - lo) };
+    let (lo, hi) = (lo.max(0) as u32, hi.min(REACH as i64) as u32);
+    for space in direct.spaces.values_mut().filter(|space| space.code == code) {
+        if !space.sandbox.code_changed(lo, hi) {
+            // No memory to go on apart from the others: it is as if all its code
+            // were new, which the next entry finds and refuses.
+            space.code = -1;
+        }
     }
+}
+
+/// The kernel made one space a copy of another.
+fn forked(direct: &mut Direct, parent: i64, child: i64) -> i64 {
+    let (Some(fd), Some(space)) = (direct.file, direct.spaces.get_mut(&parent)) else { return 0 };
+    let nowhere = View { memory: std::ptr::null(), table: 0, table_len: 0, frames: 0, frames_len: 0 };
+    let Some(sandbox) = Sandbox::new(fd, nowhere, Some(space.sandbox.made())) else { return -1 };
+    direct.children.insert(child, Child { sandbox, code: space.code });
+    1
 }
 
 pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error> {
@@ -357,7 +438,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
         let memory = memory(&mut caller)?;
         Ok(entered(&mut caller, memory, space, m, budget))
     })?;
+    linker.func_wrap("nautra_kernel", "direct_forked", |mut caller: Caller<'_, ModuleCtx>, parent: i64, child: i64| -> i64 {
+        let _one = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        forked(&mut caller.data_mut().direct, parent, child)
+    })?;
     linker.func_wrap("nautra_kernel", "direct_gone", |mut caller: Caller<'_, ModuleCtx>, ident: i64| -> i64 {
+        caller.data_mut().direct.children.remove(&ident);
         match caller.data_mut().direct.spaces.remove(&ident) {
             Some(space) => {
                 let _one = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
