@@ -163,7 +163,10 @@ fn to_registers(mut regs: Buf, at: Int, n: Int, r: Int) -> Unit = bytes.copy_fro
 
 fn from_registers(regs: Span, r: Int, n: Int, at: Int) -> Unit = bytes.copy_from(FRAMES, regs, at, r, n)
 
-fn zero(at: Int, n: Int) -> Unit = pool.cleared(FRAMES, at, at + n)
+// The n bytes at at read as zeros. They are written: n is less than a frame, and
+// having the host empty them costs a call of the host for each, and on Linux a
+// change to every thread's view of memory.
+fn zero(at: Int, n: Int) -> Unit = bytes.copy_from(FRAMES, bytes.zeros(n), at, 0, n)
 
 // No byte of the n at at is set; n is a multiple of 8.
 fn blank(at: Int, n: Int) -> Bool = {
