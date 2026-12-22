@@ -16,14 +16,20 @@
 //! when it is first touched: the fault brings it. Every other fault ends the
 //! run at the instruction that made it, with the guest's registers as they
 //! were before that instruction, which is then the kernel's to run.
+//!
+//! A guest that has computed for a while without a system call is sent out
+//! too, so that its other threads, its signals and its time limit are seen to:
+//! a thread of this program's signals the one the guest is on (`tick`), and
+//! the handler takes the guest out where one of its instructions begins.
 
 use std::arch::{asm, global_asm};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
+use std::time::Duration;
 
 use super::rewrite::{home_of, HOME_LINK, THREAD_POINTER};
 use super::translate::{has_home, host_of, Code, To, Translations, CACHE_AT, CACHE_SIZE, GUEST_HI, GUEST_LO, SPILL};
@@ -337,6 +343,8 @@ fn put(bits: &mut [u8; 2048], page: u32, on: bool) {
 enum Left {
     SystemCall,
     Elsewhere,
+    /// It ran long enough.
+    Slice,
 }
 
 /// What a signal's handler found.
@@ -348,6 +356,8 @@ enum Signalled {
     /// An instruction could not finish: where, and what x30 and the lending
     /// were there.
     Cannot(u32, u8, Option<super::translate::Lending>),
+    /// The guest ran long enough, and is where an instruction begins.
+    Enough(u32, u8, Option<super::translate::Lending>),
 }
 
 pub(super) struct Sandbox<P> {
@@ -565,13 +575,14 @@ impl<P: Pages> Sandbox<P> {
     fn answered(&mut self) -> bool {
         let made = self.made.get();
         let place = if self.context.reason == 1 {
-            match std::mem::replace(&mut self.signalled, Signalled::Nothing) {
+            let found = std::mem::replace(&mut self.signalled, Signalled::Nothing);
+            match found {
                 Signalled::Nothing => return self.leave(Left::Elsewhere, 0, 0),
                 Signalled::RanTo(at) => match self.translated(at, 0) {
                     Some(place) => place,
                     None => return self.leave(Left::Elsewhere, at, 0),
                 },
-                Signalled::Cannot(at, mode, lending) => {
+                Signalled::Cannot(at, mode, lending) | Signalled::Enough(at, mode, lending) => {
                     // What the block was lent goes back.
                     if let Some(l) = lending {
                         for k in 0..l.n {
@@ -582,7 +593,7 @@ impl<P: Pages> Sandbox<P> {
                             }
                         }
                     }
-                    return self.leave(Left::Elsewhere, at, mode);
+                    return self.leave(if matches!(found, Signalled::Enough(..)) { Left::Slice } else { Left::Elsewhere }, at, mode);
                 }
             }
         } else {
@@ -669,7 +680,12 @@ impl<P: Pages> Sandbox<P> {
         unsafe {
             let (fpcr, fpsr): (u64, u64);
             (*me).before = &handled;
+            THREAD.store(libc::gettid(), Ordering::Relaxed);
+            ENTRIES.fetch_add(1, Ordering::Relaxed);
             NOW.store((&raw const handled).cast_mut(), Ordering::SeqCst);
+            if RESTING.swap(false, Ordering::SeqCst) {
+                wake();
+            }
             asm!("mrs {}, fpcr", "mrs {}, fpsr", "msr fpcr, {}", "msr fpsr, {}", out(reg) fpcr, out(reg) fpsr, in(reg) r[FPCR], in(reg) r[FPSR]);
             nautra_direct_enter(&raw mut (*me).context);
             asm!("mrs {}, fpcr", "mrs {}, fpsr", "msr fpcr, {}", "msr fpsr, {}", out(reg) r[FPCR], out(reg) r[FPSR], in(reg) fpcr, in(reg) fpsr);
@@ -691,6 +707,8 @@ impl<P: Pages> Sandbox<P> {
         if why == Left::SystemCall {
             r[STOP] = SYSTEM_CALL;
             r[DETAIL] = 0;
+        } else if why == Left::Slice {
+            return budget.max(1);
         } else if at == pc {
             return 0;
         }
@@ -704,6 +722,17 @@ impl<P: Pages> Sandbox<P> {
         let at = (m.pc as usize - self.base) as u32;
         let word = (at.wrapping_sub(CACHE_AT) / 4) as usize;
         let made = unsafe { &*self.made.get() };
+        if sig == ENOUGH {
+            // Only where an instruction's translation begins is the guest all there; at
+            // another place it goes on, and is asked again shortly.
+            if at >= CACHE_AT && word < made.translations.used() {
+                if let Some((from, mode, lending, _)) = made.translations.origin(word).filter(|&(_, _, _, start)| start == word) {
+                    self.signalled = Signalled::Enough(from, mode, lending);
+                    m.pc = nautra_direct_signal as *const () as u64;
+                }
+            }
+            return;
+        }
         if at < CACHE_AT || word >= made.translations.used() {
             self.signalled = Signalled::RanTo(at);
         } else {
@@ -781,8 +810,57 @@ impl<P> Drop for Sandbox<P> {
     }
 }
 
-static SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP];
-static mut BEFORE_US: [std::mem::MaybeUninit<libc::sigaction>; 4] = [const { std::mem::MaybeUninit::zeroed() }; 4];
+/// How long a guest may compute before it is sent out: at least one, at most two of these.
+const TICK: Duration = Duration::from_millis(5);
+/// How soon it is asked again when it was in the middle of an instruction.
+const AGAIN: Duration = Duration::from_micros(100);
+/// What it is asked with: a signal that does nothing where nobody handles it.
+const ENOUGH: c_int = libc::SIGURG;
+
+/// The thread the guest is on, how often guests were entered, and whether the
+/// thread that watches them rests.
+static THREAD: AtomicI32 = AtomicI32::new(0);
+static ENTRIES: AtomicU64 = AtomicU64::new(0);
+static RESTING: AtomicBool = AtomicBool::new(false);
+static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+#[cold]
+fn wake() {
+    if let Some(watcher) = WATCHER.get() {
+        watcher.unpark();
+    }
+}
+
+/// Watches the guest that runs, and rests once none has run for a while.
+fn tick() {
+    let (mut seen, mut idle) = (0, 0);
+    loop {
+        std::thread::sleep(TICK);
+        let entries = ENTRIES.load(Ordering::Relaxed);
+        if entries != seen {
+            (seen, idle) = (entries, 0);
+            continue;
+        }
+        while !NOW.load(Ordering::SeqCst).is_null() && ENTRIES.load(Ordering::Relaxed) == seen {
+            idle = 0;
+            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), THREAD.load(Ordering::Relaxed), ENOUGH) };
+            std::thread::sleep(AGAIN);
+        }
+        idle += 1;
+        if idle > 20 {
+            RESTING.store(true, Ordering::SeqCst);
+            // A guest entered just before that did not see it.
+            while RESTING.load(Ordering::SeqCst) && NOW.load(Ordering::SeqCst).is_null() {
+                std::thread::park();
+            }
+            RESTING.store(false, Ordering::SeqCst);
+            idle = 0;
+        }
+    }
+}
+
+static SIGNALS: [c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP, ENOUGH];
+static mut BEFORE_US: [std::mem::MaybeUninit<libc::sigaction>; 5] = [const { std::mem::MaybeUninit::zeroed() }; 5];
 
 extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     let now = NOW.load(Ordering::Relaxed);
@@ -803,6 +881,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void)
     let old = unsafe { (*(&raw const BEFORE_US))[k].assume_init() };
     match old.sa_sigaction {
         libc::SIG_IGN => {}
+        libc::SIG_DFL if sig == ENOUGH => {}
         libc::SIG_DFL => unsafe {
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
@@ -835,10 +914,13 @@ fn ready() {
             unsafe {
                 let mut ours: libc::sigaction = std::mem::zeroed();
                 ours.sa_sigaction = on_signal as *const () as usize;
-                ours.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+                ours.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | if sig == ENOUGH { libc::SA_RESTART } else { libc::SA_NODEFER };
                 libc::sigemptyset(&mut ours.sa_mask);
                 libc::sigaction(sig, &ours, (*(&raw mut BEFORE_US))[k].as_mut_ptr());
             }
+        }
+        if let Ok(watcher) = std::thread::Builder::new().name("nautra-direct".into()).spawn(tick) {
+            let _ = WATCHER.set(watcher.thread().clone());
         }
     });
 }
