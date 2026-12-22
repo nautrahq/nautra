@@ -36,6 +36,9 @@ fn nt_seed(request: String) -> String
 @extern(rs, "engine", "nt_kernel")
 fn nt_kernel(dir: String) -> String
 
+@extern(rs, "engine", "nt_kernel_wide")
+fn nt_kernel_wide(dir: String) -> String
+
 @extern(rs, "engine", "nt_kernel_code")
 fn nt_kernel_code(out: String) -> String
 
@@ -67,7 +70,9 @@ effect fn write_private(path: String, text: String) -> Unit = {
 // The system and processor nautra was built for, such as `linux-x86_64`.
 fn machine() -> String = nt_machine("")
 
-effect fn kernel(dir: String) -> String = nt_kernel(dir)
+// The kernel as a file under dir: the one for a guest that may have more than
+// 4 GiB when wide.
+effect fn kernel(dir: String, wide: Bool) -> String = if wide then nt_kernel_wide(dir) else nt_kernel(dir)
 
 // Lets a file be started as a program, by the user alone.
 effect fn make_program(path: String) -> Unit = {

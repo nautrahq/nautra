@@ -177,6 +177,10 @@ pub fn nt_seed(request: &str) -> String {
 }
 
 static KERNEL: &[u8] = include_bytes!("engine/kernel.wasm");
+/// The same kernel with its guests' frames in a memory of 64-bit addresses, for
+/// a guest that may have more than the other can hold. It is a few percent
+/// slower, and is compiled on the machine when it is first asked for.
+static KERNEL_WIDE: &[u8] = include_bytes!("engine/kernel-wide.wasm");
 static KERNEL_CODE: &[u8] = include_bytes!("engine/kernel.cwasm");
 
 fn kernel_code(engine: &Engine, bytes: &[u8]) -> Option<Module> {
@@ -220,13 +224,23 @@ pub fn nt_kernel_code(out: &str) -> String {
 }
 
 pub fn nt_kernel(dir: &str) -> String {
-    let digest: String = ring::digest::digest(&ring::digest::SHA256, KERNEL).as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    kept_kernel(dir, KERNEL)
+}
+
+pub fn nt_kernel_wide(dir: &str) -> String {
+    kept_kernel(dir, KERNEL_WIDE)
+}
+
+/// Where a kernel this program carries is kept as a file, written there now if
+/// it is not. The empty string when it cannot be.
+fn kept_kernel(dir: &str, kernel: &[u8]) -> String {
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, kernel).as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect();
     let made = std::path::Path::new(dir).join(format!("kernel-{digest}.wasm"));
     if made.is_file() {
         return made.to_string_lossy().into_owned();
     }
     let scratch = std::path::Path::new(dir).join(format!("kernel-{digest}.wasm.tmp-{}", std::process::id()));
-    let written = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&scratch, KERNEL)).and_then(|_| std::fs::rename(&scratch, &made));
+    let written = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&scratch, kernel)).and_then(|_| std::fs::rename(&scratch, &made));
     match written {
         Ok(()) => made.to_string_lossy().into_owned(),
         Err(_) => {

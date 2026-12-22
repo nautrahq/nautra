@@ -87,6 +87,10 @@ local let KEPT = "/nautra-kept"
 
 local let GUEST_MEMORY = 1073741824
 
+// The most a guest can have on the kernel whose frames are in a 32-bit memory
+// (kernel/src/frames.almd, most).
+local let NARROW_MOST = 4278190080
+
 local let KERNEL_SETTINGS = ["NAUTRA_KERNEL_TRACE", "NAUTRA_KERNEL_JIT", "NAUTRA_KERNEL_HOT", "NAUTRA_KERNEL_STATS"]
 
 local let HOT_AHEAD = "50"
@@ -134,12 +138,12 @@ effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pair
   let dir = path.join(disks()!, "plain")
   fs.mkdir_p(dir)!
   let names = m.layers |> list.map((layer) => plain_of(store_dir, dir, layer.digest)!)!
+  let guest = if g.memory_bytes > 0 then g.memory_bytes else GUEST_MEMORY
   let kernel = match env.get("NAUTRA_KERNEL_WASM") {
     some(own) if own != "" => own,
-    _ => engine.kernel(path.join(disks()!, "kernel"))!,
+    _ => engine.kernel(path.join(disks()!, "kernel"), guest > NARROW_MOST)!,
   }
   guard kernel != "" else err("cannot keep nautra's kernel under ${disks()!}")!
-  let guest = if g.memory_bytes > 0 then g.memory_bytes else GUEST_MEMORY
   let layered = (names |> list.flat_map((name) => ["--layer", "${LAYERS}/${name}"]))
     + ["--memory", int.to_string(int.max(guest / 1048576, 16))]
   let started = (env_pairs |> list.flat_map(((name, text)) => ["--env", "${name}=${text}"]))
