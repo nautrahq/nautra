@@ -181,7 +181,7 @@ static bool only_returned(uint32_t g) {
         struct Da64Inst d;
         memset(&d, 0, sizeof d);
         da64_decode(w, &d);
-        if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) return true;
+        if ((d.mnem == DA64I_RET || d.mnem == DA64I_BR) && (w >> 5 & 31) == LR) return true;
         int grp = DA64_GROUP(d.mnem);
         if (d.mnem == DA64I_UNKNOWN || grp == DA64G_BRANCH || grp == DA64G_BCOND || grp == DA64G_BRANCHREG || grp == DA64G_CBZ || grp == DA64G_TBZ || d.mnem == DA64I_SVC) return false;
         if (names(&d, LR)) return false;
@@ -203,7 +203,7 @@ static bool only_left_with(uint32_t g) {
         struct Da64Inst d;
         memset(&d, 0, sizeof d);
         da64_decode(w, &d);
-        if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) return true;
+        if ((d.mnem == DA64I_RET || d.mnem == DA64I_BR) && (w >> 5 & 31) == LR) return true;
         if ((w & 0xfc000000u) == 0x14000000u) return true;
         if (d.mnem == DA64I_BR && (w >> 5 & 31) != LR) return true;
         int grp = DA64_GROUP(d.mnem);
@@ -265,7 +265,9 @@ static uint32_t translate(uint32_t g, int mode) {
             for (int i = 0; i < n - 1; i++) E(out[i]);
             waits[nwaits++] = (struct later){used, g + (uint32_t)off, 3};
             E(0x14000000u);
-        } else if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) {
+        } else if ((d.mnem == DA64I_RET || d.mnem == DA64I_BR) && (w >> 5 & 31) == LR) {
+            // A return, or a jump through x30 as longjmp makes: in the second way x30's value is
+            // in the thread's block, and the rewriter brings it from there.
             if (mode) { if (rewrite(w) == FAILED) fatal(why, g, w); for (int i = 0; i < n; i++) E(out[i]); }
             else E(w);
             translated_out += used - before;
@@ -273,11 +275,26 @@ static uint32_t translate(uint32_t g, int mode) {
         } else if (d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET) {
             int r = w >> 5 & 31;
             bool call = d.mnem == DA64I_BLR;
-            if (r == LR) { E(w); if (!call) { translated_out += used - before; break; } continue; }
+            if (r == LR) {
+                if (mode) fatal("a call through x30 while its value is kept in memory", g, w);
+                E(w);
+                continue;
+            }
+            bool homed = has_home(r);
+#ifdef TMP_REGISTER
+            // The register kept for the translator holds the place looked up: nothing is saved.
+            int s = TMP_REGISTER;
+            if (homed) { E(ldr_off(s, CTX, 16)); E(add_uxtw(ADDR, BASE, s)); E(ldr_off(s, ADDR, home_of(r))); }
+            E((mode && !call ? EOR_SHADOW_DATA : EOR_SHADOW) | (uint32_t)(homed ? s : r) << 5 | s);
+            E(0xb8604800u | (uint32_t)s << 16 | BASE << 5 | s);
+            E(0x34000000u | (uint32_t)(call ? 4 : 3) << 5 | s);
+            E(add_uxtw(ADDR, BASE, s));
+            E(call ? 0xd63f0380u : 0xd61f0380u);
+            if (call) E(0x14000004u);
+#else
             int s = r == 9 ? 10 : 9;
             E(push1(s));
             // A kept register's guest value is in the thread's block: it is read from there.
-            bool homed = has_home(r);
             if (homed) { E(ldr_off(s, CTX, 16)); E(add_uxtw(ADDR, BASE, s)); E(ldr_off(s, ADDR, home_of(r))); }
             E((mode && !call ? EOR_SHADOW_DATA : EOR_SHADOW) | (uint32_t)(homed ? s : r) << 5 | s);
             E(0xb8604800u | (uint32_t)s << 16 | BASE << 5 | s);
@@ -287,6 +304,7 @@ static uint32_t translate(uint32_t g, int mode) {
             E(call ? 0xd63f0380u : 0xd61f0380u);
             if (call) E(0x14000005u);
             E(pop1(s));
+#endif
             stub(1, (struct stub){.mode = call ? 0 : mode, .kind = TO_REGISTER, .reg = r, .call = call});
             stubs[nstubs - 1].cont = at(used);
             if (!call) { translated_out += used - before; break; }
@@ -312,6 +330,8 @@ static uint32_t translate(uint32_t g, int mode) {
                 int64_t pages = ((int64_t)(value & ~0xfffu) - (int64_t)(here & ~0xfffu)) >> 12;
                 E(0x90000000u | ((uint32_t)pages & 3) << 29 | ((uint32_t)(pages >> 2) & 0x7ffff) << 5 | (uint32_t)r);
                 if (value & 0xfff) E(add_imm(r, r, value & 0xfff));
+                // The verifier wants x30 made an address after any write of it; this one already is.
+                if (r == LR) E(add_uxtw(LR, BASE, LR));
             }
         } else if ((w & 0x3b000000u) == 0x18000000u) {
             // A load of a literal beside the code: its address made, then the load.

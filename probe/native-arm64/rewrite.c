@@ -20,8 +20,12 @@ enum { CTX = 25, BASE = 27, ADDR = 28, LR = 30, SP = 31 };
 // A thread's block, found through the context register's one slot: its thread
 // pointer, and the guest's values of the registers the verifier keeps for itself.
 enum { T_POINTER = 0, HOME25 = 8, HOME27 = 16, HOME28 = 24, HOME18 = 32, HOME30 = 40 };
+// With TMP_REGISTER one more register's guest value lives there, and the register itself
+// is the translator's to use between instructions without saving it.
 #ifdef __APPLE__
 static const int kept[] = {CTX, BASE, ADDR, 18, LR};
+#elif defined(TMP_REGISTER)
+static const int kept[] = {CTX, BASE, ADDR, TMP_REGISTER, LR};
 #else
 static const int kept[] = {CTX, BASE, ADDR, LR};
 #endif
@@ -154,7 +158,22 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
     int g = DA64_GROUP(d->mnem);
     bool test = g == DA64G_CBZ || g == DA64G_TBZ;
     bool jump = d->mnem == DA64I_BR || d->mnem == DA64I_BLR || d->mnem == DA64I_RET;
-    if (d->ops[0].type == DA_OP_REGSP && d->ops[0].reg == 31 && (w & 31) == 31) { why = "the stack pointer written from a kept register"; return; }
+    if (d->ops[0].type == DA_OP_REGSP && d->ops[0].reg == 31 && (w & 31) == 31) {
+#ifdef TMP_REGISTER
+        // The stack pointer cannot be moved while borrowed registers are saved below it: the one
+        // kept register's value is read into the translator's own register instead.
+        uint32_t moved = w;
+        if (k == 1 && (regs[0] == TMP_REGISTER || renamed(w, regs[0], TMP_REGISTER, &moved))) {
+            emit(ldr_off(TMP_REGISTER, CTX, 16));
+            emit(add_uxtw(ADDR, BASE, TMP_REGISTER));
+            emit(ldr_off(TMP_REGISTER, ADDR, home_of(regs[0])));
+            plain(moved);
+            return;
+        }
+#endif
+        why = "the stack pointer written from a kept register";
+        return;
+    }
     // A save or a load that also moves the stack pointer is done as two: the move, and the save or load.
     long before = 0, after = 0;
     for (int o = 0; o < 5; o++) {

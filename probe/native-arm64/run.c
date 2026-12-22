@@ -32,6 +32,9 @@
 #ifndef NO_SWAP
 #define SWAP_REGISTERS
 #endif
+#ifndef NO_TMP
+#define TMP_REGISTER 13
+#endif
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -185,6 +188,7 @@ static void *span(uint64_t v, uint64_t len) { return v && (uint64_t)(uint32_t)v 
 static long R(long r) { return r == -1 ? -errno : r; }
 
 static char guest_program[4096];
+static uint32_t program_bias, loader_bias;
 static uint32_t brk_at;
 static struct { uint64_t handler, flags, mask; } actions[65];
 
@@ -281,6 +285,7 @@ static void system_call(struct ctx *c) {
     case SYS_renameat: case SYS_renameat2: case SYS_linkat: r = R(syscall(n, a[0], P(a[1]), a[2], P(a[3]), a[4])); break;
     case SYS_symlinkat: r = R(syscall(n, P(a[0]), a[1], P(a[2]))); break;
     case SYS_pipe2: r = R(syscall(n, P(a[0]), a[1])); break;
+    case SYS_sendfile: r = R(syscall(n, a[0], a[1], P(a[2]), a[3])); break;
     case SYS_getdents64: case SYS_read: case SYS_write:
         r = span(a[1], a[2]) || !a[2] ? R(syscall(n, a[0], P(a[1]), a[2])) : -EFAULT; break;
     case SYS_pread64: case SYS_pwrite64:
@@ -444,6 +449,32 @@ static void refused(int sig, siginfo_t *info, void *uc_) {
     fprintf(stderr, "\n");
     for (int i = 0; i < 31; i++) fprintf(stderr, "  x%-2d %016llx%s", i, (unsigned long long)uc->uc_mcontext.regs[i], i % 4 == 3 ? "\n" : "");
     fprintf(stderr, "  sp  %016llx\n", (unsigned long long)uc->uc_mcontext.sp);
+    // Who called: the frames the guest's code keeps, each return address taken back to the guest's.
+    uint64_t link = uc->uc_mcontext.regs[30], frame = uc->uc_mcontext.regs[29];
+    for (int depth = 0; depth < 16; depth++) {
+        if (link >= base + CACHE_AT && link < base + CACHE_AT + CACHE_SIZE) {
+            uint32_t back = (uint32_t)(link - base - CACHE_AT) / 4;
+            while (back && !origin[back]) back--;
+            fprintf(stderr, "  called from the guest's %#x\n", origin[back] & ~3u);
+        } else fprintf(stderr, "  called from %#llx\n", (unsigned long long)link);
+        uint32_t f = (uint32_t)frame;
+        if (f < GUEST_LO || f >= GUEST_HI - 16 || !taken(f)) break;
+        link = ((uint64_t *)(base + f))[1];
+        frame = ((uint64_t *)(base + f))[0];
+    }
+    // And every word on the guest's stack that is a place in translated code, nearest first.
+    uint32_t top_ = (uint32_t)uc->uc_mcontext.sp;
+    fprintf(stderr, "  return addresses on the stack, as the guest's:");
+    for (uint32_t a = top_, found = 0; a >= GUEST_LO && a < GUEST_HI - 8 && taken(a) && found < 24 && a < top_ + 0x4000; a += 8) {
+        uint64_t v = *(uint64_t *)(base + a);
+        if (v < base + CACHE_AT || v >= base + CACHE_AT + CACHE_SIZE) continue;
+        uint32_t back = (uint32_t)(v - base - CACHE_AT) / 4;
+        while (back && !origin[back]) back--;
+        fprintf(stderr, " %#x", origin[back] & ~3u);
+        found++;
+    }
+    fprintf(stderr, "\n");
+    fprintf(stderr, "  loaded: the program at %#x, its loader at %#x\n", program_bias, loader_bias);
     _exit(139);
 }
 
@@ -485,7 +516,7 @@ int main(int argc, char **argv) {
         setitimer(ITIMER_PROF, &every, 0);
     }
     struct sigaction sa = {.sa_sigaction = refused, .sa_flags = SA_SIGINFO};
-    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0); sigaction(SIGQUIT, &sa, 0);
 
     // The stack first, at the top; then the program, and its loader when it names one.
     uint32_t stack_lo = GUEST_HI - STACK_SIZE;
@@ -494,6 +525,8 @@ int main(int argc, char **argv) {
     struct placed prog = place(argv[1]), loader = {0};
     brk_at = prog.end;
     if (prog.loader[0]) loader = place(prog.loader);
+    program_bias = prog.bias;
+    loader_bias = loader.bias;
 
     // The stack as a new program finds it: the strings, then the vectors that point at them.
     uint8_t *top = (uint8_t *)(base + GUEST_HI);
@@ -508,7 +541,10 @@ int main(int argc, char **argv) {
     top -= 16;
     if (getrandom(top, 16, 0) != 16) memset(top, 0x5a, 16);
     uint64_t random = (uint64_t)top;
-    uint64_t hwcap = getauxval(AT_HWCAP) & 0x1fbull;
+    // What the guest is told the processor can do: floating point, vectors, CRC32 and the
+    // atomic instructions. The AES and SHA instructions are left out: the verifier's table
+    // does not hold them yet, so code that used them would be refused.
+    uint64_t hwcap = getauxval(AT_HWCAP) & 0x183ull;
     uint64_t aux[] = {AT_PHDR, base + prog.phdr, AT_PHENT, 56, AT_PHNUM, (uint64_t)prog.phnum, AT_PAGESZ, 4096, AT_BASE, prog.loader[0] ? base + loader.bias : 0,
                       AT_FLAGS, 0, AT_ENTRY, base + prog.entry, AT_UID, getuid(), AT_EUID, geteuid(), AT_GID, getgid(), AT_EGID, getegid(),
                       AT_PLATFORM, platform, AT_HWCAP, hwcap, AT_CLKTCK, 100, AT_SECURE, 0, AT_RANDOM, random, AT_HWCAP2, 0, AT_EXECFN, execfn, AT_NULL, 0};
