@@ -1,3 +1,4 @@
+import self.frames
 import self.jit
 import self.nodes
 import self.pages
@@ -11,8 +12,10 @@ fn file_object(ino: Int) -> Int = 4398046511104 + ino
 
 fn inode_of(object: Int) -> Int = if object >= 4398046511104 then object - 4398046511104 else 0
 
-// The highest address a mapping may end at: the 47 bits a Linux program's own half of the space has.
-fn reach() -> Int = 140737488355328
+// The highest address a mapping may end at: the 47 bits a Linux program's own half of
+// the space has, or the first GiB when the guests run on the processor itself, which
+// is what their sandbox has for them.
+fn reach() -> Int = if frames.direct() then 1073741824 else 140737488355328
 
 fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
 
@@ -192,6 +195,10 @@ fn opened(mut m: Buf, at: Int, len: Int) -> Int = {
 fn touched(from: Int, to: Int) -> Unit = {
   let s = state.us().space
   let c = state.take_code(s)
+  // On the processor itself the host knows which pages code was read from.
+  if frames.direct() then {
+    let _ = jit.clear(c.space, from, to)
+  }
   state.put_code(s, if state.code_users(c.space) < 2 then jit.touched(c, from, to) else c)
   if state.code_users(c.space) > 1 and list.any(c.regions, (r) => jit.overlaps(r, from, to)) then state.put_code(s, jit.fresh(state.new_code(), c.hot))
 }

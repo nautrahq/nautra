@@ -412,6 +412,9 @@ fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes,
 
 effect fn translating() -> Bool = env.get("NAUTRA_KERNEL_JIT") != some("off")
 
+// An experiment: the guests' code is run on the processor itself, where the host can.
+effect fn direct() -> Bool = env.get("NAUTRA_KERNEL_NATIVE") == some("1")
+
 effect fn threshold() -> Int = int.parse(env.get("NAUTRA_KERNEL_HOT") ?? "") ?? jit.hot()
 
 fn gone_child(k: Int, want: Int) -> Bool = {
@@ -684,8 +687,10 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   state.start()
   state.booted(random.bytes(16))
   clock()!
-  frames.expect(f.memory)
-  state.put_space(1, { users: 1, size: int.min(f.memory, frames.most() - frames.size()), brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] })
+  let on_processor = direct()!
+  frames.expect(f.memory, on_processor)
+  jit.directly(on_processor)
+  state.put_space(1, { users: 1, size: int.min(f.memory, if on_processor then 1073741824 else frames.most() - frames.size()), brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] })
   state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, sid: 1, space: 1, cwd: f.cwd, uid: f.uid, euid: f.uid, suid: f.uid, gid: f.gid, egid: f.gid, sgid: f.gid, groups: f.groups, caps: if f.uid == 0 then 5 else 0, state: state.running(), born: state.mono() })
   state.put_thread({ ...state.no_thread(), tid: 1, pid: 1, state: state.running() })
   state.become(1)

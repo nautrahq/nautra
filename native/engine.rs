@@ -83,6 +83,8 @@ mod kernel_layers;
 mod kernel_memory;
 #[path = "engine/kernel_net.rs"]
 mod kernel_net;
+#[path = "engine/direct.rs"]
+mod direct;
 
 mod usage;
 
@@ -387,6 +389,7 @@ struct ModuleCtx {
     translated: translated::Translated,
     net: Option<kernel_net::KernelNet>,
     layers: kernel_layers::Layers,
+    direct: direct::Direct,
 }
 
 /// A run whose standard streams are memory instead of this process's: what
@@ -544,6 +547,11 @@ fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
     }
     if inline && std::env::var_os("NAUTRA_NO_INLINE").is_none() {
         config.compiler_inlining(wasmtime::Inlining::Yes);
+    }
+    // An experiment: the kernel's memory is a file its guests' sandboxes map
+    // their pages from (engine/direct.rs).
+    if inline && direct::wanted() {
+        config.with_host_memory(direct::memories());
     }
     if std::env::var_os("NAUTRA_SERIAL_COMPILE").is_some() {
         config.parallel_compilation(false);
@@ -906,7 +914,7 @@ fn prepare<T: 'static>(store: &mut Store<T>, limits: &Limits, deadline: &Deadlin
 fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, deadline: &Deadline, net: Option<kernel_net::KernelNet>, layers: kernel_layers::Layers) -> Ended {
     static MODULES: LazyLock<Mutex<HashMap<(bool, bool, [u8; 32]), Module>>> = LazyLock::new(Default::default);
     let module = compiled(&MODULES, limits, bytes, || compiled::code::<Module>(kept, engine, bytes).map_err(|error| format!("not a runnable module: {error}")))?;
-    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0)), net, layers });
+    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0)), net, layers, direct: Default::default() });
     store.limiter(|ctx| &mut ctx.limits);
     prepare(&mut store, limits, deadline, false);
     let linker = module_linker(engine)?;
@@ -945,6 +953,7 @@ fn module_linker(engine: &Engine) -> Result<Linker<ModuleCtx>, String> {
     kernel_memory::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     kernel_net::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     kernel_layers::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
+    direct::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     Ok(linker)
 }
 

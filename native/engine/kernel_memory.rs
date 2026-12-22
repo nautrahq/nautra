@@ -62,7 +62,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
         if from > to || to > len {
             return Ok(0);
         }
-        emptied(&mut data[base + from..base + to]);
+        // A memory that is a file (direct.rs) gives its pages back as a file does.
+        match super::direct::backing(data.as_ptr() as usize) {
+            Some(fd) => super::direct::emptied(fd, data, base + from, base + to),
+            None => emptied(&mut data[base + from..base + to]),
+        }
         Ok(1)
     })?;
     Ok(())

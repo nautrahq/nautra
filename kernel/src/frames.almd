@@ -48,6 +48,14 @@ var FREE: Int = 0
 
 var GENTLE: Bool = true
 
+// The guests are run on the processor itself (jit.direct_enter): the host maps frames
+// into a sandbox, which it can do only from places its own pages start at. The block
+// is then taken whole at once, so that it never moves, and every frame starts PAD
+// bytes further in, where the host said such a place is.
+var DIRECT: Bool = false
+
+var PAD: Int = 0
+
 fn size() -> Int = 65536
 
 // The most bytes the frames of all spaces may take together: 64 KiB short of
@@ -55,11 +63,15 @@ fn size() -> Int = 65536
 fn most() -> Int = 2147418112
 
 // What a space is allowed says how the block should grow (widened), and how
-// much the spare frames may hold: a quarter of it, and 256 MiB at most.
-fn expect(allowed: Int) -> Unit = {
+// much the spare frames may hold: a quarter of it, and 256 MiB at most. Whether
+// the guests run on the processor itself says where the frames start.
+fn expect(allowed: Int, direct: Bool) -> Unit = {
   GENTLE = allowed <= 536870912
   KEEP = int.min(268435456, allowed / 4)
+  DIRECT = direct
 }
+
+fn direct() -> Bool = DIRECT
 
 // How many frames are in use.
 fn held() -> Int = HELD
@@ -75,7 +87,7 @@ fn can(n: Int) -> Bool = FREE + (most() - NEXT) / size() >= n
 // the new one is.
 fn widened() -> Bool = {
   let have = bytes.len(FRAMES)
-  let next = if have == 0 then 16777216 else if GENTLE then have * 2 else most()
+  let next = if have == 0 then (if DIRECT then most() else 16777216) else if GENTLE then have * 2 else most()
   let wide_to = int.min(next, most())
   if wide_to < have + size() then false
   else {
@@ -88,7 +100,11 @@ fn widened() -> Bool = {
       k = k + piece
     }
     bytes.swap(FRAMES, wide)
-    let _ = host_placed(FRAMES)
+    let pad = host_placed(FRAMES)
+    if have == 0 and DIRECT then {
+      PAD = pad
+      NEXT = size() + pad
+    }
     true
   }
 }

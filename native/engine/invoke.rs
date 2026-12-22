@@ -371,7 +371,7 @@ async fn run_module(prepared: &Prepared, pre: &InstancePre<ModuleCtx>, request: 
         wasi.env(name, value);
     }
     let deadline = Deadline::arm(limits.timeout_ms);
-    let mut store = Store::new(&prepared.engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: Default::default(), net: None, layers: Default::default() });
+    let mut store = Store::new(&prepared.engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: Default::default(), net: None, layers: Default::default(), direct: Default::default() });
     store.limiter(|ctx| &mut ctx.limits);
     prepare(&mut store, limits, &deadline, true);
     let instance = match pre.instantiate_async(&mut store).await {
