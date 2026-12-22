@@ -3,7 +3,8 @@
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // two words at 2048 and 2056 (where the next table goes, and how many frames
 // the space holds), the pages translated code reached last (4096 to 8192,
-// remembered), the top table at 65536 (one word for each 4 GiB of the 48-bit
+// remembered), the part of each lower table that names frames (from 8192),
+// the top table at 65536 (one word for each 4 GiB of the 48-bit
 // space), then lower tables (one word for each 64 KiB page of a 4 GiB) in
 // the order they were first needed. The frames themselves are not here: all
 // spaces' frames are in the block frames.almd keeps.
@@ -49,6 +50,36 @@ fn forget(mut m: Buf, a: Int) -> Unit = {
 }
 
 fn word(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
+
+// Where the part of each lower table that names frames is kept: for table i
+// (the one that starts at first() + 524288 * i) a word for the first slot
+// that was given a frame and a word for the end of the last, both 0 while
+// none was. A slot outside names no frame, so what looks for a space's
+// frames (slots, copied, given_back) looks inside only: a lower table is
+// 65536 words, nearly all of them 0. A space with more tables than
+// part_most() has the rest looked at whole.
+fn parts_at() -> Int = 8192
+
+fn part_most() -> Int = 3584
+
+// The slot names a frame from now on.
+fn noted(mut m: Buf, slot: Int) -> Unit = {
+  let i = (slot - first()) / 524288
+  if i < part_most() then {
+    let at = parts_at() + i * 16
+    let lo = word(m, at)
+    if lo == 0 or slot < lo then bytes.put_int(m, at, slot, I64Le)
+    if slot + 8 > word(m, at + 8) then bytes.put_int(m, at + 8, slot + 8, I64Le)
+  }
+}
+
+// How many lower tables the space has.
+fn tables(m: Span) -> Int = (word(m, next_at()) - first()) / 524288
+
+// Where the part of lower table i that may name frames starts, and where it ends.
+fn part_from(m: Span, i: Int) -> Int = if i < part_most() then word(m, parts_at() + i * 16) else first() + i * 524288
+
+fn part_to(m: Span, i: Int) -> Int = if i < part_most() then word(m, parts_at() + i * 16 + 8) else first() + (i + 1) * 524288
 
 fn page_of(a: Int) -> Int = int.band(a, int.bnot(65535))
 
@@ -180,6 +211,7 @@ fn place(mut m: Buf, a: Int) -> Bool =
     if f == 0 then false
     else {
       bytes.put_int(m, slot, f, I64Le)
+      noted(m, slot)
       bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
       true
     }
@@ -206,11 +238,13 @@ fn held(m: Span) -> Int = word(m, held_at())
 // all the block holds past first(), each 524288 bytes.
 fn slots(m: Span) -> List[Int] = {
   var out: List[Int] = []
-  var at = first()
-  let end = word(m, next_at())
-  while at < end {
-    if word(m, at) > 0 then out = out + [at]
-    at = at + 8
+  for i in 0..<tables(m) {
+    var at = part_from(m, i)
+    let end = part_to(m, i)
+    while at < end {
+      if word(m, at) > 0 then out = out + [at]
+      at = at + 8
+    }
   }
   out
 }
@@ -222,21 +256,36 @@ fn copied(m: Span) -> Bytes = {
   var out = bytes.thaw(pool.blank(bytes.len(m)))
   bytes.copy_from(out, m, 0, 0, next)
   bytes.copy_from(out, bytes.zeros(4096), remembered(), 0, 4096)
-  var at = first()
   var kept = 0
-  while at < next {
-    let f = word(m, at)
-    if f > 0 then {
-      let mine = frames.taken()
-      if mine == 0 then bytes.put_int(out, at, -1, I64Le)
-      else {
-        frames.copy(f, mine)
-        bytes.put_int(out, at, mine, I64Le)
-        kept = kept + 1
+  // Frames that lie one after another, and whose copies do too, are copied
+  // in one piece: from is where such a run starts, to where its copy does.
+  var from = 0
+  var to = 0
+  var n = 0
+  for i in 0..<tables(m) {
+    var at = part_from(m, i)
+    let end = part_to(m, i)
+    while at < end {
+      let f = word(m, at)
+      if f > 0 then {
+        let mine = frames.taken()
+        if mine == 0 then bytes.put_int(out, at, -1, I64Le)
+        else {
+          if n > 0 and f == from + n and mine == to + n then n = n + frames.size()
+          else {
+            if n > 0 then frames.copy_run(from, to, n)
+            from = f
+            to = mine
+            n = frames.size()
+          }
+          bytes.put_int(out, at, mine, I64Le)
+          kept = kept + 1
+        }
       }
+      at = at + 8
     }
-    at = at + 8
   }
+  if n > 0 then frames.copy_run(from, to, n)
   bytes.put_int(out, held_at(), kept, I64Le)
   bytes.freeze(out)
 }
@@ -331,21 +380,24 @@ test "unmarked pages give their frames back and are no longer the guest's; zeroe
 fn given_back(mut m: Buf) -> Unit =
   if bytes.len(m) > 0 then {
     let n = word(m, next_at())
-    var at = first()
     var lo = 0
     var hi = 0
-    while at < n {
-      let f = word(m, at)
-      if f > 0 then {
-        if hi > lo and f == hi then hi = hi + frames.size()
-        else if hi > lo and f + frames.size() == lo then lo = f
-        else {
-          if hi > lo then frames.given_run(lo, hi)
-          lo = f
-          hi = f + frames.size()
+    for i in 0..<tables(m) {
+      var at = part_from(m, i)
+      let end = part_to(m, i)
+      while at < end {
+        let f = word(m, at)
+        if f > 0 then {
+          if hi > lo and f == hi then hi = hi + frames.size()
+          else if hi > lo and f + frames.size() == lo then lo = f
+          else {
+            if hi > lo then frames.given_run(lo, hi)
+            lo = f
+            hi = f + frames.size()
+          }
         }
+        at = at + 8
       }
-      at = at + 8
     }
     if hi > lo then frames.given_run(lo, hi)
     pool.cleared(m, 0, n)
@@ -366,5 +418,30 @@ test "a copy of a space has frames of its own, and the space's are given back wi
   frames.set_u8(at(c, 131072), 6)
   assert_eq(frames.u8(at(m, 131072)), 5)
   given_back(c)
+  assert_eq(frames.held(), before)
+}
+
+test "a space's frames are found in every lower table, in the part that names them" {
+  var m = bytes.thaw(fresh(0))
+  let before = frames.held()
+  let far = 4294967296 * 3
+  assert(place(m, 131072))
+  assert(place(m, far + 65536 * 40000))
+  assert(place(m, far + 65536 * 7))
+  assert(place(m, 65536 * 60000))
+  assert_eq(list.len(slots(m)), 4)
+  assert_eq(frames.held(), before + 4)
+  release(m, 65536 * 60000)
+  assert_eq(list.len(slots(m)), 3)
+  frames.set_u8(at(m, far + 65536 * 40000 + 9), 4)
+  var c = bytes.thaw(copied(m))
+  assert_eq(frames.held(), before + 6)
+  assert_eq(held(c), 3)
+  assert_eq(frames.u8(at(c, far + 65536 * 40000 + 9)), 4)
+  assert(has(c, far + 65536 * 7))
+  assert(has(c, 131072))
+  given_back(c)
+  assert_eq(frames.held(), before + 3)
+  given_back(m)
   assert_eq(frames.held(), before)
 }
