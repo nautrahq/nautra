@@ -1,6 +1,7 @@
 import self.cpu
 import self.elf
 import self.files
+import self.frames
 import self.jit
 import self.keep
 import self.kernel
@@ -315,7 +316,7 @@ fn kill_thread(group: Int, id: Int, sig: Int, what: state.Info) -> Int = {
   }
 }
 
-// A copy of a space for fork: its table and every frame, as they are.
+// A copy of a space for fork: its table, and a copy of every frame.
 fn copy_of(m: Span, s: state.Space) -> Bytes = pages.copied(m)
 
 fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: Int, child_at: Int) -> Int = {
@@ -327,7 +328,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
   let vfork = int.band(flags, 16384) != 0
   if int.band(flags, 2114060288) != 0 then -1
   else if thread and not shares then -22
-  else if not thread and not shares and not pool.can(pages.used(m)) then -12
+  else if not thread and not shares and not (pool.can(bytes.len(m)) and frames.can(pages.held(m))) then -12
   else {
     let id = state.new_pid()
     var child = bytes.thaw(bytes.slice(regs, 0, cpu.size()))
@@ -683,7 +684,8 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   state.start()
   state.booted(random.bytes(16))
   clock()!
-  state.put_space(1, { users: 1, size: f.memory, brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] })
+  frames.expect(f.memory)
+  state.put_space(1, { users: 1, size: int.min(f.memory, frames.most() - frames.size()), brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] })
   state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, sid: 1, space: 1, cwd: f.cwd, uid: f.uid, euid: f.uid, suid: f.uid, gid: f.gid, egid: f.gid, sgid: f.gid, groups: f.groups, caps: if f.uid == 0 then 5 else 0, state: state.running(), born: state.mono() })
   state.put_thread({ ...state.no_thread(), tid: 1, pid: 1, state: state.running() })
   state.become(1)

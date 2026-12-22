@@ -11,7 +11,7 @@ type Built = { body: Bytes, starts: List[Int], spans: List[(Int, Int)], lo: Int,
 type Piece = { head: Int, code: Bytes, used: Bytes, len: Int, tail: Bool, next: List[Int], end: Int }
 
 fn l_mb() -> Int = 0
-fn l_msize() -> Int = 1
+fn l_fb() -> Int = 1
 fn l_rb() -> Int = 2
 fn l_budget() -> Int = 3
 fn l_done() -> Int = 4
@@ -176,11 +176,11 @@ fn exit_when(mut out: Buf, here: Int, j: Int, extra: Int) -> Unit = {
 
 // An access of n bytes at l_a goes on only if it is the guest's, stays in one
 // page of the table (pages.almd) and that page has a frame; otherwise the
-// interpreter does it. l_ma is where the bytes are in m.
+// interpreter does it. l_ma is where the bytes are among the frames.
 //
 // The space keeps 256 pages translated code reached last, each in the entry
 // its page number names (pages.remembered): the page's base with bit 15 set,
-// and what takes its addresses to their place in m. An access to a page there,
+// and what takes its addresses to their place among the frames. An access to a page there,
 // at an address that is a multiple of n (of 8 for a pair or a vector, which is
 // also held to the page's end) so it cannot leave the page, is a few masks, a
 // comparison and an addition. Any other calls lookup(), and its page takes
@@ -233,7 +233,7 @@ fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
 }
 
 // Function 2 of a module of translated regions, (m, a, n) -> where the n
-// bytes at the guest's address a are in m, or -1 if a is not the guest's,
+// bytes at the guest's address a are among the frames, or -1 if a is not the guest's,
 // they leave its page, or the page has no frame (the interpreter gives it
 // one). The table is pages.almd's: a top table at 65536, one word for each
 // 4 GiB, each naming a lower table, one word for each 64 KiB page. A page
@@ -332,12 +332,18 @@ fn fails(mut out: Buf) -> Unit = {
   o(out, 11)
 }
 
+// Where the guest's bytes are in the kernel's memory: their place among the
+// frames (l_ma) past where the frames start, which the host hands to each
+// region as its second argument (l_fb).
 fn ea(mut out: Buf) -> Unit = {
-  g(out, l_mb())
   g(out, l_ma())
+  g(out, l_fb())
+  o(out, 124)
   o(out, 167)
-  o(out, 106)
 }
+
+// A load or store of the guest's bytes, at ea() plus at.
+fn gaccess(mut out: Buf, code: Int, at: Int) -> Unit = wasm.access(out, code, 0, at)
 
 fn load_op(n: Int, signed: Bool) -> Int = match (n, signed) {
   (1, false) => 49,
@@ -358,7 +364,7 @@ fn store_op(n: Int) -> Int = match n {
 
 fn gload(mut out: Buf, n: Int, signed: Bool, at: Int) -> Unit = {
   ea(out)
-  wasm.access(out, load_op(n, signed), 0, at)
+  gaccess(out, load_op(n, signed), at)
 }
 
 fn vat(t: Int) -> Int = 512 + t * 16
@@ -366,12 +372,12 @@ fn vat(t: Int) -> Int = 512 + t * 16
 fn vload(mut out: Buf, t: Int, n: Int, at: Int) -> Unit = {
   g(out, l_rb())
   ea(out)
-  wasm.access(out, load_op(int.min(n, 8), false), 0, at)
+  gaccess(out, load_op(int.min(n, 8), false), at)
   wasm.access(out, 55, 3, vat(t))
   g(out, l_rb())
   if n == 16 then {
     ea(out)
-    wasm.access(out, 41, 0, at + 8)
+    gaccess(out, 41, at + 8)
   } else k(out, 0)
   wasm.access(out, 55, 3, vat(t) + 8)
 }
@@ -379,11 +385,11 @@ fn vload(mut out: Buf, t: Int, n: Int, at: Int) -> Unit = {
 fn vstore(mut out: Buf, t: Int, n: Int, at: Int) -> Unit = {
   ea(out)
   regload(out, vat(t))
-  wasm.access(out, store_op(int.min(n, 8)), 0, at)
+  gaccess(out, store_op(int.min(n, 8)), at)
   if n == 16 then {
     ea(out)
     regload(out, vat(t) + 8)
-    wasm.access(out, 55, 0, at + 8)
+    gaccess(out, 55, at + 8)
   }
 }
 
@@ -1036,10 +1042,10 @@ fn pair(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     } else {
       ea(out)
       rx(out, t)
-      wasm.access(out, store_op(w), 0, 0)
+      gaccess(out, store_op(w), 0)
       ea(out)
       rx(out, t2)
-      wasm.access(out, store_op(w), 0, w)
+      gaccess(out, store_op(w), w)
     }
     if mode == 1 or mode == 3 then {
       g(out, l_p())
@@ -1097,7 +1103,7 @@ fn single(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       0 => {
         ea(out)
         rx(out, t)
-        wasm.access(out, store_op(w), 0, 0)
+        gaccess(out, store_op(w), 0)
       },
       1 => {
         gload(out, w, false, 0)
@@ -1638,7 +1644,7 @@ fn loaded_from(m: Span, pc: Int, n: Int, back: Int) -> List[Int] =
       if bits.bit(p, 31) == 1 and bits.field(p, 24, 5) == 16 and bits.field(p, 0, 5) == bits.field(i, 5, 5) then {
         let page = at - 4 - int.band(at - 4, 4095) + bits.sx(bits.field(p, 5, 19) * 4 + bits.field(p, 29, 2), 21) * 4096
         let slot = page + bits.field(i, 10, 12) * 8
-        let t = if pages.at(m, slot) < 0 then 0 else frames.i64(m, pages.at(m, slot))
+        let t = if pages.at(m, slot) < 0 then 0 else frames.i64(pages.at(m, slot))
         if readable(m, t) then [t] else []
       } else []
     } else loaded_from(m, pc, n, back + 1)
@@ -1898,7 +1904,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     o(code, 15)
     o(code, 11)
     g(code, l_mb())
-    g(code, l_msize())
+    g(code, l_fb())
     g(code, l_rb())
     g(code, l_budget())
     g(code, l_done())
@@ -3203,7 +3209,7 @@ fn exclusive(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     else if ordered then {
       ea(out)
       rx(out, t)
-      wasm.access(out, store_op(n), 0, 0)
+      gaccess(out, store_op(n), 0)
     } else {
       rx(out, t)
       s(out, l_u())
@@ -3224,11 +3230,11 @@ fn exclusive(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       o(out, 64)
       ea(out)
       g(out, l_u())
-      wasm.access(out, store_op(n), 0, 0)
+      gaccess(out, store_op(n), 0)
       if two then {
         ea(out)
         g(out, l_v())
-        wasm.access(out, store_op(n), 0, n)
+        gaccess(out, store_op(n), n)
       }
       o(out, 11)
       g(out, l_w())
@@ -3265,13 +3271,13 @@ fn one_lane(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     if bits.bit(i, 22) == 1 then {
       g(out, l_rb())
       ea(out)
-      wasm.access(out, load_op(eb, false), 0, 0)
+      gaccess(out, load_op(eb, false), 0)
       wasm.access(out, store_op(eb), 0, at)
     } else {
       ea(out)
       g(out, l_rb())
       wasm.access(out, load_op(eb, false), 0, at)
-      wasm.access(out, store_op(eb), 0, 0)
+      gaccess(out, store_op(eb), 0)
     }
     if bits.bit(i, 23) == 1 then {
       let mm = bits.field(i, 16, 5)
@@ -3307,7 +3313,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     for (word, slot) in list.enumerate([l_p(), l_q(), l_r1(), l_r2()]) {
       if word < total / 8 then {
         ea(out)
-        wasm.access(out, 41, 0, word * 8)
+        gaccess(out, 41, word * 8)
         s(out, slot)
       }
     }
