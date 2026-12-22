@@ -253,6 +253,8 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
   else if not anonymous and v.kind < 0 then -9
   else if not anonymous and v.kind != state.file_kind() and v.kind != state.zero_kind() then -19
   else if not anonymous and v.kind == state.file_kind() and int.band(v.flags, 3) == 1 then -13
+  // What processes share is kept in the kernel's own memory, as one block of bytes.
+  else if shared and len > 2147418112 then -12
   else if not anonymous and shared and int.band(rights, 2) != 0 and v.kind == state.file_kind() and int.band(v.flags, 3) != 2 then -13
   else if fixed and (want < 4096 or want + size > reach()) then -12
   else if rights != 0 and not allowed(s, size) then -12
