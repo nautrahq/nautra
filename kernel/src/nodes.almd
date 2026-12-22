@@ -20,6 +20,11 @@ var KIDS: Map[Int, Map[String, Int]] = map.new()
 
 var CHUNKS: Map[Int, Bytes] = map.new()
 
+// Stands in for a chunk while its bytes are changed, so that they are held once and
+// change where they are. Taking the chunk out of the map instead moves every chunk
+// that came after it, at each write to any file.
+var NONE: Bytes = bytes.new()
+
 @extern(rs, "host", "nk_layer_open")
 @extern(wasm, "nautra_kernel", "layer_open")
 fn host_layer_open(path: Bytes) -> Int
@@ -299,7 +304,7 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
     let run = int.min(chunk() - off, count - done)
     let key = ino * 16777216 + k
     let got = owned(ino, n, k)
-    CHUNKS = map.remove(CHUNKS, key)
+    CHUNKS[key] = NONE
     var c = bytes.thaw(got)
     bytes.copy_from(c, src, off, from + done, run)
     CHUNKS[key] = bytes.freeze(c)
@@ -318,7 +323,7 @@ fn resize(ino: Int, size: Int, now: Int) -> Unit = {
     if edge != 0 and (map.contains(CHUNKS, ino * 16777216 + size / chunk()) or n.base > size) then {
       let key = ino * 16777216 + size / chunk()
       let got = owned(ino, n, size / chunk())
-      CHUNKS = map.remove(CHUNKS, key)
+      CHUNKS[key] = NONE
       var c = bytes.thaw(got)
       bytes.copy_from(c, bytes.zeros(chunk() - edge), edge, 0, chunk() - edge)
       CHUNKS[key] = bytes.freeze(c)
