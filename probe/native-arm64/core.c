@@ -419,24 +419,27 @@ static uint32_t translate(uint32_t g, int mode) {
             int64_t imm = ((int64_t)(int32_t)(((w >> 5 & 0x7ffff) << 2 | (w >> 29 & 3)) << 11)) >> 11;
             uint32_t value = (w >> 31) ? (g & ~0xfffu) + (uint32_t)(imm << 12) : g + (uint32_t)imm;
             int r = w & 31;
+            // The address is the guest's: where the thing is in the sandbox, with no base.
+            if (r == LR && !mode) {
+                // In x30 it is data: from here x30's value is kept in the thread's block.
+                data_entries++;
+                lend(&l, false);
+                E(push1(9)); E(ldr_off(9, CTX, 16)); E(add_uxtw(ADDR, BASE, 9)); E(str_off(LR, ADDR, HOME30)); E(pop1(9));
+                stub(0, (struct stub){.mode = 1, .kind = TO_ADDRESS, .target = g, .site = used});
+                translated_out += used - before;
+                break;
+            }
             if (reserved(r)) {
                 int a = 9, b = 10;
                 E(0xa9bf0000u | (uint32_t)b << 10 | 31 << 5 | a);
                 E(ldr_off(a, CTX, 16));
                 E(add_uxtw(ADDR, BASE, a));
                 address(b, value);
-                E(add_uxtw(b, BASE, b));
                 E(str_off(b, ADDR, home_of(r)));
                 E(0xa8c10000u | (uint32_t)b << 10 | 31 << 5 | a);
             } else if (r != 31) {
-                // The translation is in the same sandbox, within reach of adrp: the page from where
-                // this word will run, then what is left of the address within the page.
-                uint32_t here = CACHE_AT + used * 4;
-                int64_t pages = ((int64_t)(value & ~0xfffu) - (int64_t)(here & ~0xfffu)) >> 12;
-                E(0x90000000u | ((uint32_t)pages & 3) << 29 | ((uint32_t)(pages >> 2) & 0x7ffff) << 5 | (uint32_t)r);
-                if (value & 0xfff) E(add_imm(r, r, value & 0xfff));
-                // The verifier wants x30 made an address after any write of it; this one already is.
-                if (r == LR) E(add_uxtw(LR, BASE, LR));
+                if (value >> 16) address(r, value);
+                else E(0x52800000u | value << 5 | (uint32_t)r);
             }
         } else if ((w & 0x3b000000u) == 0x18000000u) {
             // A load of a literal beside the code: its address made, then the load.
@@ -518,8 +521,9 @@ uint64_t jit_runtime(struct ctx *c) {
     } else {
         misses_indirect++;
         uint64_t want = has_home(s->reg) ? ((uint64_t *)c->thread)[home_of(s->reg) / 8] : c->g[s->reg];
-        uint32_t g = (uint32_t)(want - base);
-        if (want >= base + CACHE_AT && want < base + CACHE_AT + CACHE_SIZE) to = g;
+        // What it holds is a guest address, or a place in translated code (a return address).
+        uint32_t g = (uint32_t)want;
+        if (g >= CACHE_AT && g - CACHE_AT < CACHE_SIZE) to = g;
         else to = translate(g, s->mode);
         s = &stubs[stub_at[link] - 1];
         if (s->call) c->g[30] = base + s->cont;

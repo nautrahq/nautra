@@ -143,7 +143,7 @@ static long guest_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd,
     if (p == MAP_FAILED) return -errno;
     mark(page_bits, g, len, true);
     if (prot & PROT_EXEC) mark(exec_bits, g, len, true);
-    return (long)(base + g);
+    return (long)g;
 }
 static long guest_mprotect(uint64_t addr, uint64_t len, int prot) {
     uint32_t g = (uint32_t)addr;
@@ -166,8 +166,8 @@ static long guest_mremap(uint64_t addr, uint64_t old, uint64_t new, int flags) {
     old = (old + 4095) & ~4095ull;
     new = (new + 4095) & ~4095ull;
     if ((g & 4095) || !inside(g, old) || !new || (flags & MREMAP_FIXED)) return -EINVAL;
-    if (new == old) return (long)(base + g);
-    if (new < old) { vacate((uint32_t)(g + new), old - new); return (long)(base + g); }
+    if (new == old) return (long)g;
+    if (new < old) { vacate((uint32_t)(g + new), old - new); return (long)g; }
     if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
     uint32_t to = free_run(new);
     if (!to) return -ENOMEM;
@@ -178,7 +178,7 @@ static long guest_mremap(uint64_t addr, uint64_t old, uint64_t new, int flags) {
     mark(page_bits, g, old, false);
     mark(page_bits, to, new, true);
     if (x) mark(exec_bits, to, new, true);
-    return (long)(base + to);
+    return (long)to;
 }
 
 // A pointer the guest handed over, as the place in the sandbox it stands for; 0 stays no pointer.
@@ -356,7 +356,7 @@ static void system_call(struct ctx *c) {
     case SYS_prlimit64: r = R(syscall(n, a[0], a[1], P(a[2]), P(a[3]))); break;
     case SYS_getrandom: r = span(a[0], a[1]) ? R(syscall(n, P(a[0]), a[1], a[2])) : -EFAULT; break;
     case SYS_ppoll: r = R(syscall(n, P(a[0]), a[1], P(a[2]), 0, 0)); break;
-    case SYS_brk: r = (long)(base + brk_at); break;
+    case SYS_brk: r = (long)brk_at; break;
     case SYS_mmap: r = guest_mmap(a[0], a[1], (int)a[2], (int)a[3], (int)a[4], a[5]); break;
     case SYS_mprotect: r = guest_mprotect(a[0], a[1], (int)a[2]); break;
     case SYS_munmap: r = guest_munmap(a[0], a[1]); break;
@@ -531,7 +531,8 @@ int main(int argc, char **argv) {
 
     // The stack as a new program finds it: the strings, then the vectors that point at them.
     uint8_t *top = (uint8_t *)(base + GUEST_HI);
-    #define PUT(s) (top -= strlen(s) + 1, strcpy((char *)top, (s)), (uint64_t)top)
+    // What the guest is handed are its own addresses: places in the sandbox, without its base.
+    #define PUT(s) (top -= strlen(s) + 1, strcpy((char *)top, (s)), (uint64_t)top - base)
     int envc = 0;
     while (environ[envc]) envc++;
     uint64_t *args = calloc((size_t)argc + envc + 4, sizeof *args), *envs = args + argc + 1;
@@ -541,13 +542,13 @@ int main(int argc, char **argv) {
     uint64_t platform = PUT("aarch64"), execfn = PUT(guest_program);
     top -= 16;
     if (getrandom(top, 16, 0) != 16) memset(top, 0x5a, 16);
-    uint64_t random = (uint64_t)top;
+    uint64_t random = (uint64_t)top - base;
     // What the guest is told the processor can do: floating point, vectors, CRC32 and the
     // atomic instructions. The AES and SHA instructions are left out: the verifier's table
     // does not hold them yet, so code that used them would be refused.
     uint64_t hwcap = getauxval(AT_HWCAP) & 0x183ull;
-    uint64_t aux[] = {AT_PHDR, base + prog.phdr, AT_PHENT, 56, AT_PHNUM, (uint64_t)prog.phnum, AT_PAGESZ, 4096, AT_BASE, prog.loader[0] ? base + loader.bias : 0,
-                      AT_FLAGS, 0, AT_ENTRY, base + prog.entry, AT_UID, getuid(), AT_EUID, geteuid(), AT_GID, getgid(), AT_EGID, getegid(),
+    uint64_t aux[] = {AT_PHDR, prog.phdr, AT_PHENT, 56, AT_PHNUM, (uint64_t)prog.phnum, AT_PAGESZ, 4096, AT_BASE, prog.loader[0] ? loader.bias : 0,
+                      AT_FLAGS, 0, AT_ENTRY, prog.entry, AT_UID, getuid(), AT_EUID, geteuid(), AT_GID, getgid(), AT_EGID, getegid(),
                       AT_PLATFORM, platform, AT_HWCAP, hwcap, AT_CLKTCK, 100, AT_SECURE, 0, AT_RANDOM, random, AT_HWCAP2, 0, AT_EXECFN, execfn, AT_NULL, 0};
     uint64_t words = 1 + (uint64_t)(argc - 1) + 1 + (uint64_t)kept_env + 1 + sizeof aux / 8;
     uint64_t *sp = (uint64_t *)(((uint64_t)top - words * 8) & ~15ull), *w = sp;

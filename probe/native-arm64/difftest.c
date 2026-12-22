@@ -118,6 +118,12 @@ int main(int argc, char **argv) {
         __builtin___clear_cache((char *)code_b, (char *)(code_b + kb));
         tested++;
         bool memory = false, writes_sp = d.ops[0].type == DA_OP_REGSP && (w & 31) == 31;
+        // An instruction that reads the stack pointer as a value is rewritten to read the guest's:
+        // the processor's without the sandbox's base. Its own run is given that value to read.
+        bool reads_stack = false;
+#ifdef TMP_REGISTER
+        for (int o = 1; o < 5; o++) if (d.ops[o].type == DA_OP_REGSP && d.ops[o].reg == 31 && !writes_sp) reads_stack = true;
+#endif
         for (int o = 0; o < 5; o++) if (is_mem(d.ops[o].type)) memory = true;
         for (int round = 0; round < 3; round++) {
             uint64_t *g = (uint64_t *)(init + G0);
@@ -137,6 +143,7 @@ int main(int argc, char **argv) {
             runs++;
             // The instruction itself.
             memcpy(sa_state, init, STATE);
+            if (reads_stack) *(uint64_t *)(sa_state + G_SP) = (uint32_t)*(uint64_t *)(init + G_SP);
             memcpy(win, fresh, WSZ);
             if (sigsetjmp(out_of_it, 1)) { a_faulted++; continue; }
             ((void (*)(void *))code)(sa_state);
@@ -160,6 +167,7 @@ int main(int argc, char **argv) {
             for (int k = 0; k < KEPT; k++) gb[kept[k]] = block[home_of(kept[k]) / 8];
             uint64_t *ga = (uint64_t *)(sa_state + G0);
             uint64_t spa = *(uint64_t *)(sa_state + G_SP), spb = *(uint64_t *)(sb_state + G_SP), sp0 = *(uint64_t *)(init + G_SP);
+            if (reads_stack && spb == base + (spa & 0xffffffffu)) spa = spb;
             const char *what = 0;
             bool lr_addr = false, sp_addr = false;
             for (int r = 0; r < 31 && !what; r++) {

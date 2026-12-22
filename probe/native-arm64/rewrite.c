@@ -192,7 +192,10 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
             if (is_mem(t) && d->ops[o].reg == 31 && t != DA_OP_MEMUOFF && t != DA_OP_MEMSOFF && t != DA_OP_MEMREG) writes_back = true;
         }
         bool store = ((w & 0x3a000000u) == 0x28000000u && !(w >> 22 & 1)) || ((w & 0x3a000000u) == 0x38000000u && !(w >> 26 & 1) && !(w >> 22 & 3));
-        if (!writes_back && (h == TMP_REGISTER || renamed(w, h, TMP_REGISTER, &v))) {
+        // The stack pointer read as a value needs the translator's register for itself.
+        bool reads_stack = false;
+        for (int o = 1; o < 5; o++) if (d->ops[o].type == DA_OP_REGSP && d->ops[o].reg == 31) reads_stack = true;
+        if (!writes_back && !reads_stack && (h == TMP_REGISTER || renamed(w, h, TMP_REGISTER, &v))) {
             emit(ldr_off(TMP_REGISTER, CTX, 16));
             emit(add_uxtw(ADDR, BASE, TMP_REGISTER));
             emit(ldr_off(TMP_REGISTER, ADDR, home_of(h)));
@@ -273,7 +276,8 @@ again:;
         if (i + 1 < m) emit(0xa9000000u | (uint32_t)(i) << 15 | (uint32_t)sc[i + 1] << 10 | 31 << 5 | sc[i]);
         else emit(str_off(sc[i], 31, 8 * i));
     }
-    if (reads_sp || far) { emit(add_imm(sc[m - 1], 31, room)); v = set_rn(v, sc[m - 1]); }
+    // The stack pointer as a value is the guest's: its low half, without the sandbox's base.
+    if (reads_sp || far) { emit(0x11000000u | (uint32_t)room << 10 | 31 << 5 | (uint32_t)sc[m - 1]); v = set_rn(v, sc[m - 1]); }
     emit(ldr_off(a, CTX, 16));
     emit(add_uxtw(ADDR, BASE, a));
     for (int i = 0; i < k; i++) emit(ldr_off(sc[i + 1], ADDR, home_of(regs[i])));
@@ -362,6 +366,20 @@ static void plain(uint32_t w) {
         emit(add_uxtw(SP, BASE, ADDR));
         return;
     }
+
+#if defined(TMP_REGISTER) && !defined(SP_HOST)
+    // The stack pointer read as a value: the guest's own, which is the low half of the
+    // processor's (the sandbox's base is the rest), brought into the translator's register.
+    {
+        bool reads = false;
+        for (int o = 1; o < 5; o++) if (d.ops[o].type == DA_OP_REGSP && d.ops[o].reg == 31) reads = true;
+        if (reads && (w >> 5 & 31) == 31) {
+            emit(0x11000000u | 31 << 5 | TMP_REGISTER);
+            emit(set_rn(w, TMP_REGISTER));
+            return;
+        }
+    }
+#endif
 
     // A jump or call through a register.
     if ((d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET) && (w >> 5 & 31) != ADDR && (w >> 5 & 31) != LR) {
