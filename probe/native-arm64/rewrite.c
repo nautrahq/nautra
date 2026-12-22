@@ -20,7 +20,15 @@ typedef struct { uint32_t sh_name, sh_type; uint64_t sh_flags, sh_addr, sh_offse
 enum { CTX = 25, BASE = 27, ADDR = 28, LR = 30, SP = 31 };
 // A thread's block, found through the context register's one slot: its thread
 // pointer, and the guest's values of the registers the verifier keeps for itself.
-enum { T_POINTER = 0, HOME25 = 8, HOME27 = 16, HOME28 = 24 };
+enum { T_POINTER = 0, HOME25 = 8, HOME27 = 16, HOME28 = 24, HOME18 = 32, HOME30 = 40 };
+#ifdef __APPLE__
+static const int kept[] = {CTX, BASE, ADDR, 18, LR};
+#else
+static const int kept[] = {CTX, BASE, ADDR, LR};
+#endif
+// The link register is the last of them, and is counted only while link_kept is set.
+static bool link_kept;
+#define KEPT ((int)(sizeof kept / sizeof kept[0]) - (link_kept ? 0 : 1))
 #define NOP 0xd503201f
 #define UDF 0x00000000
 
@@ -49,7 +57,7 @@ static uint32_t set_rd(uint32_t w, int r) { return (w & ~0x1fu) | r; }
 
 static bool is_mem(int t) { return t >= DA_OP_MEMUOFF && t <= DA_OP_MEMINC; }
 static bool is_gp(int t) { return t == DA_OP_REGGP || t == DA_OP_REGGPINC || t == DA_OP_REGGPEXT || t == DA_OP_REGSP; }
-static bool reserved(int r) { return r == CTX || r == BASE || r == ADDR; }
+static bool reserved(int r) { for (int i = 0; i < KEPT; i++) if (kept[i] == r) return true; return false; }
 
 // Whether the instruction names general register r, as an operand or in an address.
 static bool names(struct Da64Inst *d, int r) {
@@ -127,12 +135,12 @@ static void plain(uint32_t w);
 // An instruction that names registers the verifier keeps: their guest values live in
 // the thread's block, are brought into registers borrowed for the instruction, and
 // go back afterwards.
-static int home_of(int r) { return r == CTX ? HOME25 : r == BASE ? HOME27 : HOME28; }
+static int home_of(int r) { return r == CTX ? HOME25 : r == BASE ? HOME27 : r == ADDR ? HOME28 : r == LR ? HOME30 : HOME18; }
 
 static void with_homes(uint32_t w, struct Da64Inst *d) {
-    int regs[3], k = 0;
-    static const int all[] = {CTX, BASE, ADDR};
-    for (int i = 0; i < 3; i++) if (names(d, all[i])) regs[k++] = all[i];
+    int regs[5], k = 0;
+    for (int i = 0; i < KEPT; i++) if (names(d, kept[i])) regs[k++] = kept[i];
+    if (k > 3) { why = "four kept registers in one instruction"; return; }
     int g = DA64_GROUP(d->mnem);
     bool test = g == DA64G_CBZ || g == DA64G_TBZ;
     bool jump = d->mnem == DA64I_BR || d->mnem == DA64I_BLR || d->mnem == DA64I_RET;
@@ -340,7 +348,9 @@ static int rewrite(uint32_t w) {
     why = 0;
     da64_decode(w, &d);
     if (d.mnem == DA64I_UNKNOWN) { emit(UDF); return DATA; }
-    if (names(&d, CTX) || names(&d, BASE) || names(&d, ADDR)) with_homes(w, &d);
+    bool any = false;
+    for (int i = 0; i < KEPT; i++) if (names(&d, kept[i])) any = true;
+    if (any) with_homes(w, &d);
     else plain(w);
     if (why) return FAILED;
     // Whatever left the link register changed has it made an address in the sandbox again.
