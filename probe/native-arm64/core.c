@@ -45,6 +45,9 @@ enum { BLOCK_AT = 0x800000, STACK_AT = 0x1000000, STACK_SIZE = 0x800000, HEAP_AT
 #ifndef PATCHED
 #define PATCHED(word)
 #endif
+#ifndef NOTE_LENT
+#define NOTE_LENT(word, which)
+#endif
 
 static uint64_t base;
 static uint32_t *cache;
@@ -82,7 +85,9 @@ static void executable(void) {
 #ifndef LAYOUT_GIVEN
 enum { SHADOW_DATA = 0x60000000 };
 #endif
+#ifndef SLOT_GIVEN
 static uint32_t *slot_in(uint32_t g, int mode) { return (uint32_t *)(base + (g ^ (mode ? SHADOW_DATA : SHADOW))); }
+#endif
 #define slot(g) slot_in(g, mode)
 #ifndef IN_TEXT_GIVEN
 static bool in_text(uint32_t g) { return g >= text_lo && g < text_hi && !(g & 3); }
@@ -95,7 +100,10 @@ static void E(uint32_t w) {
 
 // A place translated code leaves from to ask for more: which guest address it wants,
 // and what to change once that is known.
-enum { TO_ADDRESS, TO_REGISTER, TO_SYSTEM, TO_HOST };
+// TO_ELSEWHERE is for what cannot be translated: whoever includes this with GIVES_UP is
+// told to run the instruction at the target some other way.
+enum { TO_ADDRESS, TO_REGISTER, TO_SYSTEM, TO_HOST, TO_ELSEWHERE };
+static bool unreadable, block_refused;
 struct stub { uint8_t kind, reg, call, mode; uint32_t target, site, own, cont; };
 static struct stub *stubs;
 static uint32_t nstubs, *stub_at;
@@ -160,7 +168,14 @@ static bool swapped(uint32_t w, uint32_t *res, struct Da64Inst *as) { *res = w; 
 // The guest's instruction at g as the translator reads it, and what it decodes to.
 static uint32_t guest_word(uint32_t g, struct Da64Inst *as) {
     uint32_t w = *(uint32_t *)(base + g), v;
-    if (!swapped(w, &v, as)) fatal("registers that cannot change places in this instruction", g, w);
+    if (!swapped(w, &v, as)) {
+#ifdef GIVES_UP
+        unreadable = true;
+        return w;
+#else
+        fatal("registers that cannot change places in this instruction", g, w);
+#endif
+    }
     return v;
 }
 // Whether a register's guest value is always in the thread's block (x30's is only in the second way).
@@ -227,7 +242,8 @@ enum { SPILL = 64 };
 struct lending { int n, h[4], f[4]; };
 static uint32_t block_w[512];
 static struct Da64Inst block_d[512];
-static int block_n;
+static int block_n, block_most = 512;
+static uint32_t lending_now;
 static bool lend_nothing;
 static uint64_t lendings;
 #ifdef TMP_REGISTER
@@ -246,7 +262,14 @@ static uint32_t lent(struct lending *l, uint32_t w, uint32_t g) {
         struct Da64Inst d;
         memset(&d, 0, sizeof d);
         da64_decode(w, &d);
-        if (d.mnem != DA64I_UNKNOWN && (named(&d) >> l->h[i] & 1) && !renamed(w, l->h[i], l->f[i], &w)) fatal("a kept register that cannot be lent another here", g, w);
+        if (d.mnem != DA64I_UNKNOWN && (named(&d) >> l->h[i] & 1) && !renamed(w, l->h[i], l->f[i], &w)) {
+#ifdef GIVES_UP
+            unreadable = true;
+            return w;
+#else
+            fatal("a kept register that cannot be lent another here", g, w);
+#endif
+        }
     }
     return w;
 }
@@ -256,10 +279,11 @@ static void plan(uint32_t g, struct lending *l) {
     l->n = 0;
     uint32_t all = 0;
     int uses[32] = {0}, leaves = 0, count = 0;
-    for (; count < 512; count++, g += 4) {
+    for (; count < block_most; count++, g += 4) {
         if (!in_text(g) || (count && *slot_in(g, link_kept))) break;
         struct Da64Inst *d = &block_d[count];
         uint32_t w = block_w[count] = guest_word(g, d);
+        if (unreadable) { unreadable = false; break; }
         if (d->mnem == DA64I_UNKNOWN) continue;
         uint32_t m = named(d);
         all |= m;
@@ -293,6 +317,9 @@ static void plan(uint32_t g, struct lending *l) {
         l->f[l->n++] = f;
     }
     if (l->n) lendings++;
+#ifdef LENDING_KEPT
+    lending_now = l->n ? LENDING_KEPT(l) : 0;
+#endif
 }
 #else
 static void lend(struct lending *l, bool in) { (void)l; (void)in; }
@@ -300,32 +327,70 @@ static uint32_t lent(struct lending *l, uint32_t w, uint32_t g) { (void)l; (void
 static void plan(uint32_t g, struct lending *l) { (void)g; l->n = 0; block_n = 0; }
 #endif
 
+// With GIVES_UP an instruction that cannot be translated ends the block at a way out
+// that says so, and a block the verifier refuses is taken back and tried again one
+// instruction at a time, so that only the instruction at fault is left to someone else.
+#ifdef GIVES_UP
+#define CANNOT(what) { (void)(what); used = before; lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ELSEWHERE, .target = g}); translated_out += used - before; break; }
+#else
+#define CANNOT(what) fatal(what, g, w)
+#endif
+static uint32_t translate_some(uint32_t g, int mode);
 static uint32_t translate(uint32_t g, int mode) {
     if (*slot(g)) return *slot(g);
+#ifdef GIVES_UP
+    if (!in_text(g) || used > CACHE_SIZE / 4 - 16384 || nstubs > STUBS_MOST - 4096) return 0;
+    block_most = 512;
+    uint32_t to = translate_some(g, mode);
+    if (!to && block_refused) {
+        block_refused = false;
+        block_most = 1;
+        to = translate_some(g, mode);
+        block_most = 512;
+        if (!to) {
+            // Not even alone: the instruction is someone else's to run.
+            block_refused = false;
+            to = at(used);
+            *slot(g) = to;
+            NOTE_ORIGIN(used, g);
+            stub(0, (struct stub){.mode = mode, .kind = TO_ELSEWHERE, .target = g});
+        }
+    }
+    return to;
+#else
+    return translate_some(g, mode);
+#endif
+}
+static uint32_t translate_some(uint32_t g, int mode) {
     link_kept = mode;
     if (!in_text(g)) fatal("a jump out of the guest's code", g, 0);
-    uint32_t start = used, g0 = g, body = used;
+    uint32_t start = used, g0 = g, body = used, stubs_before = nstubs;
     struct later waits[600];
     int nwaits = 0;
     struct lending l;
     plan(g, &l);
     for (int count = 0;; count++, g += 4) {
+#ifdef GIVES_UP
+        if (!in_text(g)) { lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
+#else
         if (!in_text(g)) { E(UDF); break; }
+#endif
         if (count && *slot(g)) { lend(&l, false); E(branch(0x14000000u, used, (*slot(g) - CACHE_AT) / 4)); break; }
-        if (count >= 512) { lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
+        if (count >= block_most) { lend(&l, false); stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
         if (!l.n || !count) *slot(g) = at(used);
         NOTE_ORIGIN(used, g);
-        if (!count) { lend(&l, true); body = used; }
+        if (!count) { lend(&l, true); body = used; if (l.n) NOTE_ORIGIN(used, g); }
+        NOTE_LENT(used, l.n ? lending_now : 0);
         // Jumps through a register are read as the guest wrote them: what was lent goes back first.
         struct Da64Inst d;
-        uint32_t w0, w;
+        uint32_t w0, w, before = used;
         if (count < block_n) { w0 = block_w[count]; d = block_d[count]; }
         else w0 = guest_word(g, &d);
         w = w0;
         bool through = d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET;
-        if (l.n && !through) { w = lent(&l, w0, g); memset(&d, 0, sizeof d); da64_decode(w, &d); }
+        if (l.n && !through && !unreadable) { w = lent(&l, w0, g); memset(&d, 0, sizeof d); da64_decode(w, &d); }
+        if (unreadable) { unreadable = false; CANNOT("registers that cannot be renamed in this instruction"); }
         translated_in++;
-        uint32_t before = used;
         bool any_kept = (named(&d) & kept_mask()) != 0;
         if ((w & 0x7c000000u) == 0x14000000u) {
             uint32_t to = g + (uint32_t)((int32_t)(w << 6) >> 4);
@@ -362,7 +427,7 @@ static uint32_t translate(uint32_t g, int mode) {
             // A test of a kept register: the rewriter ends it with the branch taken, which is joined here.
             bool tb = (w & 0x7e000000u) == 0x36000000u;
             int32_t off = tb ? (int32_t)(w << 13) >> 18 << 2 : (int32_t)(w << 8) >> 13 << 2;
-            if (rewrite(w) == FAILED) fatal(why, g, w);
+            if (rewrite(w) == FAILED) CANNOT(why);
             for (int i = 0; i < n - 1; i++) E(out[i]);
             waits[nwaits++] = (struct later){used, g + (uint32_t)off, 3};
             E(0x14000000u);
@@ -370,7 +435,7 @@ static uint32_t translate(uint32_t g, int mode) {
             // A return, or a jump through x30 as longjmp makes: in the second way x30's value is
             // in the thread's block, and the rewriter brings it from there.
             lend(&l, false);
-            if (mode) { if (rewrite(w) == FAILED) fatal(why, g, w); for (int i = 0; i < n; i++) E(out[i]); }
+            if (mode) { if (rewrite(w) == FAILED) CANNOT(why); for (int i = 0; i < n; i++) E(out[i]); }
             else E(w);
             translated_out += used - before;
             break;
@@ -379,7 +444,7 @@ static uint32_t translate(uint32_t g, int mode) {
             bool call = d.mnem == DA64I_BLR;
             lend(&l, false);
             if (r == LR) {
-                if (mode) fatal("a call through x30 while its value is kept in memory", g, w);
+                if (mode) CANNOT("a call through x30 while its value is kept in memory");
                 E(w);
                 lend(&l, true);
                 continue;
@@ -389,6 +454,11 @@ static uint32_t translate(uint32_t g, int mode) {
             // The register kept for the translator holds the place looked up: nothing is saved.
             int s = TMP_REGISTER;
             if (homed) { E(ldr_off(s, CTX, 16)); E(add_uxtw(ADDR, BASE, s)); E(ldr_off(s, ADDR, home_of(r))); }
+#ifdef UPPER_HALF_IS_NOT_CODE
+            // A target in the sandbox's upper half is a place in translated code or nothing of
+            // the guest's: its word in the table would be another instruction's.
+            E(0x37f80000u | (uint32_t)(call ? 6 : 5) << 5 | (uint32_t)(homed ? s : r));
+#endif
             E((mode && !call ? EOR_SHADOW_DATA : EOR_SHADOW) | (uint32_t)(homed ? s : r) << 5 | s);
             E(0xb8604800u | (uint32_t)s << 16 | BASE << 5 | s);
             E(0x34000000u | (uint32_t)(call ? 4 : 3) << 5 | s);
@@ -445,15 +515,15 @@ static uint32_t translate(uint32_t g, int mode) {
             // A load of a literal beside the code: its address made, then the load.
             int r = w & 31, opc = w >> 30;
             uint32_t value = g + (uint32_t)((int32_t)(w << 8) >> 13 << 2);
-            if ((w >> 26 & 1) || reserved(r) || opc == 3) fatal("a literal load of a form not handled yet", g, w);
+            if ((w >> 26 & 1) || reserved(r) || opc == 3) CANNOT("a literal load of a form not handled yet");
             address(r, value);
             E((opc == 1 ? 0xf8604800u : opc == 0 ? 0xb8604800u : 0xb8a04800u) | (uint32_t)r << 16 | BASE << 5 | r);
         } else if (d.mnem == DA64I_SVC) {
             lend(&l, false);
-            stub(2, (struct stub){.kind = TO_SYSTEM});
+            stub(2, (struct stub){.mode = mode, .kind = TO_SYSTEM, .target = g + 4});
             lend(&l, true);
         } else {
-            if (rewrite(w) == FAILED) fatal(why, g, w);
+            if (rewrite(w) == FAILED) CANNOT(why);
             if (!mode && n && out[n - 1] == add_uxtw(LR, BASE, LR) && !(is_frame_load(w) ? only_left_with(g) : only_returned(g))) {
                 // x30 is written and then carried over a branch or read: from here the guest's x30
                 // lives in the thread's block. What it holds now is put there first.
@@ -491,19 +561,35 @@ static uint32_t translate(uint32_t g, int mode) {
     }
     said[0] = 0;
     if (!lfiv_verify_arm64((char *)(cache + start), (size_t)(used - start) * 4, base + at(start), &opts)) {
+#ifdef GIVES_UP
+        // Taken back whole: its words, its ways out, and what said where its instructions were.
+        for (uint32_t a = g0; a <= g; a += 4) if (in_text(a) && *slot(a) >= at(start) && *slot(a) < at(used)) *slot(a) = 0;
+        for (uint32_t k = start; k <= used; k++) stub_at[k] = 0;
+        nstubs = stubs_before;
+        used = start;
+        block_refused = true;
+        return 0;
+#else
         fprintf(stderr, "the verifier refuses a translated block: %s\n", said);
         exit(2);
+#endif
     }
+    (void)stubs_before;
     return at(start);
 }
 
 // Translated code asked for something: a block not yet translated, or the way out.
 uint64_t jit_runtime(struct ctx *c) {
+#ifdef SIGNALLED
+    if (c->reason == 4) return SIGNALLED(c);
+#endif
     uint32_t link = (uint32_t)(c->link - base - CACHE_AT) / 4;
     if (c->link < base + CACHE_AT || link >= CACHE_SIZE / 4 || !stub_at[link]) { fprintf(stderr, "a call of the runtime from nowhere known: %#llx\n", (unsigned long long)c->link); exit(2); }
     struct stub *s = &stubs[stub_at[link] - 1];
     if (s->kind == TO_HOST) return 0;
-#ifdef SYSTEM_CALL
+#ifdef LEAVES
+    if (s->kind == TO_SYSTEM || s->kind == TO_ELSEWHERE) return LEAVES(c, s->kind, s->target, s->mode);
+#elif defined(SYSTEM_CALL)
     if (s->kind == TO_SYSTEM) { SYSTEM_CALL(c); c->resume = c->link; return 1; }
 #else
     if (s->kind == TO_SYSTEM) { fprintf(stderr, "the guest made a system call\n"); exit(2); }
@@ -514,6 +600,9 @@ uint64_t jit_runtime(struct ctx *c) {
         misses_direct++;
         to = translate(s->target, s->mode);
         s = &stubs[stub_at[link] - 1];
+#ifdef LEAVES
+        if (!to) return LEAVES(c, TO_ELSEWHERE, s->target, s->mode);
+#endif
         // From now on the branch goes there itself.
         uint32_t there = (to - CACHE_AT) / 4;
         cache[s->site] = s->call ? branch(0x94000000u, s->site, there) : branch(0x14000000u, s->site, there);
@@ -527,6 +616,9 @@ uint64_t jit_runtime(struct ctx *c) {
         else to = translate(g, s->mode);
         s = &stubs[stub_at[link] - 1];
         if (s->call) c->g[30] = base + s->cont;
+#ifdef LEAVES
+        if (!to) return LEAVES(c, TO_ELSEWHERE, g, s->call ? 0 : s->mode);
+#endif
     }
     executable();
     c->resume = base + to;

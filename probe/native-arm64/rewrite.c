@@ -409,13 +409,20 @@ static void plain(uint32_t w) {
             if (vec && (w >> 23 & 1)) size = 4;
             int shift = (w >> 12 & 1) ? size : 0;
             bool to_gp = !vec && (w >> 22 & 3) != 0 && !(size == 3 && (w >> 22 & 3) == 2) && rt != 31;
-            int tmp = to_gp ? rt : scratch(&d, -1, -1);
+            // The address is made in the register being loaded, or in the translator's own; only
+            // where that one already stands for something is a register borrowed over the stack.
+            bool own = false;
+#ifdef TMP_REGISTER
+            own = !to_gp && !names(&d, TMP_REGISTER);
+#endif
+            int tmp = to_gp ? rt : own ? 13 : scratch(&d, -1, -1);
+            bool pushed = !to_gp && !own;
             if (tmp < 0) { why = "no register to borrow"; return; }
-            if (!to_gp) emit(push1(tmp));
-            if (rn == 31 && !to_gp) { emit(add_imm(tmp, 31, 16)); emit(add_ext(tmp, tmp, rm, option, shift)); }
+            if (pushed) emit(push1(tmp));
+            if (rn == 31 && pushed) { emit(add_imm(tmp, 31, 16)); emit(add_ext(tmp, tmp, rm, option, shift)); }
             else emit(add_ext(tmp, rn, rm, option, shift));
             emit((w & ~(0x1fu << 5) & ~(0x1fu << 16) & ~(7u << 13) & ~(1u << 12)) | BASE << 5 | (uint32_t)tmp << 16 | 2 << 13);
-            if (!to_gp) emit(pop1(tmp));
+            if (pushed) emit(pop1(tmp));
             return;
         }
         if (t == DA_OP_MEMINC || t == DA_OP_MEMREGPOST) {

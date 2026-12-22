@@ -17,7 +17,7 @@
 #define BASE 1008
     .text
     .p2align 2
-    .globl SYM(jit_enter), SYM(rt_direct), SYM(rt_indirect), SYM(rt_svc), SYM(rt_exit)
+    .globl SYM(jit_enter), SYM(rt_direct), SYM(rt_indirect), SYM(rt_svc), SYM(rt_exit), SYM(rt_signal)
 // uint64_t jit_enter(struct ctx *c): runs the guest from c->resume until it leaves through rt_exit.
 SYM(jit_enter):
     add x9, x0, #HOST
@@ -97,6 +97,7 @@ SYM(rt_exit):
 leave:
     str x0, [x25, #REASON]
     str x30, [x25, #LINK]
+common:
     str x1, [x25, #G+8]
     stp x2, x3, [x25, #G+16]
     stp x4, x5, [x25, #G+32]
@@ -115,8 +116,12 @@ leave:
     str x24, [x25, #G+192]
     str x26, [x25, #G+208]
     str x29, [x25, #G+232]
+    // A way out saved the guest's x30 on the stack before it called; a signal's did not.
+    ldr x9, [x25, #LINK]
+    cbz x9, 1f
     ldr x9, [sp], #16
     str x9, [x25, #G+240]
+1:
     mov x9, sp
     str x9, [x25, #GSP]
     mrs x9, nzcv
@@ -162,3 +167,13 @@ leave:
     ldp x29, x30, [x9, #80]
     ldp x25, x26, [x9, #48]
     ret
+
+// Where a signal's handler sends translated code that cannot go on: out to the runtime
+// with every register as the guest left it, and no way out's address.
+SYM(rt_signal):
+    str x0, [x25, #G]
+    mov x0, #4
+    str x0, [x25, #REASON]
+    str x30, [x25, #G+240]
+    str xzr, [x25, #LINK]
+    b common
