@@ -4,6 +4,9 @@
 #else
 #define SYM(x) x
 #endif
+#ifndef __APPLE__
+    .arch armv8.2-a
+#endif
 // Code a translator would write for a guest loop, in the form the LFI verifier takes,
 // and the same loop as the guest itself has it. Each ends by calling the runtime.
     .text
