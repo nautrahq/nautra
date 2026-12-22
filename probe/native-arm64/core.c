@@ -471,7 +471,7 @@ static uint32_t translate_some(uint32_t g, int mode) {
 #ifdef UPPER_HALF_IS_NOT_CODE
             // A target in the sandbox's upper half is a place in translated code or nothing of
             // the guest's: its word in the table would be another instruction's.
-            E(0x37f80000u | (uint32_t)(call ? 6 : 5) << 5 | (uint32_t)(homed ? s : r));
+            E(0x37f80000u | (uint32_t)(call ? 7 : 6) << 5 | (uint32_t)(homed ? s : r));
 #endif
             E((mode && !call ? EOR_SHADOW_DATA : EOR_SHADOW) | (uint32_t)(homed ? s : r) << 5 | s);
             E(0xb8604800u | (uint32_t)s << 16 | BASE << 5 | s);
@@ -559,7 +559,7 @@ static uint32_t translate_some(uint32_t g, int mode) {
     for (int i = 0; i < nwaits; i++) {
         uint32_t site = waits[i].site, to = waits[i].target;
         uint32_t there;
-        if (*slot(to) && waits[i].kind >= 2) there = (*slot(to) - CACHE_AT) / 4;
+        if (*slot(to) && (waits[i].kind == 2 || (waits[i].kind == 3 && !l.n))) there = (*slot(to) - CACHE_AT) / 4;
         else if (waits[i].kind == 2) there = stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = site, .call = 1});
         else if (l.n && to == g0) there = body;
         else {
@@ -579,7 +579,8 @@ static uint32_t translate_some(uint32_t g, int mode) {
         // Taken back whole: its words, its ways out, and what said where its instructions were.
         for (uint32_t a = g0; a <= g; a += 4) if (in_text(a) && *slot(a) >= at(start) && *slot(a) < at(used)) *slot(a) = 0;
         // Its words are in the cache the guest can jump into, and were refused: they go too.
-        for (uint32_t k = start; k <= used; k++) { stub_at[k] = 0; NOTE_NOTHING(k); cache[k] = UDF; }
+        for (uint32_t k = start; k <= used; k++) { if (k > start) stub_at[k] = 0; NOTE_NOTHING(k); cache[k] = UDF; }
+        // The first word's way out is the block's before this one: its call returns there.
         nstubs = stubs_before;
         used = start;
         block_refused = true;
