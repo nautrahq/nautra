@@ -1,0 +1,395 @@
+// A guest's arm64 code translated as it runs into the form the LFI verifier takes,
+// block by block, to be run in a 4 GiB sandbox. What includes this file says where
+// things are in the sandbox, which addresses hold the guest's code, how the cache is
+// made writable and executable, and what a system call does; each has a plain answer
+// here when it is not given.
+#define main rewrite_main
+#define VERIFY_BLOCKS_ONLY
+#include "rewrite.c"
+#undef main
+#include <time.h>
+
+typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align; } Elf64_Phdr;
+typedef struct { uint64_t d_tag, d_val; } Elf64_Dyn;
+typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } Elf64_Rela;
+typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
+
+struct ctx {
+    uint64_t unused[2], thread, pad;
+    uint64_t g[31], sp, nzcv, pad2;
+    uint8_t v[512];
+    uint64_t host[12], host_sp, resume, reason, link, host_d[8], base;
+};
+_Static_assert(__builtin_offsetof(struct ctx, g) == 32, "g");
+_Static_assert(__builtin_offsetof(struct ctx, sp) == 280, "sp");
+_Static_assert(__builtin_offsetof(struct ctx, v) == 304, "v");
+_Static_assert(__builtin_offsetof(struct ctx, host) == 816, "host");
+_Static_assert(__builtin_offsetof(struct ctx, resume) == 920, "resume");
+_Static_assert(__builtin_offsetof(struct ctx, base) == 1008, "base");
+uint64_t jit_enter(struct ctx *c);
+void rt_direct(void), rt_indirect(void), rt_svc(void), rt_exit(void);
+
+// Where things are in the sandbox, as offsets from its base. A guest instruction at
+// offset a has the place of its translation in the word at a ^ SHADOW.
+#ifndef LAYOUT_GIVEN
+enum { BLOCK_AT = 0x800000, STACK_AT = 0x1000000, STACK_SIZE = 0x800000, HEAP_AT = 0x2000000, HEAP_SIZE = 0x4000000,
+       GUEST_AT = 0x10000000, CACHE_AT = 0x20000000, CACHE_SIZE = 0x4000000, SHADOW = 0x40000000 };
+#define NATIVE_AT 0x90000000u
+// eor wS, wN, #SHADOW and eor wS, wN, #SHADOW_DATA, without their registers.
+#define EOR_SHADOW 0x52020000u
+#define EOR_SHADOW_DATA 0x52030400u
+#endif
+#ifndef NOTE_ORIGIN
+#define NOTE_ORIGIN(word, g)
+#endif
+#ifndef PATCHED
+#define PATCHED(word)
+#endif
+
+static uint64_t base;
+static uint32_t *cache;
+static uint32_t used;
+static uint32_t text_lo, text_hi;
+static uint64_t translated_in, translated_out, misses_direct, misses_indirect, data_entries;
+static bool is_writable;
+
+static void fatal(const char *what, uint32_t at, uint32_t w) {
+    struct Da64Inst d;
+    char t[128];
+    da64_decode(w, &d);
+    da64_format(&d, t);
+    fprintf(stderr, "cannot go on: %s, at %#x: %08x %s\n", what, at, w, t);
+    exit(2);
+}
+
+#ifndef CACHE_VIEWS_GIVEN
+static void writable(void) {
+    if (is_writable) return;
+    mprotect(cache, CACHE_SIZE, PROT_READ | PROT_WRITE);
+    is_writable = true;
+}
+static void executable(void) {
+    if (!is_writable) return;
+    mprotect(cache, CACHE_SIZE, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char *)cache, (char *)(cache + used));
+    is_writable = false;
+}
+#endif
+
+// Code is translated in one of two ways. In the second the guest's x30 lives in the
+// thread's block, for code that carries data in it across a branch; each way has
+// its own table of where a guest instruction's translation is.
+#ifndef LAYOUT_GIVEN
+enum { SHADOW_DATA = 0x60000000 };
+#endif
+static uint32_t *slot_in(uint32_t g, int mode) { return (uint32_t *)(base + (g ^ (mode ? SHADOW_DATA : SHADOW))); }
+#define slot(g) slot_in(g, mode)
+#ifndef IN_TEXT_GIVEN
+static bool in_text(uint32_t g) { return g >= text_lo && g < text_hi && !(g & 3); }
+#endif
+static uint32_t at(uint32_t word) { return CACHE_AT + word * 4; }
+static void E(uint32_t w) {
+    if (used >= CACHE_SIZE / 4 - 64) { fprintf(stderr, "the cache is full\n"); exit(2); }
+    cache[used++] = w;
+}
+
+// A place translated code leaves from to ask for more: which guest address it wants,
+// and what to change once that is known.
+enum { TO_ADDRESS, TO_REGISTER, TO_SYSTEM, TO_HOST };
+struct stub { uint8_t kind, reg, call, mode; uint32_t target, site, own, cont; };
+static struct stub *stubs;
+static uint32_t nstubs, *stub_at;
+
+#ifndef STUBS_MOST
+#define STUBS_MOST (1u << 20)
+#endif
+static uint32_t stub(int entry, struct stub s) {
+    uint32_t own = used;
+    if (nstubs >= STUBS_MOST) { fprintf(stderr, "no room for another way out of translated code\n"); exit(2); }
+    E(0xf81f0ffeu);
+    E(0xf9400000u | (uint32_t)entry << 10 | BASE << 5 | LR);
+    E(0xd63f03c0u);
+    s.own = own;
+    stubs[nstubs] = s;
+    stub_at[used] = ++nstubs;
+    return own;
+}
+static uint32_t branch(uint32_t op, uint32_t from, uint32_t to) { return op | ((to - from) & 0x3ffffff); }
+
+static uint32_t translate(uint32_t g, int mode);
+
+// Three of the registers the verifier keeps for itself are ones compiled code uses all
+// the time (x25, x27, x28: saved across calls, so they hold what a loop works on), and
+// each use of one costs a trip to the thread's block. With SWAP_REGISTERS they change
+// places with three that compiled code hardly names: every instruction is read with
+// the two sets exchanged, so the guest's x25 lives in the processor's x18 and the
+// guest's x18 in the thread's block, and so on.
+#ifdef SWAP_REGISTERS
+static const int swap_hot[] = {25, 27, 28}, swap_cold[] = {18, 15, 14};
+static bool in_swap(int r) { for (int i = 0; i < 3; i++) if (swap_hot[i] == r || swap_cold[i] == r) return true; return false; }
+static bool swapped(uint32_t w, uint32_t *res) {
+    uint32_t v = w;
+    struct Da64Inst first;
+    da64_decode(w, &first);
+    if (first.mnem == DA64I_UNKNOWN || !(named(&first) & (1u << 25 | 1u << 27 | 1u << 28 | 1u << 18 | 1u << 15 | 1u << 14))) { *res = w; return true; }
+    for (int i = 0; i < 3; i++) {
+        struct Da64Inst d;
+        memset(&d, 0, sizeof d);
+        da64_decode(v, &d);
+        if (d.mnem == DA64I_UNKNOWN) break;
+        int h = swap_hot[i], c = swap_cold[i];
+        bool has_h = names(&d, h), has_c = names(&d, c);
+        if (has_h && has_c) {
+            int t = -1;
+            for (int r = 0; r < 31 && t < 0; r++) if (!names(&d, r) && !in_swap(r)) t = r;
+            if (t < 0 || !renamed(v, h, t, &v) || !renamed(v, c, h, &v) || !renamed(v, t, c, &v)) return false;
+        } else if (has_h) {
+            if (!renamed(v, h, c, &v)) return false;
+        } else if (has_c) {
+            if (!renamed(v, c, h, &v)) return false;
+        }
+    }
+    *res = v;
+    return true;
+}
+#else
+static bool swapped(uint32_t w, uint32_t *res) { *res = w; return true; }
+#endif
+static uint32_t guest_word(uint32_t g) {
+    uint32_t w = *(uint32_t *)(base + g), v;
+    if (!swapped(w, &v)) fatal("registers that cannot change places in this instruction", g, w);
+    return v;
+}
+// Whether a register's guest value is always in the thread's block (x30's is only in the second way).
+static bool has_home(int r) { for (int i = 0; i < (int)(sizeof kept / sizeof kept[0]) - 1; i++) if (kept[i] == r) return true; return false; }
+
+// An address made in a register: the low half, the high half, and the base.
+static void address(int r, uint32_t value) {
+    E(0x52800000u | (value & 0xffff) << 5 | r);
+    E(0x72a00000u | (value >> 16) << 5 | r);
+}
+
+struct later { uint32_t site, target; int kind; };
+
+// Whether what an instruction at g left in x30 is used by nothing but the return
+// that follows it, with no branch between: then x30 can stay in the register.
+static bool only_returned(uint32_t g) {
+    for (int i = 0; i < 64; i++) {
+        g += 4;
+        if (!in_text(g)) return false;
+        uint32_t w = *(uint32_t *)(base + g);
+        struct Da64Inst d;
+        memset(&d, 0, sizeof d);
+        da64_decode(w, &d);
+        if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) return true;
+        int grp = DA64_GROUP(d.mnem);
+        if (d.mnem == DA64I_UNKNOWN || grp == DA64G_BRANCH || grp == DA64G_BCOND || grp == DA64G_BRANCHREG || grp == DA64G_CBZ || grp == DA64G_TBZ || d.mnem == DA64I_SVC) return false;
+        if (names(&d, LR)) return false;
+    }
+    return false;
+}
+
+// The same for x30 loaded back from the stack, which by the calling convention is the
+// address to return to: a jump that leaves the function with it (a tail call) counts as
+// the return does.
+static bool is_frame_load(uint32_t w) {
+    return (w & 0xffc07fffu) == 0xa8c07bfdu || (w & 0xffc07fffu) == 0xa9407bfdu || (w & 0xffe00fffu) == 0xf84007feu;
+}
+static bool only_left_with(uint32_t g) {
+    for (int i = 0; i < 64; i++) {
+        g += 4;
+        if (!in_text(g)) return false;
+        uint32_t w = *(uint32_t *)(base + g);
+        struct Da64Inst d;
+        memset(&d, 0, sizeof d);
+        da64_decode(w, &d);
+        if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) return true;
+        if ((w & 0xfc000000u) == 0x14000000u) return true;
+        if (d.mnem == DA64I_BR && (w >> 5 & 31) != LR) return true;
+        int grp = DA64_GROUP(d.mnem);
+        if (d.mnem == DA64I_UNKNOWN || grp == DA64G_BRANCH || grp == DA64G_BCOND || grp == DA64G_BRANCHREG || grp == DA64G_CBZ || grp == DA64G_TBZ || d.mnem == DA64I_SVC) return false;
+        if (names(&d, LR)) return false;
+    }
+    return false;
+}
+
+static uint32_t translate(uint32_t g, int mode) {
+    if (*slot(g)) return *slot(g);
+    link_kept = mode;
+    if (!in_text(g)) fatal("a jump out of the guest's code", g, 0);
+    uint32_t start = used;
+    struct later waits[600];
+    int nwaits = 0;
+    for (int count = 0;; count++, g += 4) {
+        if (!in_text(g)) { E(UDF); break; }
+        if (count && *slot(g)) { E(branch(0x14000000u, used, (*slot(g) - CACHE_AT) / 4)); break; }
+        if (count >= 512) { stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g, .site = used}); break; }
+        *slot(g) = at(used);
+        NOTE_ORIGIN(used, g);
+        uint32_t w = guest_word(g);
+        struct Da64Inst d;
+        memset(&d, 0, sizeof d);
+        da64_decode(w, &d);
+        translated_in++;
+        uint32_t before = used;
+        bool any_kept = (named(&d) & kept_mask()) != 0;
+        if ((w & 0x7c000000u) == 0x14000000u) {
+            uint32_t to = g + (uint32_t)((int32_t)(w << 6) >> 4);
+            bool call = w >> 31;
+            if (!call) {
+                if (*slot(to)) E(branch(0x14000000u, used, (*slot(to) - CACHE_AT) / 4));
+                else stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = used});
+                translated_out += used - before;
+                break;
+            }
+            if (mode) {
+                // The callee is entered with its return address in x30 itself, and so is what follows the call.
+                if (*slot_in(to, 0)) E(branch(0x94000000u, used, (*slot_in(to, 0) - CACHE_AT) / 4));
+                else { uint32_t site = used; E(0x94000000u); E(0x14000004u); stub(0, (struct stub){.mode = 0, .kind = TO_ADDRESS, .target = to, .site = site, .call = 1}); cache[site] = branch(0x94000000u, site, used - 3); }
+                stub(0, (struct stub){.mode = 0, .kind = TO_ADDRESS, .target = g + 4, .site = used});
+                translated_out += used - before;
+                break;
+            }
+            if (*slot(to)) E(branch(0x94000000u, used, (*slot(to) - CACHE_AT) / 4));
+            else { waits[nwaits++] = (struct later){used, to, 2}; E(0x94000000u); }
+        } else if ((w & 0xff000010u) == 0x54000000u || ((w & 0x7e000000u) == 0x34000000u && !any_kept) || ((w & 0x7e000000u) == 0x36000000u && !any_kept)) {
+            bool tb = (w & 0x7e000000u) == 0x36000000u;
+            int32_t off = tb ? (int32_t)(w << 13) >> 18 << 2 : (int32_t)(w << 8) >> 13 << 2;
+            waits[nwaits++] = (struct later){used, g + (uint32_t)off, tb ? 1 : 0};
+            E(w);
+        } else if ((w & 0x7e000000u) == 0x34000000u || (w & 0x7e000000u) == 0x36000000u) {
+            // A test of a kept register: the rewriter ends it with the branch taken, which is joined here.
+            bool tb = (w & 0x7e000000u) == 0x36000000u;
+            int32_t off = tb ? (int32_t)(w << 13) >> 18 << 2 : (int32_t)(w << 8) >> 13 << 2;
+            if (rewrite(w) == FAILED) fatal(why, g, w);
+            for (int i = 0; i < n - 1; i++) E(out[i]);
+            waits[nwaits++] = (struct later){used, g + (uint32_t)off, 3};
+            E(0x14000000u);
+        } else if (d.mnem == DA64I_RET && (w >> 5 & 31) == LR) {
+            if (mode) { if (rewrite(w) == FAILED) fatal(why, g, w); for (int i = 0; i < n; i++) E(out[i]); }
+            else E(w);
+            translated_out += used - before;
+            break;
+        } else if (d.mnem == DA64I_BR || d.mnem == DA64I_BLR || d.mnem == DA64I_RET) {
+            int r = w >> 5 & 31;
+            bool call = d.mnem == DA64I_BLR;
+            if (r == LR) { E(w); if (!call) { translated_out += used - before; break; } continue; }
+            int s = r == 9 ? 10 : 9;
+            E(push1(s));
+            // A kept register's guest value is in the thread's block: it is read from there.
+            bool homed = has_home(r);
+            if (homed) { E(ldr_off(s, CTX, 16)); E(add_uxtw(ADDR, BASE, s)); E(ldr_off(s, ADDR, home_of(r))); }
+            E((mode && !call ? EOR_SHADOW_DATA : EOR_SHADOW) | (uint32_t)(homed ? s : r) << 5 | s);
+            E(0xb8604800u | (uint32_t)s << 16 | BASE << 5 | s);
+            E(0x34000000u | (uint32_t)(call ? 5 : 4) << 5 | s);
+            E(add_uxtw(ADDR, BASE, s));
+            E(pop1(s));
+            E(call ? 0xd63f0380u : 0xd61f0380u);
+            if (call) E(0x14000005u);
+            E(pop1(s));
+            stub(1, (struct stub){.mode = call ? 0 : mode, .kind = TO_REGISTER, .reg = r, .call = call});
+            stubs[nstubs - 1].cont = at(used);
+            if (!call) { translated_out += used - before; break; }
+            if (mode) { stub(0, (struct stub){.mode = 0, .kind = TO_ADDRESS, .target = g + 4, .site = used}); translated_out += used - before; break; }
+        } else if ((w & 0x1f000000u) == 0x10000000u) {
+            // adr and adrp: the address they stand for, made from the sandbox's base.
+            int64_t imm = ((int64_t)(int32_t)(((w >> 5 & 0x7ffff) << 2 | (w >> 29 & 3)) << 11)) >> 11;
+            uint32_t value = (w >> 31) ? (g & ~0xfffu) + (uint32_t)(imm << 12) : g + (uint32_t)imm;
+            int r = w & 31;
+            if (reserved(r)) {
+                int a = 9, b = 10;
+                E(0xa9bf0000u | (uint32_t)b << 10 | 31 << 5 | a);
+                E(ldr_off(a, CTX, 16));
+                E(add_uxtw(ADDR, BASE, a));
+                address(b, value);
+                E(add_uxtw(b, BASE, b));
+                E(str_off(b, ADDR, home_of(r)));
+                E(0xa8c10000u | (uint32_t)b << 10 | 31 << 5 | a);
+            } else if (r != 31) {
+                // The translation is in the same sandbox, within reach of adrp: the page from where
+                // this word will run, then what is left of the address within the page.
+                uint32_t here = CACHE_AT + used * 4;
+                int64_t pages = ((int64_t)(value & ~0xfffu) - (int64_t)(here & ~0xfffu)) >> 12;
+                E(0x90000000u | ((uint32_t)pages & 3) << 29 | ((uint32_t)(pages >> 2) & 0x7ffff) << 5 | (uint32_t)r);
+                if (value & 0xfff) E(add_imm(r, r, value & 0xfff));
+            }
+        } else if ((w & 0x3b000000u) == 0x18000000u) {
+            // A load of a literal beside the code: its address made, then the load.
+            int r = w & 31, opc = w >> 30;
+            uint32_t value = g + (uint32_t)((int32_t)(w << 8) >> 13 << 2);
+            if ((w >> 26 & 1) || reserved(r) || opc == 3) fatal("a literal load of a form not handled yet", g, w);
+            address(r, value);
+            E((opc == 1 ? 0xf8604800u : opc == 0 ? 0xb8604800u : 0xb8a04800u) | (uint32_t)r << 16 | BASE << 5 | r);
+        } else if (d.mnem == DA64I_SVC) {
+            stub(2, (struct stub){.kind = TO_SYSTEM});
+        } else {
+            if (rewrite(w) == FAILED) fatal(why, g, w);
+            if (!mode && n && out[n - 1] == add_uxtw(LR, BASE, LR) && !(is_frame_load(w) ? only_left_with(g) : only_returned(g))) {
+                // x30 is written and then carried over a branch or read: from here the guest's x30
+                // lives in the thread's block. What it holds now is put there first.
+                data_entries++;
+                E(push1(9)); E(ldr_off(9, CTX, 16)); E(add_uxtw(ADDR, BASE, 9)); E(str_off(LR, ADDR, HOME30)); E(pop1(9));
+                stub(0, (struct stub){.mode = 1, .kind = TO_ADDRESS, .target = g, .site = used});
+                translated_out += used - before;
+                break;
+            }
+            for (int i = 0; i < n; i++) E(out[i]);
+        }
+        translated_out += used - before;
+        if (nwaits >= 590) { stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = g + 4, .site = used}); break; }
+    }
+    link_kept = false;
+    // What the block's branches wait for: a place that asks for the target the first time it is taken.
+    for (int i = 0; i < nwaits; i++) {
+        uint32_t site = waits[i].site, to = waits[i].target;
+        uint32_t there;
+        if (*slot(to) && waits[i].kind >= 2) there = (*slot(to) - CACHE_AT) / 4;
+        else there = stub(0, (struct stub){.mode = mode, .kind = TO_ADDRESS, .target = to, .site = waits[i].kind == 2 ? site : used, .call = waits[i].kind == 2});
+        uint32_t delta = there - site;
+        if (waits[i].kind == 0) cache[site] = (cache[site] & ~(0x7ffffu << 5)) | (delta & 0x7ffff) << 5;
+        else if (waits[i].kind == 1) cache[site] = (cache[site] & ~(0x3fffu << 5)) | (delta & 0x3fff) << 5;
+        else cache[site] = (cache[site] & 0xfc000000u) | (delta & 0x3ffffff);
+    }
+    said[0] = 0;
+    if (!lfiv_verify_arm64((char *)(cache + start), (size_t)(used - start) * 4, base + at(start), &opts)) {
+        fprintf(stderr, "the verifier refuses a translated block: %s\n", said);
+        exit(2);
+    }
+    return at(start);
+}
+
+// Translated code asked for something: a block not yet translated, or the way out.
+uint64_t jit_runtime(struct ctx *c) {
+    uint32_t link = (uint32_t)(c->link - base - CACHE_AT) / 4;
+    if (c->link < base + CACHE_AT || link >= CACHE_SIZE / 4 || !stub_at[link]) { fprintf(stderr, "a call of the runtime from nowhere known: %#llx\n", (unsigned long long)c->link); exit(2); }
+    struct stub *s = &stubs[stub_at[link] - 1];
+    if (s->kind == TO_HOST) return 0;
+#ifdef SYSTEM_CALL
+    if (s->kind == TO_SYSTEM) { SYSTEM_CALL(c); c->resume = c->link; return 1; }
+#else
+    if (s->kind == TO_SYSTEM) { fprintf(stderr, "the guest made a system call\n"); exit(2); }
+#endif
+    writable();
+    uint32_t to;
+    if (s->kind == TO_ADDRESS) {
+        misses_direct++;
+        to = translate(s->target, s->mode);
+        s = &stubs[stub_at[link] - 1];
+        // From now on the branch goes there itself.
+        uint32_t there = (to - CACHE_AT) / 4;
+        cache[s->site] = s->call ? branch(0x94000000u, s->site, there) : branch(0x14000000u, s->site, there);
+        PATCHED(s->site);
+    } else {
+        misses_indirect++;
+        uint64_t want = has_home(s->reg) ? ((uint64_t *)c->thread)[home_of(s->reg) / 8] : c->g[s->reg];
+        uint32_t g = (uint32_t)(want - base);
+        if (want >= base + CACHE_AT && want < base + CACHE_AT + CACHE_SIZE) to = g;
+        else to = translate(g, s->mode);
+        s = &stubs[stub_at[link] - 1];
+        if (s->call) c->g[30] = base + s->cont;
+    }
+    executable();
+    c->resume = base + to;
+    return 1;
+}
+

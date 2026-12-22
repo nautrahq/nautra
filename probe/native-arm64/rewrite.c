@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 // Rewrites each instruction of an ELF file's executable sections into the form the
 // LFI verifier takes, and has the verifier check every result. It lays nothing out
 // anew: branches keep their offsets, so this answers what each instruction becomes
@@ -68,6 +67,17 @@ static bool names(struct Da64Inst *d, int r) {
     }
     return false;
 }
+// The general registers the instruction names, a bit for each.
+static uint32_t named(struct Da64Inst *d) {
+    uint32_t m = 0;
+    for (int o = 0; o < 5; o++) {
+        int t = d->ops[o].type;
+        if (is_gp(t) || is_mem(t)) m |= 1u << (d->ops[o].reg & 31);
+        if (t == DA_OP_MEMREG || t == DA_OP_MEMREGPOST) m |= 1u << (d->ops[o].memreg.offreg & 31);
+    }
+    return m & 0x7fffffffu;
+}
+static uint32_t kept_mask(void) { uint32_t m = 0; for (int i = 0; i < KEPT; i++) m |= 1u << kept[i]; return m; }
 static int scratch(struct Da64Inst *d, int not1, int not2) {
     static const int order[] = {9, 10, 11, 12, 13, 14, 15, 8, 16, 17, 7, 6};
     for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++)
@@ -158,7 +168,11 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
     bool reads_sp = false;
     for (int o = 1; o < 5; o++) if (d->ops[o].type == DA_OP_REGSP && d->ops[o].reg == 31) reads_sp = true;
     if (reads_sp && (w >> 5 & 31) != 31) { why = "the stack pointer read in a field that cannot be renamed"; return; }
-    int m = k + 1 + (reads_sp ? 1 : 0);
+    // far: an operand addressed from the stack pointer would be out of reach once the borrowed
+    // registers are saved below it, so its address is made in one more borrowed register.
+    bool far = false;
+again:;
+    int m = k + 1 + (reads_sp || far ? 1 : 0);
     int sc[5];
     for (int i = 0; i < m; i++) {
         sc[i] = -1;
@@ -179,24 +193,24 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
     struct Da64Inst e;
     memset(&e, 0, sizeof e);
     da64_decode(v, &e);
-    for (int o = 0; o < 5; o++) {
+    for (int o = 0; o < 5 && !far; o++) {
         if (!is_mem(e.ops[o].type) || e.ops[o].reg != 31) continue;
         if ((v & 0x3b000000u) == 0x39000000u) {
             int size = v >> 30 & 3;
             if ((v >> 26 & 1) && (v >> 23 & 1)) size = 4;
             uint32_t imm = (v >> 10 & 0xfff) + (room >> size);
-            if (imm > 0xfff || (room & ((1 << size) - 1))) { why = "a stack offset out of reach once moved"; return; }
+            if (imm > 0xfff || (room & ((1 << size) - 1))) { far = true; goto again; }
             v = (v & ~(0xfffu << 10)) | imm << 10;
         } else if ((v & 0x3b800000u) == 0x29000000u) {
             int scale = (v >> 26 & 1) ? 2 + (v >> 30 & 3) : 2 + (v >> 31 & 1);
             int imm = ((int)(v >> 15 & 0x7f) ^ 0x40) - 0x40;
             imm += room >> scale;
-            if (imm > 63 || imm < -64) { why = "a stack offset out of reach once moved"; return; }
+            if (imm > 63 || imm < -64) { far = true; goto again; }
             v = (v & ~(0x7fu << 15)) | ((uint32_t)imm & 0x7f) << 15;
         } else if ((v & 0x3b200c00u) == 0x38000000u) {
             int imm = ((int)(v >> 12 & 0x1ff) ^ 0x100) - 0x100;
             imm += room;
-            if (imm > 255) { why = "a stack offset out of reach once moved"; return; }
+            if (imm > 255) { far = true; goto again; }
             v = (v & ~(0x1ffu << 12)) | ((uint32_t)imm & 0x1ff) << 12;
         } else { why = "a kept register with a stack operand of another form"; return; }
     }
@@ -207,7 +221,7 @@ static void with_homes(uint32_t w, struct Da64Inst *d) {
         if (i + 1 < m) emit(0xa9000000u | (uint32_t)(i) << 15 | (uint32_t)sc[i + 1] << 10 | 31 << 5 | sc[i]);
         else emit(str_off(sc[i], 31, 8 * i));
     }
-    if (reads_sp) { emit(add_imm(sc[m - 1], 31, room)); v = set_rn(v, sc[m - 1]); }
+    if (reads_sp || far) { emit(add_imm(sc[m - 1], 31, room)); v = set_rn(v, sc[m - 1]); }
     emit(ldr_off(a, CTX, 16));
     emit(add_uxtw(ADDR, BASE, a));
     for (int i = 0; i < k; i++) emit(ldr_off(sc[i + 1], ADDR, home_of(regs[i])));
@@ -348,11 +362,16 @@ static int rewrite(uint32_t w) {
     why = 0;
     da64_decode(w, &d);
     if (d.mnem == DA64I_UNKNOWN) { emit(UDF); return DATA; }
-    bool any = false;
-    for (int i = 0; i < KEPT; i++) if (names(&d, kept[i])) any = true;
+    uint32_t m = named(&d);
+    bool any = (m & kept_mask()) != 0;
     if (any) with_homes(w, &d);
     else plain(w);
     if (why) return FAILED;
+#ifdef VERIFY_BLOCKS_ONLY
+    // What is translated a block at a time is verified a block at a time; here only what may
+    // need something added is looked at: an instruction that names x30 or a kept register.
+    if (!any && !(m >> LR & 1)) return n == 1 && out[0] == w ? SAME : LONGER;
+#endif
     // Whatever left the link register changed has it made an address in the sandbox again.
     if (!passes(out, n) && strstr(said, "x30 is unguarded at end")) emit(add_uxtw(LR, BASE, LR));
     if (!passes(out, n)) { why = said; return FAILED; }
