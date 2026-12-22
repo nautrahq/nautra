@@ -102,16 +102,20 @@ fn emptied(lo: Int, hi: Int) -> Unit =
     }
   }
 
+fn run_word(at: Int) -> Int = bytes.get_int(RUNS, at, I64Le)
+
+fn set_run(at: Int, v: Int) -> Unit = bytes.put_int(RUNS, at, v, I64Le)
+
 // A frame, or 0 when there is room for no more: a spare one while there is
 // any, the lowest of the run given back last. It is zeros, unless whoever
 // takes it writes all of it (filled), who gets a spare frame as it is.
 fn found(filled: Bool) -> Int =
   if RUN_N > 0 then {
     let at = (RUN_N - 1) * 24
-    let f = bytes.get_int(RUNS, at, I64Le)
-    let holds = bytes.get_int(RUNS, at + 16, I64Le) == 1
-    if f + size() == bytes.get_int(RUNS, at + 8, I64Le) then RUN_N = RUN_N - 1
-    else bytes.put_int(RUNS, at, f + size(), I64Le)
+    let f = run_word(at)
+    let holds = run_word(at + 16) == 1
+    if f + size() == run_word(at + 8) then RUN_N = RUN_N - 1
+    else set_run(at, f + size())
     if holds then {
       KEPT = KEPT - size()
       if not filled then bytes.copy_from(FRAMES, ZEROS, f, 0, size())
@@ -137,20 +141,18 @@ fn taken_to_fill() -> Int = found(true)
 // they touch it and it is of the same kind, a run of their own when not.
 fn spare(lo: Int, hi: Int, holds: Bool) -> Unit = {
   let kind = if holds then 1 else 0
-  let top = if RUN_N > 0 and bytes.get_int(RUNS, (RUN_N - 1) * 24 + 16, I64Le) == kind then (RUN_N - 1) * 24 else -1
-  let top_lo = if top >= 0 then bytes.get_int(RUNS, top, I64Le) else -1
-  let top_hi = if top >= 0 then bytes.get_int(RUNS, top + 8, I64Le) else -1
-  if top_hi == lo then bytes.put_int(RUNS, top + 8, hi, I64Le)
-  else if top_lo == hi then bytes.put_int(RUNS, top, lo, I64Le)
+  let top = if RUN_N > 0 and run_word((RUN_N - 1) * 24 + 16) == kind then (RUN_N - 1) * 24 else -1
+  let top_lo = if top >= 0 then run_word(top) else -1
+  let top_hi = if top >= 0 then run_word(top + 8) else -1
+  if top_hi == lo then set_run(top + 8, hi)
+  else if top_lo == hi then set_run(top, lo)
   else {
     if RUN_N * 24 + 24 > bytes.len(RUNS) then {
-      var wide = bytes.buf(int.max(4096, bytes.len(RUNS) * 2))
-      bytes.copy_from(wide, RUNS, 0, 0, bytes.len(RUNS))
-      bytes.swap(RUNS, wide)
+      let _ = bytes.try_grow(RUNS, int.max(4096, bytes.len(RUNS)))
     }
-    bytes.put_int(RUNS, RUN_N * 24, lo, I64Le)
-    bytes.put_int(RUNS, RUN_N * 24 + 8, hi, I64Le)
-    bytes.put_int(RUNS, RUN_N * 24 + 16, kind, I64Le)
+    set_run(RUN_N * 24, lo)
+    set_run(RUN_N * 24 + 8, hi)
+    set_run(RUN_N * 24 + 16, kind)
     RUN_N = RUN_N + 1
   }
   let n = (hi - lo) / size()
