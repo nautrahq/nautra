@@ -10,7 +10,7 @@ import argparse, atexit, http.cookiejar, os, pathlib, re, shutil, socket, subpro
 parser = argparse.ArgumentParser()
 parser.add_argument("nautra")
 parser.add_argument("--only", choices=["linux", "nautra"], default=None)
-parser.add_argument("--memory", default="3g")
+parser.add_argument("--memory", default="2g")
 parser.add_argument("--limit", type=int, default=7200, help="seconds each engine may take to answer")
 args = parser.parse_args()
 nautra = str(pathlib.Path(args.nautra).resolve())

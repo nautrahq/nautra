@@ -384,6 +384,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       framesAt = frames;
       return 1n;
     },
+    vacate_frames: (m, from, to) => nautra_kernel.vacate(m, from, to),
     vacate: (m, from, to) => {
       const { base, len } = block(m);
       if (from < 0n || to > BigInt(len) || from > to) return 0n;

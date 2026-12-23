@@ -339,11 +339,12 @@ fn ea(mut out: Buf) -> Unit = {
   g(out, l_ma())
   g(out, l_fb())
   o(out, 124)
-  o(out, 167)
+  if not frames.wide() then o(out, 167)
 }
 
 // A load or store of the guest's bytes, at ea() plus at.
-fn gaccess(mut out: Buf, code: Int, at: Int) -> Unit = wasm.access(out, code, 0, at)
+fn gaccess(mut out: Buf, code: Int, at: Int) -> Unit =
+  if frames.wide() then wasm.access_in(out, code, 0, 1, at) else wasm.access(out, code, 0, at)
 
 fn load_op(n: Int, signed: Bool) -> Int = match (n, signed) {
   (1, false) => 49,
@@ -1944,7 +1945,7 @@ fn bundle(regions: List[Built]) -> (Bytes, Bytes, Bytes) = {
       bytes.append_int(spans, hi, I64Le)
     }
   }
-  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body)), bytes.freeze(heads), bytes.freeze(spans))
+  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body), frames.wide()), bytes.freeze(heads), bytes.freeze(spans))
 }
 
 fn vlo(mut out: Buf, n: Int) -> Unit = regload(out, vat(n))

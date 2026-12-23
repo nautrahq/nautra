@@ -471,6 +471,17 @@ for label, extra in (("with a grant", ["--allow-net", f"evil.test:{evil}"]), ("w
            and (has(kind="socket", name="evil.test", port=9443) if extra else has(kind="lookup", name="evil.test")),
            (code, out, err, lines))
 
+# More than a 32-bit memory can hold, written and read back, on the kernel nautra
+# picks for it by -m alone.
+if os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") > 12 << 30:
+    big = ("b = [bytearray(64 << 20) for _ in range(72)]\n"
+           "for k, x in enumerate(b):\n    for i in range(0, len(x), 65536): x[i] = (k * 7 + (i >> 16)) & 255\n"
+           "print(sum(x[i] != (k * 7 + (i >> 16)) & 255 for k, x in enumerate(b) for i in range(0, len(x), 65536)))")
+    code, out, err, _ = run("-m", "6g", image, "python3", "-c", big, timeout=900)
+    expect("a guest holds 4.5 GiB with -m 6g, and reads back what it wrote", code == 0 and out == "0\n", (code, out, err))
+else:
+    print("skip a guest of 4.5 GiB: this machine has too little memory")
+
 index = home / "cache/compiled/translated-9/index"
 print(f"     the index of translated code: {sum(len(f.read_bytes().splitlines()) for f in index.iterdir() if f.is_file())} lines, {sum(f.stat().st_size for f in index.iterdir()) >> 20} MiB" if index.is_dir() else "     no index of translated code")
 sys.exit(f"{len(failed)} failed: {failed}" if failed else 0)

@@ -3,7 +3,7 @@
 
 use wasmtime::{Caller, Error, Linker};
 
-use super::translated::{block, memory};
+use super::translated::{block, frames_at, memory};
 use super::ModuleCtx;
 
 #[cfg(target_os = "linux")]
@@ -63,6 +63,17 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             return Ok(0);
         }
         emptied(&mut data[base + from..base + to]);
+        Ok(1)
+    })?;
+    // The frames, which may be in a memory of their own (translated.rs, `Frames`).
+    linker.func_wrap("nautra_kernel", "vacate_frames", |mut caller: Caller<'_, ModuleCtx>, m: i32, from: i64, to: i64| -> Result<i64, Error> {
+        let held = frames_at(&mut caller, m)?;
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else { return Ok(0) };
+        if from > to || to > held.len {
+            return Ok(0);
+        }
+        let Some(range) = held.memory.data_mut(&mut caller).get_mut(held.base + from..held.base + to) else { return Ok(0) };
+        emptied(range);
         Ok(1)
     })?;
     Ok(())

@@ -257,6 +257,7 @@ pub(super) struct Translated {
     cache: Option<(Memory, usize, usize, i64)>,
     unwritten: Fast<i64, String>,
     frames: Option<i32>,
+    keeps: Keeps,
 }
 
 const WHOLE: i64 = 1 << 40;
@@ -361,10 +362,11 @@ impl Drop for Translated {
 }
 
 impl Translated {
-    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool)) -> Self {
+    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), keeps: Keeps) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join("translated-9"));
+        made.kept = dir.map(|dir| dir.join(keeps.dir()));
         made.flags = flags;
+        made.keeps = keeps;
         made
     }
 
@@ -428,9 +430,82 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
 /// Where the block the kernel keeps guests' frames in (kernel/src/frames.almd)
 /// starts in its memory, and how long it is. The kernel says where the block
 /// is each time it is made or grows; until then there is none, and it is empty.
-fn frames(caller: &Caller<'_, ModuleCtx>, memory: Memory) -> (usize, usize) {
-    let at = caller.data().translated.frames;
-    at.and_then(|at| block(memory.data(caller), at)).unwrap_or((0, 0))
+///
+/// A kernel built to keep them in a memory of their own, with 64-bit
+/// addresses, exports it (`APART`). The handle and the place are then the same
+/// as in the other build, and the length is a global of its own (`APART_LEN`),
+/// since it may not fit the header's 32 bits.
+#[derive(Clone, Copy)]
+pub(super) struct Frames {
+    pub memory: Memory,
+    pub base: usize,
+    pub len: usize,
+}
+
+impl Frames {
+    fn bytes<'a>(&self, store: impl Into<wasmtime::StoreContext<'a, ModuleCtx>>) -> &'a [u8] {
+        self.memory.data(store).get(self.base..self.base + self.len).unwrap_or(&[])
+    }
+}
+
+/// The name of the memory a kernel exports for its frames alone.
+pub(super) const APART: &str = "buf:FRAMES";
+const APART_LEN: &str = "buf:FRAMES.len";
+
+/// How a kernel keeps its frames.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Keeps {
+    /// In its one memory.
+    #[default]
+    Together,
+    /// In a memory of their own with 64-bit addresses.
+    Wide,
+}
+
+impl Keeps {
+    pub(super) fn of(module: &Module) -> Keeps {
+        match module.get_export(APART) {
+            Some(wasmtime::ExternType::Memory(_)) => Keeps::Wide,
+            _ => Keeps::Together,
+        }
+    }
+
+    /// Where what is translated for such a kernel is kept: it is not for another.
+    fn dir(self) -> &'static str {
+        match self {
+            Keeps::Together => "translated-9",
+            Keeps::Wide => "translated-9-wide",
+        }
+    }
+
+    const ALL: [Keeps; 2] = [Keeps::Together, Keeps::Wide];
+
+    fn of_dir(dir: &Path) -> Keeps {
+        Keeps::ALL.into_iter().find(|keeps| dir.ends_with(keeps.dir())).unwrap_or(Keeps::Together)
+    }
+}
+
+pub(super) fn frames_at(caller: &mut Caller<'_, ModuleCtx>, handle: i32) -> Result<Frames, Error> {
+    let first = memory(caller)?;
+    let at = handle as u32 as usize;
+    // Asked each time translated code is entered, so the exports are looked for
+    // only in a kernel that has them.
+    if caller.data().translated.keeps == Keeps::Together {
+        let len = word(first.data(&*caller), at + 4).unwrap_or(0) as usize;
+        return Ok(Frames { memory: first, base: at + PAYLOAD, len });
+    }
+    let (Some(Extern::Memory(memory)), Some(Extern::Global(len))) = (caller.get_export(APART), caller.get_export(APART_LEN)) else {
+        return Err(Error::msg("the kernel does not export its frames"));
+    };
+    let len = len.get(&mut *caller).i64().and_then(|len| usize::try_from(len).ok()).unwrap_or(0);
+    Ok(Frames { memory, base: at + PAYLOAD, len })
+}
+
+fn frames(caller: &mut Caller<'_, ModuleCtx>, memory: Memory) -> Result<Frames, Error> {
+    match caller.data().translated.frames {
+        Some(handle) => frames_at(caller, handle),
+        None => Ok(Frames { memory, base: 0, len: 0 }),
+    }
 }
 
 fn word(data: &[u8], at: usize) -> Option<u32> {
@@ -584,9 +659,11 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 const TYPES: [u8; 39] = [4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
 const FIRST_REGION: usize = 3;
 
-fn imports() -> Vec<u8> {
-    let mut out = vec![4];
-    for (name, kind) in [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..])] {
+fn imports(keeps: Keeps) -> Vec<u8> {
+    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", &[2, 4, 0][..])];
+    let used = &all[..if keeps == Keeps::Together { 4 } else { 5 }];
+    let mut out = vec![used.len() as u8];
+    for (name, kind) in used {
         out.extend_from_slice(&[3, b'e', b'n', b'v']);
         put_leb(&mut out, name.len());
         out.extend_from_slice(name.as_bytes());
@@ -595,10 +672,10 @@ fn imports() -> Vec<u8> {
     out
 }
 
-fn combine(helper: &[u8], parts: &[Vec<u8>]) -> Vec<u8> {
+fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
     let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
     section(&mut out, 1, &TYPES);
-    section(&mut out, 2, &imports());
+    section(&mut out, 2, &imports(keeps));
     let mut funcs = Vec::new();
     put_leb(&mut funcs, parts.len() + 1);
     funcs.push(3);
@@ -658,7 +735,7 @@ fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<K
     if parts.is_empty() {
         return;
     }
-    let combined = combine(&helper, &parts);
+    let combined = combine(&helper, &parts, Keeps::of_dir(&dir));
     let digest = compiled::mark(&combined);
     if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
         return;
@@ -800,6 +877,9 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         }
     });
     linker.define(&mut *caller, "env", "crypto", sealed)?;
+    if let Some(Extern::Memory(apart)) = caller.get_export(APART) {
+        linker.define(&mut *caller, "env", "frames", apart)?;
+    }
     let instance = linker.instantiate_async(&mut *caller, module).await?;
     let count = module.exports().count() as u64;
     for k in 0..count {
@@ -876,7 +956,13 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    let (from, to) = (from.join("translated-9"), to.join("translated-9"));
+    for kept in Keeps::ALL.map(Keeps::dir).into_iter().filter(|kept| from.join(kept).exists()) {
+        seed_kept(&from.join(kept), &to.join(kept));
+    }
+}
+
+fn seed_kept(from: &Path, to: &Path) {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
     if !to.exists() {
         if let Some(parent) = to.parent() {
             private_dir(parent);
@@ -1007,12 +1093,12 @@ async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path,
         caller.data_mut().translated.bundles.insert(sh, Some(loaded));
     }
     let regions = caller.data().translated.bundles.get(&sh).cloned().flatten().unwrap_or_default();
-    let (fbase, flen) = frames(caller, memory);
+    let frames = frames(caller, memory)?;
     for (slot, region) in regions {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
+            let held = frames.bytes(&*caller);
             data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &region.spans())) == Some(region.guest)
         };
         if matches {
@@ -1049,12 +1135,12 @@ async fn recall(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, pc: i64, gue
     if candidates.is_empty() {
         probe(1);
     }
-    let (fbase, flen) = frames(caller, memory);
+    let frames = frames(caller, memory)?;
     for known in candidates {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
+            let held = frames.bytes(&*caller);
             data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &known.spans())) == Some(known.guest)
         };
         if !matches {
@@ -1102,10 +1188,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             Box::new(async move {
                 probe(15);
                 let memory = memory(&mut caller)?;
-                let (fbase, flen) = frames(&caller, memory);
+                let frames = frames(&mut caller, memory)?;
                 let (wasm, starts, learned) = {
                     let data = memory.data(&caller);
-                    let held = data.get(fbase..fbase + flen).unwrap_or(&[]);
+                    let held = frames.bytes(&caller);
                     let Some((base, len)) = block(data, code) else { return Ok(-1i64) };
                     let Some((hbase, hlen)) = block(data, heads) else { return Ok(-1i64) };
                     let Some((sbase, slen)) = block(data, spans) else { return Ok(-1i64) };
@@ -1189,7 +1275,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
     )?;
     linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
         caller.data_mut().translated.frames = Some(frames);
-        1
+        if caller.data().translated.keeps == Keeps::Wide { 2 } else { 1 }
     })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {
@@ -1218,7 +1304,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             };
             // Where the frames start: what a region adds to a place among them. The
             // block does not move while translated code runs, only in the kernel.
-            let (fbase, _) = frames(&caller, memory);
+            let fbase = frames(&mut caller, memory)?.base;
             let at = caller.data().translated.cache.map(|(_, base, _, _)| base as u32).unwrap_or(0);
             if let Some(cell) = memory.data_mut(&mut caller).get_mut(rbase + AT_CACHE..rbase + AT_CACHE + 4) {
                 cell.copy_from_slice(&at.to_le_bytes());
