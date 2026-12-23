@@ -45,9 +45,9 @@ env = ["*"]
 # (almide/wasmhost#9) and one run per core (almide/wasmhost#10), and step 5
 # a served request stepped by the program (almide/wasmhost#12, #13), which v0.2.0
 # has not (ADR-0006 §6: a step merges on a tagged wasmhost). A component
-# served with -p is served by wasmhost's own server (serve_handler), from
-# its served-socket branch until that is merged and tagged.
-wasmhost = { git = "https://github.com/almide/wasmhost", branch = "served-socket" }
+# served with -p is served by wasmhost's own server (serve_handler,
+# almide/wasmhost#15), on main until it is tagged.
+wasmhost = { git = "https://github.com/almide/wasmhost", branch = "main" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
 porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", subdir = "sandbox" }
