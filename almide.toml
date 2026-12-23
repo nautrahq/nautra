@@ -40,7 +40,8 @@ env = ["*"]
 [dependencies]
 # Almide's wasm host, on wasmtime: a Wasm run that ends, `[invoke]`, and a
 # component served with -p on wasmhost's own server (ADR-0006 steps 3 to 5,
-# src/host.almd, src/serve.almd).
+# src/host.almd, src/serve.almd), and the engine, store and deadline of a
+# core module run with the kernel's imports (step 6a, `embed`).
 wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.3.0" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
