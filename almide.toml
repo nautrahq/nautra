@@ -39,10 +39,10 @@ env = ["*"]
 [dependencies]
 # Almide's wasm host, on wasmtime: a Wasm run that ends (ADR-0006 step 3,
 # src/host.almd), and the engine, store and deadline of a core module run
-# with the kernel's imports (step 6a, `embed` of almide/wasmhost's
-# embedded-imports branch, not yet tagged: this branch is a draft until it
-# is).
-wasmhost = { git = "https://github.com/almide/wasmhost", branch = "embedded-imports" }
+# with the kernel's imports (step 6a, `embed`, almide/wasmhost#14). Its main
+# branch, pinned to a commit by almide.lock: this branch is a draft until
+# wasmhost is tagged with it (ADR-0006 §6).
+wasmhost = { git = "https://github.com/almide/wasmhost", branch = "main" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
 porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", subdir = "sandbox" }
