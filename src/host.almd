@@ -1776,6 +1776,34 @@ effect fn handled(p: ServedPolicy, h: wasmhost.Handler, asked: wasmhost.HandlerR
   ended
 }
 
+/// What the questions of a served component's requests are answered from
+/// (`served_answer`): the service's own state, which the one thread that
+/// answers them keeps from one question to the next, for every request of
+/// the service. Its tools' calls are counted for the whole service.
+fn served_state() -> State = State { journal: none, left: -1, used: [], pending: [], basic: [], shared: SERVICE_CALLS }
+
+/// Whether a served component's sockets, and its name lookups, are asked
+/// about: as for a run, by the service's policy.
+fn served_sockets(p: ServedPolicy) -> Bool = asks_sockets(p.network)
+
+fn served_lookups(p: ServedPolicy) -> Bool = asks_lookups(p.network)
+
+/// One question of a served component's handler, answered by the service's
+/// policy as a run's questions are; a question it cannot answer is refused.
+effect fn served_answer(p: ServedPolicy, st: State, q: wasmhost.GuestQuestion) -> (wasmhost.GuestAnswer, State) = match answer_question(p.network, p.tools, st, q) {
+  ok(answered) => answered,
+  err(_) => (closed_answer(q), st),
+}
+
+/// The answer a service whose run is closed (`is_closed`) gives: every
+/// socket denied, every name not found and every outgoing request refused.
+fn closed_answer(q: wasmhost.GuestQuestion) -> wasmhost.GuestAnswer = match q {
+  AskSocket(_, _, _) => SocketIs(Deny),
+  AskLookup(_) => LookupIs(none),
+  AskRequest(_) => RequestIs(Refuse),
+  TellSent(_, _) => Noted,
+}
+
 /// What a guest that ended without a response had to say for itself.
 fn ended_without(run: wasmhost.GuestRun, timeout_ms: Int, fuel: Int) -> String = {
   let report = report_of(run.ended, timeout_ms, fuel)

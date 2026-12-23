@@ -44,8 +44,10 @@ env = ["*"]
 # the tag after v0.2.0: step 4 needs a run stepped by the program
 # (almide/wasmhost#9) and one run per core (almide/wasmhost#10), and step 5
 # a served request stepped by the program (almide/wasmhost#12, #13), which v0.2.0
-# has not (ADR-0006 §6: a step merges on a tagged wasmhost).
-wasmhost = { git = "https://github.com/almide/wasmhost", branch = "main" }
+# has not (ADR-0006 §6: a step merges on a tagged wasmhost). A component
+# served with -p is served by wasmhost's own server (serve_handler), from
+# its served-socket branch until that is merged and tagged.
+wasmhost = { git = "https://github.com/almide/wasmhost", branch = "served-socket" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
 porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", subdir = "sandbox" }
@@ -63,10 +65,11 @@ zstd = { git = "https://github.com/almide/zstd", branch = "main" }
 # audit, the record, the test hook, a tool's run) is the program's own. What
 # wasmhost itself reaches: the guest's directories and its kept code (FS),
 # what this program wrote before a guest that shares its stdout (IO.stdout),
-# the guest's run (Wasm), and the requests the program forwards, to the
-# addresses it gives (Net.fetch).
+# the guest's run (Wasm), the requests the program forwards, to the
+# addresses it gives (Net.fetch), and the address -p serves a component on
+# (Net.listen).
 [permissions.of.wasmhost]
-allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Wasm"]
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Net.listen", "Wasm"]
 fs = { read = ["*"], write = ["*"] }
 net = ["*"]
 
