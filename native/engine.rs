@@ -24,6 +24,7 @@ use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
+use crate::wasmhost_engine::embed;
 use journal::Journal;
 use lookup::Lookups;
 use outbound::{Audit, Outbound};
@@ -524,11 +525,16 @@ fn engine_config(limits: &Limits) -> Config {
     config_for(limits.fuel > 0, limits.timeout_ms > 0, false)
 }
 
+/// wasmhost's engine settings (`embed::config`: the component model's async
+/// ABI, tail calls, and with `inline` inlined calls and no address map or
+/// unwind tables), with the knobs below for trying other settings.
 fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
-    let mut config = Config::new();
-    config.consume_fuel(fuel);
-    config.epoch_interruption(epoch);
-    config.wasm_tail_call(true);
+    let mut config = embed::config(embed::Options { fuel, epoch, inline });
+    tune(&mut config, inline);
+    config
+}
+
+fn tune(config: &mut Config, inline: bool) {
     if std::env::var("NAUTRA_REGALLOC").as_deref() == Ok("single") {
         config.cranelift_regalloc_algorithm(wasmtime::RegallocAlgorithm::SinglePass);
     }
@@ -538,12 +544,8 @@ fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
     if std::env::var("NAUTRA_OPT").as_deref() == Ok("none") {
         config.cranelift_opt_level(wasmtime::OptLevel::None);
     }
-    if inline {
-        config.generate_address_map(false);
-        config.native_unwind_info(false);
-    }
-    if inline && std::env::var_os("NAUTRA_NO_INLINE").is_none() {
-        config.compiler_inlining(wasmtime::Inlining::Yes);
+    if inline && std::env::var_os("NAUTRA_NO_INLINE").is_some() {
+        config.compiler_inlining(wasmtime::Inlining::No);
     }
     if std::env::var_os("NAUTRA_SERIAL_COMPILE").is_some() {
         config.parallel_compilation(false);
@@ -551,39 +553,25 @@ fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
     if std::env::var_os("NAUTRA_PERFMAP").is_some() {
         config.profiler(wasmtime::ProfilingStrategy::PerfMap);
     }
-    config.wasm_component_model(true);
-    config.wasm_component_model_async(true);
-    config.wasm_component_model_more_async_builtins(true);
-    config.concurrency_support(true);
-    config
 }
-
-/// How often the epoch of an engine whose runs have deadlines advances. A
-/// computing guest is stopped at most this much after its deadline.
-const TICK: Duration = Duration::from_millis(10);
 
 /// Engines live as long as the process, one for each setting of the two
-/// ceilings that change what is compiled. The runs of one process — a
-/// published workload's requests, a composition's tool calls — share that
-/// engine, and a guest compiled once is kept (`compiled`). A run still starts
-/// from nothing: its store, its instance and everything the guest is given
-/// are its own. An engine whose runs have deadlines gets one thread that
-/// advances its epoch every `TICK`; each run decides for itself, in its
-/// store, whether its own time is up (`prepare`).
+/// ceilings that change what is compiled, and one more for the kernel's
+/// inlined code: wasmhost's (`embed::engine`), which advances the epoch of
+/// an engine whose runs have deadlines every 10 ms. The runs of one process
+/// — a published workload's requests, a composition's tool calls — share
+/// that engine, and a guest compiled once is kept (`compiled`). A run still
+/// starts from nothing: its store, its instance and everything the guest is
+/// given are its own; each run decides for itself, in its store, whether its
+/// own time is up.
 fn shared_engine(limits: &Limits, kernel: bool) -> Result<Engine, String> {
-    static ENGINES: LazyLock<Mutex<HashMap<(bool, bool, bool), Engine>>> = LazyLock::new(Default::default);
-    let key = (limits.fuel > 0, limits.timeout_ms > 0, kernel);
-    let mut engines = ENGINES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(engine) = engines.get(&key) {
-        return Ok(engine.clone());
-    }
-    let engine = Engine::new(&config_for(key.0, key.1, kernel)).map_err(|error| format!("engine setup failed: {error}"))?;
-    if key.1 {
-        tick(&engine);
-    }
-    engines.insert(key, engine.clone());
-    Ok(engine)
+    let options = embed::Options { fuel: limits.fuel > 0, epoch: limits.timeout_ms > 0, inline: kernel };
+    embed::engine("nautra", options, |config| tune(config, kernel))
 }
+
+/// How often the epoch of an engine of `[invoke]`'s pool advances. A
+/// computing guest is stopped at most this much after its deadline.
+const TICK: Duration = Duration::from_millis(10);
 
 /// One thread that advances the engine's epoch every `TICK` for as long as
 /// the engine lives.
@@ -902,25 +890,31 @@ fn prepare<T: 'static>(store: &mut Store<T>, limits: &Limits, deadline: &Deadlin
     }
 }
 
-/// A core module: WASI preview 1, entered at `_start`.
-fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, deadline: &Deadline, net: Option<kernel_net::KernelNet>, layers: kernel_layers::Layers) -> Ended {
+/// A core module: WASI preview 1 and the kernel's imports, entered at
+/// `_start`, on wasmhost (`embed::run`): its engine, store, fuel, deadline
+/// and the CPU time of its run are wasmhost's; the store's data and the
+/// kernel's host functions are this crate's.
+fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, _deadline: &Deadline, net: Option<kernel_net::KernelNet>, layers: kernel_layers::Layers) -> Ended {
     static MODULES: LazyLock<Mutex<HashMap<(bool, bool, [u8; 32]), Module>>> = LazyLock::new(Default::default);
     let module = compiled(&MODULES, limits, bytes, || compiled::code::<Module>(kept, engine, bytes).map_err(|error| format!("not a runnable module: {error}")))?;
-    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0)), net, layers });
-    store.limiter(|ctx| &mut ctx.limits);
-    prepare(&mut store, limits, deadline, false);
-    let linker = module_linker(engine)?;
-    wasmtime_wasi::runtime::in_tokio(async {
-        let instance = linker.instantiate_async(&mut store, &module).await.map_err(|error| format!("cannot instantiate: {error}"))?;
-        if module.imports().any(|import| import.module() == "nautra_kernel") {
-            huge_pages(&instance, &mut store);
-            translated::give_back();
-        }
-        let start = instance
-            .get_typed_func::<(), ()>(&mut store, "_start")
-            .map_err(|_| "the module exports no `_start`; nautra runs WASI commands".to_string())?;
-        Ok(deadline.hold(start.call_async(&mut store, ())).await)
-    })
+    let kernel = module.imports().any(|import| import.module() == "nautra_kernel");
+    let data = ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept, (limits.fuel > 0, limits.timeout_ms > 0)), net, layers };
+    limits.usage.guest_starts();
+    let ran = embed::run(
+        engine,
+        &module,
+        embed::Limits { fuel: limits.fuel, timeout_ms: limits.timeout_ms },
+        data,
+        |ctx| &mut ctx.limits,
+        module_imports,
+        |instance, store| {
+            if kernel {
+                huge_pages(instance, store);
+                translated::give_back();
+            }
+        },
+    );
+    ran.ended
 }
 
 #[cfg(target_os = "linux")]
@@ -940,12 +934,18 @@ fn huge_pages(_instance: &wasmtime::Instance, _store: &mut Store<ModuleCtx>) {}
 /// WASI preview 1, for a core module.
 fn module_linker(engine: &Engine) -> Result<Linker<ModuleCtx>, String> {
     let mut linker: Linker<ModuleCtx> = Linker::new(engine);
-    wasmtime_wasi::p1::add_to_linker_async(&mut linker, |ctx| &mut ctx.wasi).map_err(|error| format!("linker setup failed: {error}"))?;
-    translated::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
-    kernel_memory::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
-    kernel_net::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
-    kernel_layers::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
+    module_imports(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     Ok(linker)
+}
+
+/// WASI preview 1 and the kernel's imports, registered on a module's linker.
+fn module_imports(linker: &mut Linker<ModuleCtx>) -> Result<(), Error> {
+    wasmtime_wasi::p1::add_to_linker_async(linker, |ctx| &mut ctx.wasi)?;
+    translated::add_to_linker(linker)?;
+    kernel_memory::add_to_linker(linker)?;
+    kernel_net::add_to_linker(linker)?;
+    kernel_layers::add_to_linker(linker)?;
+    Ok(())
 }
 
 /// Whether a component imports the WASI 0.3 interfaces (else the 0.2 ones).
