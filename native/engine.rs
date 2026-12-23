@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! class: A — wasmtime/WASI host plumbing. Judgment still here: the run request read into network rules and ranges, the listen and UDP notices, refusal and ending wording (steps 5 to 7).
+//! class: A — wasmtime/WASI host plumbing. Judgment still here: the run request read into network rules and ranges, the listen and UDP notices, refusal and ending wording (steps 6a to 7).
 //! The engine: one WebAssembly workload run under exactly the grants it was
 //! given. Everything that decides *what* a run may do lives in Almide; this
 //! file applies a finished request to wasmtime and reports how the run ended.
@@ -33,8 +33,6 @@ use tools::Tools;
 mod auth;
 #[path = "engine/init.rs"]
 mod init;
-#[path = "engine/invoke.rs"]
-mod invoke;
 #[path = "engine/compiled.rs"]
 mod compiled;
 #[path = "engine/files.rs"]
@@ -63,8 +61,6 @@ mod outbound;
 mod resolve;
 #[path = "engine/sealed.rs"]
 mod sealed;
-#[path = "engine/serve.rs"]
-mod serve;
 #[path = "engine/tools.rs"]
 mod tools;
 #[path = "engine/trees.rs"]
@@ -87,7 +83,6 @@ mod kernel_net;
 mod usage;
 
 pub use init::nt_init;
-pub use serve::nt_serve;
 
 /// A statically linked build (the Linux releases, against musl) allocates
 /// with mimalloc. Compiling a guest is many small allocations from several
@@ -423,6 +418,18 @@ fn run(request: &Value) -> Value {
     run_with(request, None)
 }
 
+/// Runs one workload to its end with `stdin` as its input, and keeps what it
+/// writes: a `[invoke]` request whose run is this engine's, a Linux image's
+/// (src/serve.almd). Returns `{"exit_code": N, "error": …, "stdout": …,
+/// "stderr": …}`.
+pub fn nt_run_captured(request_json: &str, stdin: &[u8]) -> String {
+    let outcome = match serde_json::from_str::<Value>(request_json) {
+        Ok(request) => run_captured(&request, stdin.to_vec()),
+        Err(error) => Captured { exit_code: EXIT_REFUSED, error: error.to_string(), stdout: String::new(), stderr: String::new() },
+    };
+    json!({ "exit_code": outcome.exit_code, "error": outcome.error, "stdout": outcome.stdout, "stderr": outcome.stderr }).to_string()
+}
+
 /// Runs a workload with `stdin` as its input and returns what it wrote. This
 /// is how a tool or a check is called, whether it is a Wasm image or a native
 /// command handed to Porta.
@@ -534,10 +541,6 @@ fn accepted(report: Value, tools: Option<Arc<Tools>>) -> Value {
 /// when the run asked for that ceiling. The component model's async ABI is
 /// always on: a core module or a WASI 0.2 component ignores it, and a WASI 0.3
 /// component cannot load without it.
-fn engine_config(limits: &Limits) -> Config {
-    config_for(limits.fuel > 0, limits.timeout_ms > 0, false)
-}
-
 fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
     let mut config = Config::new();
     config.consume_fuel(fuel);

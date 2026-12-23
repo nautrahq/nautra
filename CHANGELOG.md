@@ -61,6 +61,53 @@ Releases before this file was started are described on the
   service (`-p` for an HTTP component, `[mcp]`, `[invoke]`), a Linux image's
   run, and a module that imports `nautra_kernel` are applied as before.
 
+- `[invoke]` is served by Almide's own HTTP server (`http.serve_keep_alive`)
+  and runs each request on Almide's `wasmhost` package (ADR-0006, step 4):
+  the guest is compiled and linked once when the service starts, and each
+  request is a fresh instance of it from the pool, as before. Who may call,
+  the token, CGI's variables and what a CGI answer means are decided in
+  `src/serve.almd`; the answers, the audit lines and the exit codes are the
+  same. What a caller can see differs in a few ways: every answer carries
+  `X-Content-Type-Options: nosniff`, and one with no body type is
+  `text/plain; charset=utf-8`; a body over 1 MiB is refused with
+  `413 Content Too Large`; an HTTP/1.1 request with no `Host` is a 400; a
+  connection is kept for 60 s for its caller's next request. The token is
+  read before the body, and a body not whole 30 s after it was asked for is
+  a 408. A CGI answer's `Content-Type` is one Almide's server can state:
+  the common text, JSON, image, audio, video and font types as written,
+  `text/html` as `text/html; charset=utf-8`, and any other type as
+  `application/octet-stream`; a header the answer gives twice is sent once,
+  with its last value; a `Status` outside 200 to 599 is the workload's
+  mistake, a 502; `SERVER_PROTOCOL` is always `HTTP/1.1`. A Linux image
+  behind `[invoke]` is run by nautra's own engine, as before.
+
+- An HTTP component published with `-p` is served by wasmhost's own server
+  (ADR-0006, step 5): the component is compiled and linked once, and
+  wasmhost reads each request and hands it to the component, whose WASI 0.3
+  instance takes requests side by side, as before. What it reaches is
+  decided as for any run, with the same audit lines, and its tools' calls
+  are counted for the whole service, as before. Every response carries
+  `X-Content-Type-Options: nosniff`. A request the component gives no
+  response to is a 500 with no body, as before, and stderr says why
+  (`the run passed its 3000 ms deadline`). A component's grants are read
+  once when the service starts, and a name they grant is resolved then,
+  where each instance resolved it; a grant that cannot be read (a name that
+  does not resolve) stops the service from starting, where each request
+  failed. The questions of the component's network (its sockets, lookups
+  and outgoing requests) are answered on one thread, one after another: a
+  slow tool call holds the questions of other requests in flight until it
+  is answered.
+
+- A composition's tools published with `[mcp]` are served by the same
+  server as `[invoke]` (ADR-0006, step 5), and a call is answered as
+  before; `serverInfo.version` in the answer to `initialize` is nautra's
+  own version, where it was `0.1.0`. Every answer carries
+  `X-Content-Type-Options: nosniff`, and a body over 1 MiB is refused with
+  `413 Content Too Large`.
+
+- Told to stop (SIGINT, SIGTERM), `[invoke]`, `-p` and `[mcp]` stop at once
+  and exit 0, as before; a request in flight is not answered.
+
 ### Fixed
 
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest

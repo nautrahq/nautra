@@ -2,9 +2,10 @@
 
 A container engine for WebAssembly: build, ship and run `.wasm` workloads with
 exactly the grants the `run` line names. Almide 0.72 (0.72.0-rc6, dialect epoch
-21) for everything that decides, and for a Wasm run that ends, which
-Almide's `wasmhost` package runs; Rust (wasmtime) for a run that serves and a
-Linux image's run, until ADR-0006 moves them.
+21) for everything that decides, for a Wasm run that ends and for what is
+served on an address, which Almide's `wasmhost` package runs and serves (or
+Almide's own server takes); Rust (wasmtime) for a Linux image's run, and the
+tools it calls, until ADR-0006 moves them.
 Design decisions: [docs/adr/](docs/adr/) — read them before proposing a
 change in direction.
 ADR-0001 is the foundation; ADR-0002 is how agents run here and the order
@@ -42,20 +43,19 @@ word for it.
 | `src/audit.almd` | the `--audit` record as a contract: the version every line carries, and the test that holds lines to `schemas/audit.v1.json` |
 | `schemas/` | the published formats: `audit.v1.json`, the JSON Schema of an `--audit` line |
 | `src/runs.almd` | background runs: the record (with the line a run is started again with), the log, signals, stop and remove |
-| `src/engine.almd` | every `@extern` into the native side, and where a finished request is applied: a Wasm run that ends by `src/host.almd`; a run that serves, a Linux image's run, and a module that imports `nautra_kernel` by the native engine (`host.native_only`) |
+| `src/engine.almd` | every `@extern` into the native side, and where a finished request is applied: a Wasm run that ends by `src/host.almd`; what is served on an address (`[invoke]`, `-p`, `[mcp]`) by `src/serve.almd`; a Linux image's run, and a module that imports `nautra_kernel`, by the native engine (`host.native_only`) |
 | `src/host.almd` | a Wasm run that ends, on the `wasmhost` package (a dependency, ADR-0006 step 3): the guest's settings read from the request, and what wasmhost asks about each socket, name lookup and outgoing request — grants, published ports, secrets, `--auth`, `--only`, the tools endpoint at `tools.nautra`, call budgets, checks, the audit |
 | `src/reach.almd` | where a run may connect and where a granted name may lead: address ranges, the refused ranges, what a refusal says; the `NAUTRA_TEST_RESOLVE` test hook |
 | `src/journal.almd` | `--record` of a Wasm run that ends: the exchanges, replayed or resumed |
 | `src/jsontext.almd` | JSON written as the records always were: keys sorted, serde_json's escapes |
-| `native/engine.rs` | a run that serves, and a Linux image's run, applied to wasmtime; the guest's view of the host, built from the request |
+| `native/engine.rs` | a Linux image's run, applied to wasmtime, and the runs of the tools it calls; the guest's view of the host, built from the request |
 | `native/engine/outbound.rs` | outbound `wasi:http` of a run the native engine applies: destinations, secrets, requests authenticated as the host, the audit record |
 | `native/engine/resolve.rs` | the checks of `src/reach.almd` for a run the native engine applies, and the connection made to a checked address |
 | `native/engine/auth.rs` | for a run the native engine applies: starts nautra once more to say how a request is authenticated, and asks it over a pipe |
 | `native/engine/journal.rs` | `--record` of a Linux image's run: the exchanges, replayed or resumed |
 | `native/engine/native.rs` | starts nautra once more for a native tool or check and collects its output |
 | `native/engine/tools.rs` | the MCP endpoint at `tools.nautra` of a run the native engine applies; a tool call is a captured run |
-| `native/engine/invoke.rs` | `[invoke]` with a core module or a command component: the guest compiled and linked once at start, a fresh instance from wasmtime's pooling allocator for each request; the threads for runs with no deadline |
-| `native/engine/serve.rs` | an HTTP component served on a published address (`-p`); a composition's tools served as MCP (`[mcp]`); a workload run once per request (`[invoke]`) |
+| `src/serve.almd` | what is served on an address, on Almide's `http.serve_keep_alive` (ADR-0006 steps 4 and 5): `[invoke]`, its guest prepared once with `wasmhost.prepare` and a fresh instance of it for each request; an HTTP component (`-p`), prepared once with `wasmhost.prepare_handler` and handed each request; a composition's tools as MCP at `/mcp` (`[mcp]`). Who may call, the token, CGI's variables and reply, every answer's words |
 | `native/engine/init.rs` | nautra as process 1 (a virtual machine's kernel starts it): waits for children, passes signals on, mounts what is missing, brings up the network, powers off at the end |
 | `examples/` | guest programs in Almide, built to `target/wasm`: what the integration suite runs |
 | `examples/go/`, `examples/rust/` | examples in those languages, one directory each with a README and a Nautrafile, built by `scripts/build-examples.sh go rust` to `target/wasm/<language>`; `scripts/integration.py` holds each to what its README shows. `examples/rust/sqlite` and `examples/rust/duckdb` compile C and C++ (`wasi-sdk = true` in their `Cargo.toml`): they are built only when `WASI_SDK_PATH` names a wasi-sdk, and their checks are skipped when they were not built |
@@ -183,7 +183,7 @@ about twice as slowly. CI builds the same way.
   saying who may call: a token, or `open = true`. With neither, they are for
   callers on this machine, and a request a web page of another site had a
   browser send, or one to another name for this machine, is refused
-  (`from_elsewhere` in `native/engine/serve.rs`).
+  (`from_elsewhere` in `src/serve.almd`).
 - An exchange a record shows as begun and not ended is never repeated.
 - A secret's real value exists only in the host process: the guest holds a
   placeholder, and no record, log or run file holds the value.

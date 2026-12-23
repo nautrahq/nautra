@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: Apache-2.0
+// What nautra serves on an address of this machine (ADR-0006 steps 4 and 5),
+// on Almide's own server (`http.serve_keep_alive`) and, for `-p`, on
+// wasmhost's (`wasmhost.serve_handler`):
+//
+// - `[invoke]`: a workload that ends, run once for each request. The guest
+//   is compiled and linked once, when the service starts, and each request
+//   is a fresh instance of it from wasmhost's pool, with the request's own
+//   view of the host (src/host.almd). What a request is told as CGI and what
+//   a CGI answer means are decided here.
+// - `-p`: a wasi:http component, compiled and linked once and served by
+//   wasmhost, which reads each request and hands it to the component; each
+//   question of its network, and each request it gives no response to, is
+//   answered here, on one thread; what it reaches is decided as for a run
+//   (src/host.almd).
+// - `[mcp]`: a composition's tools, answered as MCP at `/mcp`; each call is
+//   a run of the tool (src/host.almd).
+//
+// Who may call and every answer's words are decided here.
+//
+// An `[invoke]` request is run the way every other run is
+// (`host.run_captured_bytes`) when the service could not prepare its guest
+// (a guest the pool cannot hold, or one that cannot be run at all, which the
+// request is then told), when the guest's file changed since the service
+// started, and when every instance of the pool is in use. A Linux image's
+// run, and a run whose tools or checks include one, is still the native
+// engine's (`host.native_only`).
+
+import fs
+import html
+import http
+import io
+import json
+import kv
+import net
+import wasmhost
+import self.host
+import self.jsontext
+
+// The most a request's body may hold, and the most kept of what a run writes.
+let MAX_BYTES = 1048576
+
+// How long a connection is kept for its caller's next request.
+let KEEP_ALIVE_MS = 60000
+
+// Connections taken at once; more wait to be accepted.
+let MAX_IN_FLIGHT = 1024
+
+// What the handler reads, which it cannot be handed (it reads no local of
+// the function that serves, E095): the service, and the request each run is
+// made from (for a component, each request's grants; for tools, theirs).
+// Each worker reads them once, when it builds its handler. A request holds
+// the run's secrets; the store is this process's own memory and nothing
+// else's.
+let SERVICE = kv.store_with_limits("nautra-invoke", { ...kv.limits(), max_value_bytes: 268435456, max_bytes: 536870912 })
+
+// The name the prepared guest is found by, on any thread of this process.
+let GUEST = "invoke"
+
+// What a service serves: `[invoke]`'s workload, a component (`-p`), or a
+// composition's tools (`[mcp]`).
+let INVOKE = "invoke"
+let COMPONENT = "component"
+let TOOLS = "tools"
+
+// A service as the handler reads it for each request.
+type Door = {
+  // INVOKE, COMPONENT or TOOLS, and the address it is served on.
+  kind: String,
+  listen: String,
+  // Who may call: whoever presents this bearer token ("" for none), and,
+  // with `here_only`, only a caller on this machine.
+  token: String,
+  here_only: Bool,
+  // Requests and answers are CGI's.
+  cgi: Bool,
+  // The run is the native engine's.
+  native: Bool,
+  // A guest was prepared, and the file it was read from, as it was then.
+  prepared: Bool,
+  path: String,
+  stamp: String,
+  // What host.invoke_closed needs to know.
+  open: Bool,
+  timeout_ms: Int,
+  fuel: Int,
+}
+
+local fn door_value(d: Door) -> Value = value.object([
+  ("kind", value.string(d.kind)),
+  ("listen", value.string(d.listen)),
+  ("token", value.string(d.token)),
+  ("here_only", value.bool(d.here_only)),
+  ("cgi", value.bool(d.cgi)),
+  ("native", value.bool(d.native)),
+  ("prepared", value.bool(d.prepared)),
+  ("path", value.string(d.path)),
+  ("stamp", value.string(d.stamp)),
+  ("open", value.bool(d.open)),
+  ("timeout_ms", value.int(d.timeout_ms)),
+  ("fuel", value.int(d.fuel)),
+])
+
+local fn door_of(v: Value) -> Door = Door {
+  kind: value.get_string(v, "kind") ?? INVOKE,
+  listen: value.get_string(v, "listen") ?? "",
+  token: value.get_string(v, "token") ?? "",
+  here_only: value.get_bool(v, "here_only") ?? true,
+  cgi: value.get_bool(v, "cgi") ?? false,
+  native: value.get_bool(v, "native") ?? false,
+  prepared: value.get_bool(v, "prepared") ?? false,
+  path: value.get_string(v, "path") ?? "",
+  stamp: value.get_string(v, "stamp") ?? "",
+  open: value.get_bool(v, "open") ?? true,
+  timeout_ms: value.get_int(v, "timeout_ms") ?? 0,
+  fuel: value.get_int(v, "fuel") ?? 0,
+}
+
+// What says the file on disk is still the one that was compiled: a run
+// reads its guest anew each time, so a request after the file changed runs
+// the new one. "" when the file cannot be read.
+local effect fn stamp_of(path: String) -> String = match fs.stat(path) {
+  ok(s) => "${s.device}:${s.inode}:${s.size}:${s.modified_ns}:${s.changed_ns}",
+  err(_) => "",
+}
+
+// The address and port of `listen` (`ADDRESS:PORT`, an IPv6 address in
+// brackets), as the server binds them.
+local fn bound(listen: String) -> (String, Int)! = {
+  let (address, port) = if string.starts_with(listen, "[") then {
+    let (inner, after) = string.split_once(string.drop(listen, 1), "]") ?? ("", "")
+    (inner, string.strip_prefix(after, ":") ?? "")
+  } else match string.last_index_of(listen, ":") {
+    some(at) => (string.take(listen, at), string.drop(listen, at + 1)),
+    none => ("", ""),
+  }
+  let number = int.parse(port) ?? -1
+  guard result.is_ok(net.parse_ip(address)) and number >= 0 and number <= 65535 else err("'${listen}' is not an address to listen on")
+  (address, number)
+}
+
+// Whether the address can be listened on, asked before the service says that
+// it is published: the server's own refusal ends the program with exit code
+// 1 and no word of nautra's. The address is let go again at once.
+local effect fn can_listen(address: String, port: Int, listen: String) -> Unit = {
+  let listener = net.tcp_listen(address, port) |> result.map_err((e) => "cannot listen on ${listen}: ${e}")!
+  io.close(listener)!
+}
+
+// How `[invoke]` and `[mcp]` are served on Almide's server. The handler is
+// called with a request's head and reads the body itself (`http.receive`)
+// once the caller has been let in, so a caller without the token is
+// answered before its body takes a place for longer. A stop (SIGINT,
+// SIGTERM) waits for no request in flight.
+local fn served_limits(address: String) -> ServeLimits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, max_body_bytes: MAX_BYTES, host: address, handler_reads_body: true, stop_timeout_ms: 0 }
+
+/// Serves `request`'s `[invoke]` until interrupted: each request one run of
+/// the workload. Returns the exit code and what went wrong, "" when the
+/// service stopped cleanly.
+effect fn publish(request: Value) -> (Int, String) = {
+  let listen = value.get_string(request, "listen") ?? ""
+  match bound(listen) {
+    err(why) => (host.EXIT_REFUSED, why),
+    ok((address, port)) => {
+      // The run each request makes: the request without what is about the
+      // service.
+      let each = match value.as_object(request) {
+        ok(pairs) => value.object((pairs |> list.filter(((key, _)) => not list.contains(["invoke", "token", "here_only", "cgi", "listen"], key))) + [("listen", value.string(""))]),
+        err(_) => request,
+      }
+      let native = host.native_only(each)
+      let free: Result[Unit, String] = can_listen(address, port, listen)
+      let made: Result[host.Service, String] = if result.is_err(free) then err(result.to_err_option(free) ?? "") else if native then ok(host.Service { guest: none, open: true, timeout_ms: 0, fuel: 0 }) else host.service(each)
+      match made {
+        err(why) => (host.EXIT_REFUSED, why),
+        ok(s) => {
+          match s.guest {
+            some(g) => wasmhost.name_guest(g, GUEST)!,
+            none => (),
+          }
+          let path = value.get_string(each, "path") ?? ""
+          let cgi = value.get_bool(request, "cgi") ?? false
+          let d = Door {
+            kind: INVOKE,
+            listen: listen,
+            token: value.get_string(request, "token") ?? "",
+            here_only: value.get_bool(request, "here_only") ?? false,
+            cgi: cgi,
+            native: native,
+            prepared: s.guest != none,
+            path: path,
+            stamp: stamp_of(path)!,
+            open: s.open,
+            timeout_ms: s.timeout_ms,
+            fuel: s.fuel,
+          }
+          kv.set(SERVICE, "door", json.stringify(door_value(d)))!
+          kv.set(SERVICE, "request", json.stringify(each))!
+          let says = if cgi then "each request runs the workload, as CGI:" else "each POST runs the workload:"
+          eprintln("nautra: ${says} http://${listen}/invocations")
+          // A request is held for as long as its run may take, and a run
+          // with no deadline may take as long as it likes.
+          let limits = { ...served_limits(address), request_timeout_ms: if s.timeout_ms > 0 then s.timeout_ms + 60000 else 9223372036854775807 }
+          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
+          (0, "")
+        },
+      }
+    },
+  }
+}
+
+// A service with nothing prepared but what its door says.
+local fn plain_door(kind: String, listen: String, request: Value) -> Door = Door {
+  kind: kind,
+  listen: listen,
+  token: value.get_string(request, "token") ?? "",
+  here_only: value.get_bool(request, "here_only") ?? false,
+  cgi: false,
+  native: false,
+  prepared: false,
+  path: value.get_string(request, "path") ?? "",
+  stamp: "",
+  open: true,
+  timeout_ms: int.max(value.get_int(request, "timeout_ms") ?? 0, 0),
+  fuel: int.max(value.get_int(request, "fuel") ?? 0, 0),
+}
+
+/// Serves the wasi:http component of `request` (`-p`) until interrupted:
+/// each request handed to it by wasmhost's own server, what it reaches
+/// decided by the request's grants. Returns the exit code and what went
+/// wrong, "" when the service stopped cleanly.
+effect fn publish_component(request: Value) -> (Int, String) = {
+  let listen = value.get_string(request, "listen") ?? ""
+  match bound(listen) {
+    err(why) => (host.EXIT_REFUSED, why),
+    ok((address, port)) => {
+      let free: Result[Unit, String] = can_listen(address, port, listen)
+      let made: Result[wasmhost.Handler, String] = if result.is_err(free) then err(result.to_err_option(free) ?? "") else host.handler_of(request)
+      let open = not host.is_closed(request)
+      // The policy is read here once, and what it refuses of a granted
+      // name's addresses written in the audit. A grant that cannot be read
+      // stops the service from starting. A closed service has none.
+      let ruled: Result[host.ServedPolicy?, String] = if result.is_err(made) or not open then ok(none) else match host.served_policy(request, true) {
+        ok(p) => ok(some(p)),
+        err(why) => err(why),
+      }
+      let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: open }
+      let rule = { ...wasmhost.ServeRule {}, set: [("x-content-type-options", "nosniff")], stop_on_signal: true }
+      let served: Result[wasmhost.HandlerServer, String] = match (made, ruled) {
+        (err(why), _) => err(why),
+        (_, err(why)) => err(why),
+        (ok(h), ok(none)) => wasmhost.serve_handler(h, address, port, rule) |> result.map_err((e) => "cannot listen on ${listen}: ${e}"),
+        (ok(h), ok(some(p))) => wasmhost.serve_handler(h, address, port, { ...rule, sockets: host.served_sockets(p), lookups: host.served_lookups(p) }) |> result.map_err((e) => "cannot listen on ${listen}: ${e}"),
+      }
+      match served {
+        err(why) => (host.EXIT_REFUSED, why),
+        ok(server) => {
+          eprintln("nautra: serving on http://${listen}")
+          answer_served(server, result.to_option(ruled) ?? none, d)!
+          (0, "")
+        },
+      }
+    },
+  }
+}
+
+// What a served component's requests ask of this program, answered on this
+// thread, one after another, until the server stops (SIGINT or SIGTERM):
+// each question of its network, by the service's policy; and each request
+// the component gave no response to, which its caller is told only failed,
+// and this process's stderr why.
+local effect fn answer_served(server: wasmhost.HandlerServer, policy: host.ServedPolicy?, d: Door) -> Unit = {
+  var st = host.served_state()
+  var going = true
+  while going {
+    match wasmhost.next_served(server)! {
+      ServedAsks(q, asked) => {
+        let answer = match policy {
+          some(p) => {
+            let (a, moved) = host.served_answer(p, st, asked)!
+            st = moved
+            a
+          },
+          none => host.closed_answer(asked),
+        }
+        wasmhost.answer_served_question(q, answer)!
+      },
+      Unanswered(r, run) => {
+        eprintln("nautra: a request failed: ${host.ended_without(run, d.timeout_ms, d.fuel)}")
+        wasmhost.answer_served(r, wasmhost.GuestResponse { status: 500, headers: [], body: bytes.new() })!
+      },
+      Arrived(r, _) => wasmhost.pass_served(r)!,
+      ServerStopped => { going = false },
+    }
+  }
+}
+
+/// Serves the tools of `request` as MCP (`[mcp]`) until interrupted: each
+/// call is a run of the tool, under its own grants. Returns the exit code and
+/// what went wrong, "" when the service stopped cleanly.
+effect fn publish_tools(request: Value) -> (Int, String) = {
+  let listen = value.get_string(request, "listen") ?? ""
+  match bound(listen) {
+    err(why) => (host.EXIT_REFUSED, why),
+    ok((address, port)) => {
+      let ready: Result[Unit, String] = host.publishes(request)
+      let made: Result[Unit, String] = if result.is_err(ready) then ready else can_listen(address, port, listen)
+      match made {
+        err(why) => (host.EXIT_REFUSED, why),
+        ok(_) => {
+          let d = plain_door(TOOLS, listen, request)
+          kv.set(SERVICE, "door", json.stringify(door_value(d)))!
+          kv.set(SERVICE, "request", json.stringify(request))!
+          eprintln("nautra: tools published at http://${listen}/mcp")
+          // A call runs a tool, which may take as long as it likes.
+          let limits = { ...served_limits(address), request_timeout_ms: 9223372036854775807 }
+          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
+          (0, "")
+        },
+      }
+    },
+  }
+}
+
+// ── Who may call ─────────────────────────────────────────────────────────
+
+// Whether a request presents the token, compared without stopping at the
+// first byte that differs.
+local fn presents(req: HttpRequest, token: String) -> Bool = {
+  let given = string.strip_prefix(http.header(req, "authorization") ?? "", "Bearer ") ?? ""
+  string.is_equal_constant_time(given, token)
+}
+
+// Whether an authority (`host` or `host:port`) is this machine, by its
+// loopback name or a loopback address.
+local fn names_this_machine(authority: String) -> Bool = {
+  let name = if string.starts_with(authority, "[") then match string.split_once(string.drop(authority, 1), "]") {
+    some((inner, _)) => inner,
+    none => "",
+  } else match string.last_index_of(authority, ":") {
+    some(at) => string.take(authority, at),
+    none => authority,
+  }
+  string.to_lower(name) == "localhost" or (match net.parse_ip(name) {
+    ok(ip) => net.is_loopback(net.canonical(ip)),
+    err(_) => false,
+  })
+}
+
+// Why a request to an address that is for this machine's own callers is not
+// one of theirs, when it is not. A page of any site can make a browser send
+// a request here, and the browser says so in `Origin` and `Sec-Fetch-Site`.
+// A name of somebody else's can be pointed at this machine, and a request
+// sent to it carries that name in `Host`. A caller on this machine that is
+// not a browser sends none of these, or this machine's own name.
+local fn from_elsewhere(req: HttpRequest) -> String? = {
+  let another_site = "this address is for callers on this machine, and the request comes from a page of another site: name a token in the file for it to be called from elsewhere"
+  let origin_elsewhere = match http.header(req, "origin") {
+    some(origin) => match string.split_once(origin, "://") {
+      some((_, authority)) => not names_this_machine(authority),
+      none => true,
+    },
+    none => false,
+  }
+  if origin_elsewhere or http.header(req, "sec-fetch-site") == some("cross-site") then some(another_site)
+  else match http.header(req, "host") {
+    some(named) if not names_this_machine(named) => some("this address is for callers on this machine, and the request names another host: call it as 127.0.0.1 or localhost, or name a token in the file"),
+    _ => none,
+  }
+}
+
+local fn said(status: Int, text: String) -> HttpResponse = http.response(status, "${text}\n")
+
+// ── One request ──────────────────────────────────────────────────────────
+
+// The path of a request's target, and its query ("" for none).
+local fn target_of(req: HttpRequest) -> (String, String) = string.split_once(http.path(req), "?") ?? (http.path(req), "")
+
+/// The handler a worker serves. The served expression is evaluated once on
+/// each worker, so the door, the request each run is made from and the
+/// prepared guest are read here, for the worker, and not for each request.
+/// They do not change while the service runs; the guest's file is still
+/// looked at for each request (`run`), so a file that changed is run anew.
+effect fn served() -> HttpHandler = {
+  let d = door_of(json.parse(kv.get(SERVICE, "door")! ?? "")!)
+  let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
+  if d.kind == TOOLS then (req) => answer_tools(d, each, req)
+  else {
+    let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
+    (req) => answer(d, each, guest, req)
+  }
+}
+
+// ── Published tools (`[mcp]`) ───────────────────────────────────────────
+
+/// One request to the published tools: who may call is checked, and an MCP
+/// request at `/mcp` is answered.
+effect fn answer_tools(d: Door, each: Value, req: HttpRequest) -> HttpResponse = {
+  let (path, _) = target_of(req)
+  // Whether this process is up, for whatever started it. It says nothing
+  // about the tools and runs nothing, so it asks no token.
+  guard not (http.method(req) == "GET" and path == "/ping") else http.json(200, "{\"status\":\"Healthy\"}")
+  let elsewhere = if d.here_only then from_elsewhere(req) else none
+  guard elsewhere == none else said(403, elsewhere ?? "")
+  guard path == "/mcp" or path == "/" else said(404, "the tools are at /mcp")
+  guard http.method(req) == "POST" else http.with_headers(405, "requests are POSTed here\n", [("Allow", "POST")])
+  guard d.token == "" or presents(req, d.token) else http.with_headers(401, "a bearer token is required\n", [("WWW-Authenticate", "Bearer")])
+  let whole = http.receive(req)!
+  match host.answer_published(each, http.body_bytes(whole)) {
+    ok((status, text)) => http.json(status, text),
+    err(why) => http.json(500, jsontext.text(value.object([("error", value.string(why))]))),
+  }
+}
+
+/// One request: who may call is checked, then the workload is run once with
+/// the request's body on its stdin, and what it wrote is the answer.
+effect fn answer(d: Door, each: Value, guest: wasmhost.Guest?, req: HttpRequest) -> HttpResponse = {
+  let (path, query) = target_of(req)
+  // Whether this process is up, for whatever started it. It says nothing
+  // about the workload and runs nothing, so it asks no token.
+  guard not (http.method(req) == "GET" and path == "/ping") else http.json(200, "{\"status\":\"Healthy\"}")
+  let elsewhere = if d.here_only then from_elsewhere(req) else none
+  guard elsewhere == none else said(403, elsewhere ?? "")
+  guard http.method(req) == "POST" or d.cgi else http.with_headers(405, "requests are POSTed here\n", [("Allow", "POST")])
+  guard d.token == "" or presents(req, d.token) else http.with_headers(401, "a bearer token is required\n", [("WWW-Authenticate", "Bearer")])
+  let whole = http.receive(req)!
+  let body = http.body_bytes(whole)
+  let env = if d.cgi then cgi_variables(whole, path, query, bytes.len(body)) else []
+  let outcome = run(d, each, guest, body, env)!
+  if outcome.exit_code == 0 and d.cgi then cgi_reply(bytes.from_string(outcome.stdout))
+  else if outcome.exit_code == 0 then {
+    // What the workload wrote is the answer, as it is. It is called JSON
+    // when it is.
+    if result.is_ok(json.parse(outcome.stdout)) then http.json(200, outcome.stdout) else http.response(200, outcome.stdout)
+  } else http.json(500, jsontext.text(value.object([("error", value.string(host.said(outcome))), ("exit_code", value.int(outcome.exit_code))])))
+}
+
+// The request each run is made from, with `env` added to the environment
+// it grants.
+local fn with_env(each: Value, env: List[(String, String)]) -> Value = {
+  if list.is_empty(env) then each
+  else {
+    let all = (value.get_array(each, "env") ?? []) + (env |> list.map(((name, v)) => value.array([value.string(name), value.string(v)])))
+    value.merge(each, value.object([("env", value.array(all))]))
+  }
+}
+
+// One run of the workload, given `body` on its stdin and `env` besides what
+// its request grants.
+local effect fn run(d: Door, each: Value, guest: wasmhost.Guest?, body: Bytes, env: List[(String, String)]) -> host.Captured = {
+  let prepared = if guest != none and stamp_of(d.path)! == d.stamp then guest else none
+  let tried: host.Captured? = match prepared {
+    none => none,
+    some(g) => {
+      let p = host.Prepared { guest: g, env: env }
+      if d.open then host.invoke(each, body, p)! else host.invoke_closed(host.Service { guest: some(g), open: false, timeout_ms: d.timeout_ms, fuel: d.fuel }, body, p)!
+    },
+  }
+  match tried {
+    some(c) => c,
+    // A run of the native engine's (d.native) is captured there.
+    none => host.run_captured_bytes(with_env(each, env), body)!,
+  }
+}
+
+// ── CGI (RFC 3875) ───────────────────────────────────────────────────────
+
+// A header value as a header holds one: visible ASCII, spaces and tabs.
+local fn is_header_text(text: String) -> Bool =
+  list.all(bytes.to_list(bytes.from_string(text)), (b) => b == 9 or (b >= 32 and b < 127))
+
+// What a request says about itself, as CGI names it: the method, the path,
+// the query, the body's type and length, and every other header as `HTTP_`
+// and its name. The `Authorization` header is not passed on (RFC 3875,
+// 4.1.18): it may carry the service's own token, which is not the guest's
+// to see.
+local fn cgi_variables(req: HttpRequest, path: String, query: String, length: Int) -> List[(String, String)] = {
+  let fixed = [
+    ("GATEWAY_INTERFACE", "CGI/1.1"),
+    ("REQUEST_METHOD", http.method(req)),
+    ("PATH_INFO", path),
+    ("QUERY_STRING", query),
+    ("SERVER_PROTOCOL", "HTTP/1.1"),
+  ] + (if length > 0 then [("CONTENT_LENGTH", int.to_string(length))] else [])
+  var headers: List[(String, String)] = []
+  for (name, written) in http.headers(req) {
+    let lower = string.to_lower(name)
+    if is_header_text(written) and not list.contains(["content-length", "authorization", "proxy-authorization"], lower) then {
+      let named = if lower == "content-type" then "CONTENT_TYPE" else "HTTP_${string.replace(string.to_upper(lower), "-", "_")}"
+      // A header given more than once is one variable, its values joined.
+      headers = match list.find_index(headers, ((seen, _)) => seen == named) {
+        some(at) => list.take(headers, at) + [(named, "${(list.get(headers, at) ?? ("", "")).1}, ${written}")] + list.drop(headers, at + 1),
+        none => headers + [(named, written)],
+      }
+    }
+  }
+  fixed + headers
+}
+
+// A header name as RFC 9110 has one: a token.
+local fn is_token(name: String) -> Bool =
+  name != "" and list.all(bytes.to_list(bytes.from_string(name)), (b) => (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or list.contains([33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126], b))
+
+// Headers that belong to the connection, which the server sets.
+let CONNECTION_HEADERS = ["connection", "keep-alive", "transfer-encoding", "content-length", "upgrade", "te", "trailer", "proxy-connection"]
+
+local fn not_cgi(why: String) -> HttpResponse =
+  http.json(502, jsontext.text(value.object([("error", value.string("the workload's answer is not CGI: ${why}"))])))
+
+// Where an answer's header block ends and its body starts: at the first
+// empty line, written as CRLF CRLF or as LF LF.
+local fn head_end(out: Bytes) -> (Int, Int)? = match (bytes.index_of(out, bytes.from_string("\r\n\r\n")), bytes.index_of(out, bytes.from_string("\n\n"))) {
+  (some(a), some(b)) => if a <= b then some((a, a + 4)) else some((b, b + 2)),
+  (some(a), none) => some((a, a + 4)),
+  (none, some(b)) => some((b, b + 2)),
+  (none, none) => none,
+}
+
+// The answer of a CGI run: header lines up to the first empty line, then
+// the body. `Status: 404 Not Found` sets the status; `Location` without a
+// status is a 302; every other header is sent as it is, except those that
+// belong to the connection, which the server sets. An answer with no header
+// block, or with a line in it that is not a header, is the workload's
+// mistake, and the caller gets a 502 that says so.
+local fn cgi_reply(out: Bytes) -> HttpResponse = match head_end(out) {
+  none => not_cgi("it has no header block ending in an empty line"),
+  some((ends, starts)) => match bytes.to_string(bytes.slice(out, 0, ends)) {
+    err(_) => not_cgi("its header block is not text"),
+    ok(head) => {
+      let body = bytes.slice(out, starts, bytes.len(out))
+      var status: Int? = none
+      var headers: List[(String, String)] = []
+      var kind: String? = none
+      var wrong: String? = none
+      for raw in string.lines(head) {
+        let line = string.trim_end(raw)
+        if wrong == none and line != "" then match string.split_once(line, ":") {
+          none => { wrong = some("'${line}' is not a header") },
+          some((given, rest)) => {
+            let name = string.to_lower(string.trim(given))
+            let written = string.trim(rest)
+            if name == "status" and string.trim(given) == given then {
+              let code = int.parse(list.first(string.split(written, " ")) ?? "") ?? 0
+              if code >= 200 and code <= 599 then { status = some(code) } else { wrong = some("'${line}' is not a status") }
+            } else if not is_token(name) or not is_header_text(written) then { wrong = some("'${line}' is not a header") }
+            else if name == "content-type" then { kind = some(written) }
+            else if not list.contains(CONNECTION_HEADERS, name) then { headers = headers + [(name, written)] }
+          },
+        }
+      }
+      match wrong {
+        some(why) => not_cgi(why),
+        none => {
+          let located = list.any(headers, ((name, _)) => name == "location")
+          let code = status ?? (if located then 302 else 200)
+          typed(code, kind, body, headers)
+        },
+      }
+    },
+  }
+}
+
+// A CGI answer's body sent as the type its `Content-Type` names. A
+// response's type is its body's (Almide's http, ADR-0032): a type is one of
+// those a body may state, and any other is sent as bytes, which no browser
+// runs or renders. With no type, a body is text.
+local fn typed(code: Int, kind: String?, body: Bytes, headers: List[(String, String)]) -> HttpResponse = {
+  match string.to_lower(string.replace(kind ?? "text/plain; charset=utf-8", " ", "")) {
+    "text/plain;charset=utf-8" => http.with_headers(code, bytes.to_string_lossy(body), headers),
+    "text/plain" => http.with_headers(code, http.typed("text/plain", body), headers),
+    "text/html" => http.with_headers(code, html.raw(bytes.to_string_lossy(body)), headers),
+    "text/html;charset=utf-8" => http.with_headers(code, html.raw(bytes.to_string_lossy(body)), headers),
+    "application/json" => http.with_headers(code, http.typed("application/json", body), headers),
+    "application/json;charset=utf-8" => http.with_headers(code, http.typed("application/json; charset=utf-8", body), headers),
+    "text/csv" => http.with_headers(code, http.typed("text/csv", body), headers),
+    "text/csv;charset=utf-8" => http.with_headers(code, http.typed("text/csv; charset=utf-8", body), headers),
+    "text/css" => http.with_headers(code, http.typed("text/css", body), headers),
+    "text/css;charset=utf-8" => http.with_headers(code, http.typed("text/css; charset=utf-8", body), headers),
+    "text/markdown" => http.with_headers(code, http.typed("text/markdown", body), headers),
+    "text/markdown;charset=utf-8" => http.with_headers(code, http.typed("text/markdown; charset=utf-8", body), headers),
+    "text/tab-separated-values" => http.with_headers(code, http.typed("text/tab-separated-values", body), headers),
+    "application/zip" => http.with_headers(code, http.typed("application/zip", body), headers),
+    "application/gzip" => http.with_headers(code, http.typed("application/gzip", body), headers),
+    "image/png" => http.with_headers(code, http.typed("image/png", body), headers),
+    "image/jpeg" => http.with_headers(code, http.typed("image/jpeg", body), headers),
+    "image/gif" => http.with_headers(code, http.typed("image/gif", body), headers),
+    "image/webp" => http.with_headers(code, http.typed("image/webp", body), headers),
+    "image/avif" => http.with_headers(code, http.typed("image/avif", body), headers),
+    "audio/mpeg" => http.with_headers(code, http.typed("audio/mpeg", body), headers),
+    "audio/ogg" => http.with_headers(code, http.typed("audio/ogg", body), headers),
+    "audio/wav" => http.with_headers(code, http.typed("audio/wav", body), headers),
+    "video/mp4" => http.with_headers(code, http.typed("video/mp4", body), headers),
+    "video/webm" => http.with_headers(code, http.typed("video/webm", body), headers),
+    "font/woff" => http.with_headers(code, http.typed("font/woff", body), headers),
+    "font/woff2" => http.with_headers(code, http.typed("font/woff2", body), headers),
+    _ => http.with_headers(code, body, headers),
+  }
+}
+
+test "this machine is named by its loopback name or a loopback address" {
+  assert_eq(names_this_machine("127.0.0.1:8080"), true)
+  assert_eq(names_this_machine("[::1]:8080"), true)
+  assert_eq(names_this_machine("LOCALHOST"), true)
+  assert_eq(names_this_machine("example.com:80"), false)
+  assert_eq(names_this_machine("[::ffff:127.0.0.1]"), true)
+}
+
+test "an address to listen on is an IP address and a port" {
+  assert_eq(bound("127.0.0.1:8080"), ok(("127.0.0.1", 8080)))
+  assert_eq(bound("[::1]:9"), ok(("::1", 9)))
+  assert(result.is_err(bound("localhost:8080")))
+}
+
+test "a CGI answer's header block" {
+  assert_eq(head_end(bytes.from_string("a: b\n\nbody")), some((4, 6)))
+  assert_eq(head_end(bytes.from_string("a: b\r\n\r\nx\n\n")), some((4, 8)))
+  assert_eq(head_end(bytes.from_string("no block")), none)
+  assert(is_token("x-method"))
+  assert(not is_token("x method"))
+}
+
+test "a door read back from the store is the door written" {
+  let d = Door { kind: COMPONENT, listen: "[::1]:8080", token: "t", here_only: true, cgi: false, native: false, prepared: true, path: "/w/a.wasm", stamp: "1:2:3:4:5", open: false, timeout_ms: 2000, fuel: 7 }
+  assert_eq(door_of(json.parse(json.stringify(door_value(d))) ?? value.null()), d)
+}
+
+test "a CGI run's variables are added after what its request grants" {
+  let each = value.object([("path", value.string("/w/a.wasm")), ("env", value.array([value.array([value.string("A"), value.string("1")])]))])
+  assert_eq(with_env(each, []), each)
+  let added = with_env(each, [("REQUEST_METHOD", "GET")])
+  assert_eq(value.get_array(added, "env") ?? [], [value.array([value.string("A"), value.string("1")]), value.array([value.string("REQUEST_METHOD"), value.string("GET")])])
+  assert_eq(value.get_string(added, "path"), some("/w/a.wasm"))
+}
