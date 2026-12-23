@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// What nautra serves on an address of this machine, on Almide's own server
-// (`http.serve_keep_alive`, ADR-0006 steps 4 and 5):
+// What nautra serves on an address of this machine (ADR-0006 steps 4 and 5),
+// on Almide's own server (`http.serve_keep_alive`) and, for `-p`, on
+// wasmhost's (`wasmhost.serve_handler`):
 //
 // - `[invoke]`: a workload that ends, run once for each request. The guest
 //   is compiled and linked once, when the service starts, and each request
 //   is a fresh instance of it from wasmhost's pool, with the request's own
 //   view of the host (src/host.almd). What a request is told as CGI and what
 //   a CGI answer means are decided here.
-// - `-p`: a wasi:http component, compiled and linked once and handed each
-//   request (`wasmhost.handle_stepped`); what it reaches is decided as for a
-//   run (src/host.almd).
+// - `-p`: a wasi:http component, compiled and linked once and served by
+//   wasmhost, which reads each request and hands it to the component; each
+//   question of its network, and each request it gives no response to, is
+//   answered here, on one thread; what it reaches is decided as for a run
+//   (src/host.almd).
 // - `[mcp]`: a composition's tools, answered as MCP at `/mcp`; each call is
 //   a run of the tool (src/host.almd).
 //
@@ -37,11 +40,6 @@ import self.jsontext
 // The most a request's body may hold, and the most kept of what a run writes.
 let MAX_BYTES = 1048576
 
-// The most the body of a request to a served component may hold. Almide's
-// server reads a body whole before the handler is called, and wasmhost hands
-// it to the component whole (the native server streamed it, with no limit).
-let MAX_SERVED_BODY = 67108864
-
 // How long a connection is kept for its caller's next request.
 let KEEP_ALIVE_MS = 60000
 
@@ -56,10 +54,8 @@ let MAX_IN_FLIGHT = 1024
 // else's.
 let SERVICE = kv.store_with_limits("nautra-invoke", { ...kv.limits(), max_value_bytes: 268435456, max_bytes: 536870912 })
 
-// The name the prepared guest or the component's handler is found by, on
-// any thread of this process.
+// The name the prepared guest is found by, on any thread of this process.
 let GUEST = "invoke"
-let HANDLER = "served"
 
 // What a service serves: `[invoke]`'s workload, a component (`-p`), or a
 // composition's tools (`[mcp]`).
@@ -223,9 +219,9 @@ local fn plain_door(kind: String, listen: String, request: Value) -> Door = Door
 }
 
 /// Serves the wasi:http component of `request` (`-p`) until interrupted:
-/// each request handed to it, what it reaches decided by the request's
-/// grants. Returns the exit code and what went wrong, "" when the service
-/// stopped cleanly.
+/// each request handed to it by wasmhost's own server, what it reaches
+/// decided by the request's grants. Returns the exit code and what went
+/// wrong, "" when the service stopped cleanly.
 effect fn publish_component(request: Value) -> (Int, String) = {
   let listen = value.get_string(request, "listen") ?? ""
   match bound(listen) {
@@ -235,34 +231,60 @@ effect fn publish_component(request: Value) -> (Int, String) = {
       let made: Result[wasmhost.Handler, String] = if result.is_err(free) then err(result.to_err_option(free) ?? "") else host.handler_of(request)
       let open = not host.is_closed(request)
       // The policy is read here once, and what it refuses of a granted
-      // name's addresses written in the audit; each worker reads it again
-      // for itself (`served`). A grant that cannot be read stops the
-      // service from starting.
-      let ruled: Result[Unit, String] = if result.is_err(made) or not open then ok(()) else match host.served_policy(request, true) {
-        ok(_) => ok(()),
+      // name's addresses written in the audit. A grant that cannot be read
+      // stops the service from starting. A closed service has none.
+      let ruled: Result[host.ServedPolicy?, String] = if result.is_err(made) or not open then ok(none) else match host.served_policy(request, true) {
+        ok(p) => ok(some(p)),
         err(why) => err(why),
       }
-      let started: Result[wasmhost.Handler, String] = if result.is_err(ruled) then err(result.to_err_option(ruled) ?? "") else made
-      match started {
+      let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: open }
+      let rule = { ...wasmhost.ServeRule {}, set: [("x-content-type-options", "nosniff")], stop_on_signal: true }
+      let served: Result[wasmhost.HandlerServer, String] = match (made, ruled) {
+        (err(why), _) => err(why),
+        (_, err(why)) => err(why),
+        (ok(h), ok(none)) => wasmhost.serve_handler(h, address, port, rule) |> result.map_err((e) => "cannot listen on ${listen}: ${e}"),
+        (ok(h), ok(some(p))) => wasmhost.serve_handler(h, address, port, { ...rule, sockets: host.served_sockets(p), lookups: host.served_lookups(p) }) |> result.map_err((e) => "cannot listen on ${listen}: ${e}"),
+      }
+      match served {
         err(why) => (host.EXIT_REFUSED, why),
-        ok(h) => {
-          wasmhost.name_handler(h, HANDLER)!
-          let d = { ...plain_door(COMPONENT, listen, request), token: "", here_only: false, prepared: true, open: open }
-          kv.set(SERVICE, "door", json.stringify(door_value(d)))!
-          kv.set(SERVICE, "request", json.stringify(request))!
+        ok(server) => {
           eprintln("nautra: serving on http://${listen}")
-          // As for [invoke]: a request is held for as long as its handler may
-          // take.
-          // ALMIDE-HTTP (almide/almide#5605): a stop waits for the requests
-          // in flight, as long as they take. With `stop_timeout_ms` in
-          // ServeLimits, this adds `stop_timeout_ms: 0`, and SIGTERM ends
-          // the service at once, as it did.
-          let limits = { ...http.serve_limits(), max_in_flight: MAX_IN_FLIGHT, request_timeout_ms: if d.timeout_ms > 0 then d.timeout_ms + 60000 else 9223372036854775807, max_body_bytes: MAX_SERVED_BODY, host: address }
-          http.serve_keep_alive(port, served()!, limits, KEEP_ALIVE_MS)!
+          answer_served(server, result.to_option(ruled) ?? none, d)!
           (0, "")
         },
       }
     },
+  }
+}
+
+// What a served component's requests ask of this program, answered on this
+// thread, one after another, until the server stops (SIGINT or SIGTERM):
+// each question of its network, by the service's policy; and each request
+// the component gave no response to, which its caller is told only failed,
+// and this process's stderr why.
+local effect fn answer_served(server: wasmhost.HandlerServer, policy: host.ServedPolicy?, d: Door) -> Unit = {
+  var st = host.served_state()
+  var going = true
+  while going {
+    match wasmhost.next_served(server)! {
+      ServedAsks(q, asked) => {
+        let answer = match policy {
+          some(p) => {
+            let (a, moved) = host.served_answer(p, st, asked)!
+            st = moved
+            a
+          },
+          none => host.closed_answer(asked),
+        }
+        wasmhost.answer_served_question(q, answer)!
+      },
+      Unanswered(r, run) => {
+        eprintln("nautra: a request failed: ${host.ended_without(run, d.timeout_ms, d.fuel)}")
+        wasmhost.answer_served(r, wasmhost.GuestResponse { status: 500, headers: [], body: bytes.new() })!
+      },
+      Arrived(r, _) => wasmhost.pass_served(r)!,
+      ServerStopped => { going = false },
+    }
   }
 }
 
@@ -362,79 +384,11 @@ local fn target_of(req: HttpRequest) -> (String, String) = string.split_once(htt
 effect fn served() -> HttpHandler = {
   let d = door_of(json.parse(kv.get(SERVICE, "door")! ?? "")!)
   let each = json.parse(kv.get(SERVICE, "request")! ?? "")!
-  if d.kind == COMPONENT then {
-    let h = wasmhost.handler_named(HANDLER)!
-    // A component's policy is read here too, once for the worker (a closed
-    // service has none).
-    let policy: Result[host.ServedPolicy, String] = if d.open then host.served_policy(each, false) else err("")
-    (req) => handed(d, policy, h, req)
-  } else if d.kind == TOOLS then (req) => answer_tools(d, each, req)
+  if d.kind == TOOLS then (req) => answer_tools(d, each, req)
   else {
     let guest = if d.prepared then wasmhost.guest_named(GUEST)! else none
     (req) => answer(d, each, guest, req)
   }
-}
-
-// ── A served component (`-p`) ───────────────────────────────────────────
-
-/// One request handed to the served component. Anyone who reaches the
-/// address may call, as `-p` has always meant. The request's URL is `http`
-/// and the authority its `Host` header names, or the address served on.
-effect fn handed(d: Door, policy: Result[host.ServedPolicy, String], h: wasmhost.Handler?, req: HttpRequest) -> HttpResponse = match h {
-  none => failed_request("the service has no handler"),
-  some(handler) => {
-    let asked = wasmhost.HandlerRequest {
-      method: http.method(req),
-      target: http.path(req),
-      headers: http.headers(req),
-      body: http.body_bytes(req),
-      authority: http.header(req, "host") ?? d.listen,
-    }
-    let handed_in: Result[wasmhost.GuestHandled, String] = if not d.open then host.handled_closed(handler, asked) else match policy {
-      ok(p) => host.handled(p, handler, asked),
-      err(why) => err(why),
-    }
-    match handed_in {
-      err(why) => failed_request(why),
-      ok(Responded(served)) => response_of(served.response),
-      ok(NoResponse(run)) => failed_request(host.ended_without(run, d.timeout_ms, d.fuel)),
-      ok(HandlerBusy) => http.with_headers(503, "every instance of the service is in use\n", [("Retry-After", "1")]),
-    }
-  },
-}
-
-// A request the component gave no response to: the caller is told only
-// that it failed, and this process's stderr says why.
-local fn failed_request(why: String) -> HttpResponse = {
-  eprintln("nautra: a request failed: ${why}")
-  http.response(500, bytes.new())
-}
-
-// The component's response as the caller gets it: its status, its headers
-// but those that belong to the connection, which the server sets, and its
-// body.
-// ALMIDE-HTTP (almide/almide#5606, #5604): Almide's http takes a response's
-// type only as a literal in the source (`typed`), so a type outside that
-// table is sent as application/octet-stream; and of a header given more
-// than once, only the last is sent. With `[trust] media = { "self" =
-// ["*/*"] }` in almide.toml (#5606), the last line is
-// `http.with_headers(response.status, http.typed(kind ?? …, response.body),
-// headers)`, and with #5604 every repeated header is sent as it is.
-local fn response_of(response: wasmhost.GuestResponse) -> HttpResponse = {
-  // The headers come from wasmtime's own types, already a token and a value
-  // each, and wasmhost hands their names in lowercase: they are read once,
-  // and not checked again.
-  var kind = "application/octet-stream"
-  var headers: List[(String, String)] = []
-  for (name, written) in response.headers {
-    if name == "content-type" then { kind = written }
-    else if not list.contains(CONNECTION_HEADERS, name) then { headers = headers + [(name, written)] }
-  }
-  // A response that names no type is bytes, which no browser runs or
-  // renders. Text, the type a component most often answers with, is sent
-  // as it is, with no copy.
-  if kind == "text/plain; charset=utf-8" then http.with_headers(response.status, http.typed("text/plain; charset=utf-8", response.body), headers)
-  else typed(response.status, some(kind), response.body, headers)
 }
 
 // ── Published tools (`[mcp]`) ───────────────────────────────────────────

@@ -1,6 +1,6 @@
 # almide.lock — auto-generated, do not edit
 
-wasmhost = { git = "https://github.com/almide/wasmhost", ref = "main", commit = "410162550c32de845f8a001b853a21e61cbbadb8", sum = "h1:4I1RVq5pEkvKVwxvjdluJMZz1Vof5laKDMmNRoqx++k=" }
+wasmhost = { git = "https://github.com/almide/wasmhost", ref = "main", commit = "d4c500bc9bf19c9a36520b52cbbd465d260ad60e", sum = "h1:GqmuHkE63ujFyQiZbn4bfYKaMZ8gwB+Jhy23nSNeO7c=" }
 porta_sandbox = { git = "https://github.com/almide/porta", ref = "develop", commit = "3c79e54adadcf0623bfe0fa9837d5079ccb572dd", sum = "h1:AA2l9PSHXw/wqnips7QJPE5Dj/RI/lP1qwMRpsr/9Lc=", subdir = "sandbox" }
 sigv4 = { git = "https://github.com/O6lvl4/sigv4", ref = "v0.1.0", commit = "7e91d2344e560ed4b1fffcd48c033bb8c710f087", sum = "h1:nkX+jNJGWbayq6S+pqojGGshf7r3+KBMwP02FEK+t7o=" }
 zstd = { git = "https://github.com/almide/zstd", ref = "main", commit = "6d9151d282fcb8a2cbe936964f96c875d4af656d", sum = "h1:EyDbgMl4zBysBL89NFhEvY+WZ5f/tXc/SDY35Vv+EjQ=" }
