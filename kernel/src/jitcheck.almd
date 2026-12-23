@@ -1,4 +1,5 @@
 import self.cpu
+import self.frames
 import self.pages
 import self.jit
 import self.translate
@@ -32,7 +33,12 @@ fn shown(regs: Span) -> List[Int] =
     + [cpu.flags(regs), cpu.pc(regs), cpu.stop(regs), cpu.xs(regs, 31), cpu.word(regs, cpu.at_reserved())]
     + (list.range(0, 64) |> list.map((k) => bytes.try_get_int(regs, cpu.at_v() + k * 8, I64Le) ?? 0))
 
-fn data(m: Span) -> Bytes = bytes.slice(m, pages.at(m, 81920), pages.at(m, 81920) + 49152)
+// The guest's bytes the instructions work on, which are among the frames.
+fn data(m: Span) -> Bytes = {
+  var out = bytes.buf(49152)
+  frames.read(out, 0, pages.at(m, 81920), 49152)
+  bytes.freeze(out)
+}
 
 fn label(k: Int) -> String =
   if k < 31 then "x${k}"
