@@ -482,6 +482,6 @@ if os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") > 12 << 30:
 else:
     print("skip a guest of 4.5 GiB: this machine has too little memory")
 
-index = home / "cache/compiled/translated-9-apart/index"
+index = home / "cache/compiled/translated-9/index"
 print(f"     the index of translated code: {sum(len(f.read_bytes().splitlines()) for f in index.iterdir() if f.is_file())} lines, {sum(f.stat().st_size for f in index.iterdir()) >> 20} MiB" if index.is_dir() else "     no index of translated code")
 sys.exit(f"{len(failed)} failed: {failed}" if failed else 0)

@@ -22,20 +22,20 @@ fn host_vacate(frames: Bytes, from: Int, to: Int) -> Int
 
 var FRAMES: Buf = bytes.buf(0)
 
-// The frames are in a memory of their own, as the host says when it is told
-// where they are: translated code then names that memory in every access.
-var APART: Bool = false
-
-fn apart() -> Bool = APART
-
-// That memory has 64-bit addresses, so the frames can pass 4 GiB.
+// The frames are in a memory of their own with 64-bit addresses, so they can
+// pass 4 GiB, as the host says when it is told where they are. Translated code
+// then names that memory in every access, which costs a few percent.
 var WIDE: Bool = false
 
 fn wide() -> Bool = WIDE
 
 var ALLOWED: Int = 0
 
-var NEXT: Int = 65536
+// 4 bytes past the first 64 KiB: the bytes of a block start 12 past a multiple
+// of 16, so every frame starts at a multiple of 16 in the memory. Without it an
+// 8-byte word of the guest's lay across two lines of the processor's cache one
+// time in 8, and a 16-byte one one time in 4.
+var NEXT: Int = 65540
 
 // The spare frames, as runs of frames that lie one after another. There are
 // two kinds: a run that still holds what was in it, and a run that was given
@@ -69,13 +69,8 @@ fn size() -> Int = 65536
 
 // The most bytes the frames of all spaces may take together. In the kernel's
 // one memory that is 64 KiB short of 2 GiB, the longest a block of bytes can be
-// there. In a memory of their own it is 16 MiB short of the 4 GiB a 32-bit one
-// can grow to: the block starts a little way into it. In a 64-bit one it is 1 GiB
-// more than a space is allowed.
-fn most() -> Int =
-  if WIDE then int.max(4278190080, ALLOWED + 1073741824)
-  else if APART then 4278190080
-  else 2147418112
+// there. In a memory of their own it is 1 GiB more than a space is allowed.
+fn most() -> Int = if WIDE then int.max(4278190080, ALLOWED + 1073741824) else 2147418112
 
 // What a space is allowed says how the block should grow (widened), and how
 // much the spare frames may hold: a quarter of it, and 256 MiB at most.
@@ -105,9 +100,7 @@ fn widened() -> Bool = {
   let wide_to = int.min(next, most())
   if wide_to < have + size() then false
   else if bytes.try_grow(FRAMES, wide_to - have) then {
-    let kind = host_placed(FRAMES)
-    APART = kind >= 2
-    WIDE = kind == 3
+    WIDE = host_placed(FRAMES) == 2
     true
   }
   else false

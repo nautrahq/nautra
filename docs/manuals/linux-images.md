@@ -190,9 +190,9 @@ hour.
   right but no faster.
 - Memory shared between processes (`MAP_SHARED`) is at most 2 GiB for each
   mapping. A guest otherwise has what `-m` says, 1 GiB when it is not given;
-  past 4,080 MiB it runs a few percent slower.
+  past 2 GiB it runs a few percent slower.
 - Work that starts many large programs at once can need more than 1 GiB:
-  `go run`, which starts a compiler and a linker, does. Give it `-m 3g`.
+  `go run`, which starts a compiler and a linker, does. Give it `-m 2g`.
 - x86-64 images, systemd, and anything that mounts, loads a module or makes a
   namespace.
 - A Java virtual machine has not been made to work.

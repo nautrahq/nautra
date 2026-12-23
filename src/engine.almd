@@ -71,7 +71,7 @@ effect fn write_private(path: String, text: String) -> Unit = {
 fn machine() -> String = nt_machine("")
 
 // The kernel as a file under dir: the one for a guest that may have more than
-// 4 GiB when wide.
+// 2 GiB when wide.
 effect fn kernel(dir: String, wide: Bool) -> String = if wide then nt_kernel_wide(dir) else nt_kernel(dir)
 
 // Lets a file be started as a program, by the user alone.

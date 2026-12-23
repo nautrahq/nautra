@@ -177,8 +177,8 @@ pub fn nt_seed(request: &str) -> String {
 }
 
 static KERNEL: &[u8] = include_bytes!("engine/kernel.wasm");
-/// The same kernel with its guests' frames in a memory of 64-bit addresses, for
-/// a guest that may have more than the other can hold. It is a few percent
+/// The same kernel with its guests' frames in a memory of their own, for a guest
+/// that may have more than the other can hold (2 GiB). It is a few percent
 /// slower, and is compiled on the machine when it is first asked for.
 static KERNEL_WIDE: &[u8] = include_bytes!("engine/kernel-wide.wasm");
 static KERNEL_CODE: &[u8] = include_bytes!("engine/kernel.cwasm");

@@ -159,7 +159,7 @@ jobs:
         env:
           NAUTRA_BIN: ${{ github.workspace }}/target/nautra
         run: |
-          for form in kernel-one kernel kernel-wide; do
+          for form in kernel kernel-wide; do
             echo "== $form"
             KERNEL_WASM="$PWD/target/kernels/$form.wasm" python3 scripts/kernel_oracle.py target/nautra kernel/check/wasm-kernel.sh
           done

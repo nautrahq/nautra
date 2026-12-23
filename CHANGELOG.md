@@ -44,8 +44,8 @@ Releases before this file was started are described on the
   Rails application made with a scaffold is served
   ([`scripts/rails.py`](scripts/rails.py)).
 - A Linux guest can have more than 4 GiB of memory: `-m 8g` gives it 8. The
-  pages its processes touch are in a Wasm memory of their own, which has
-  64-bit addresses when `-m` is more than 4,080 MiB. Before, one process could
+  pages its processes touch are in a Wasm memory of their own, with
+  64-bit addresses, when `-m` is more than 2 GiB. Before, one process could
   hold 1.5 GiB, and two of 900 MiB stopped the run. A program that asks for
   more memory than there is gets `ENOMEM`, as on Linux; before, the run
   stopped with `out of memory`. Memory shared between processes

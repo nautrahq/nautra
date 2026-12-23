@@ -257,6 +257,7 @@ pub(super) struct Translated {
     cache: Option<(Memory, usize, usize, i64)>,
     unwritten: Fast<i64, String>,
     frames: Option<i32>,
+    keeps: Keeps,
 }
 
 const WHOLE: i64 = 1 << 40;
@@ -365,6 +366,7 @@ impl Translated {
         let mut made = Translated::default();
         made.kept = dir.map(|dir| dir.join(keeps.dir()));
         made.flags = flags;
+        made.keeps = keeps;
         made
     }
 
@@ -429,11 +431,10 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
 /// starts in its memory, and how long it is. The kernel says where the block
 /// is each time it is made or grows; until then there is none, and it is empty.
 ///
-/// A kernel built to keep them in a memory of their own exports it (`APART`).
-/// The handle, the length and the place are then the same as in the other
-/// build: the length is read from the first memory, and the place is one in
-/// that memory. Where the memory has 64-bit addresses the length is a global
-/// of its own (`APART_LEN`), since it may not fit the header's 32 bits.
+/// A kernel built to keep them in a memory of their own, with 64-bit
+/// addresses, exports it (`APART`). The handle and the place are then the same
+/// as in the other build, and the length is a global of its own (`APART_LEN`),
+/// since it may not fit the header's 32 bits.
 #[derive(Clone, Copy)]
 pub(super) struct Frames {
     pub memory: Memory,
@@ -452,21 +453,19 @@ pub(super) const APART: &str = "buf:FRAMES";
 const APART_LEN: &str = "buf:FRAMES.len";
 
 /// How a kernel keeps its frames.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Keeps {
     /// In its one memory.
+    #[default]
     Together,
-    /// In a memory of their own.
-    Apart,
-    /// In one with 64-bit addresses.
+    /// In a memory of their own with 64-bit addresses.
     Wide,
 }
 
 impl Keeps {
     pub(super) fn of(module: &Module) -> Keeps {
         match module.get_export(APART) {
-            Some(wasmtime::ExternType::Memory(memory)) if memory.is_64() => Keeps::Wide,
-            Some(wasmtime::ExternType::Memory(_)) => Keeps::Apart,
+            Some(wasmtime::ExternType::Memory(_)) => Keeps::Wide,
             _ => Keeps::Together,
         }
     }
@@ -475,12 +474,11 @@ impl Keeps {
     fn dir(self) -> &'static str {
         match self {
             Keeps::Together => "translated-9",
-            Keeps::Apart => "translated-9-apart",
             Keeps::Wide => "translated-9-wide",
         }
     }
 
-    const ALL: [Keeps; 3] = [Keeps::Together, Keeps::Apart, Keeps::Wide];
+    const ALL: [Keeps; 2] = [Keeps::Together, Keeps::Wide];
 
     fn of_dir(dir: &Path) -> Keeps {
         Keeps::ALL.into_iter().find(|keeps| dir.ends_with(keeps.dir())).unwrap_or(Keeps::Together)
@@ -490,14 +488,16 @@ impl Keeps {
 pub(super) fn frames_at(caller: &mut Caller<'_, ModuleCtx>, handle: i32) -> Result<Frames, Error> {
     let first = memory(caller)?;
     let at = handle as u32 as usize;
-    let len = match caller.get_export(APART_LEN) {
-        Some(Extern::Global(len)) => len.get(&mut *caller).i64().and_then(|len| usize::try_from(len).ok()).unwrap_or(0),
-        _ => word(first.data(&*caller), at + 4).unwrap_or(0) as usize,
+    // Asked each time translated code is entered, so the exports are looked for
+    // only in a kernel that has them.
+    if caller.data().translated.keeps == Keeps::Together {
+        let len = word(first.data(&*caller), at + 4).unwrap_or(0) as usize;
+        return Ok(Frames { memory: first, base: at + PAYLOAD, len });
+    }
+    let (Some(Extern::Memory(memory)), Some(Extern::Global(len))) = (caller.get_export(APART), caller.get_export(APART_LEN)) else {
+        return Err(Error::msg("the kernel does not export its frames"));
     };
-    let memory = match caller.get_export(APART) {
-        Some(Extern::Memory(apart)) => apart,
-        _ => first,
-    };
+    let len = len.get(&mut *caller).i64().and_then(|len| usize::try_from(len).ok()).unwrap_or(0);
     Ok(Frames { memory, base: at + PAYLOAD, len })
 }
 
@@ -660,7 +660,7 @@ const TYPES: [u8; 39] = [4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126,
 const FIRST_REGION: usize = 3;
 
 fn imports(keeps: Keeps) -> Vec<u8> {
-    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", if keeps == Keeps::Wide { &[2, 4, 0][..] } else { &[2, 0, 0][..] })];
+    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", &[2, 4, 0][..])];
     let used = &all[..if keeps == Keeps::Together { 4 } else { 5 }];
     let mut out = vec![used.len() as u8];
     for (name, kind) in used {
@@ -1275,11 +1275,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
     )?;
     linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
         caller.data_mut().translated.frames = Some(frames);
-        match caller.get_export(APART) {
-            Some(Extern::Memory(apart)) if apart.ty(&caller).is_64() => 3,
-            Some(Extern::Memory(_)) => 2,
-            _ => 1,
-        }
+        if caller.data().translated.keeps == Keeps::Wide { 2 } else { 1 }
     })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {
