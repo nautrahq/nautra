@@ -8,6 +8,7 @@ import self.procfs
 import self.pty
 import self.socks
 import self.state
+import self.tickers
 import self.user
 import self.vfs
 import random
@@ -18,7 +19,7 @@ type Exec = { ino: Int, loader: Int, args: List[Bytes], envs: List[Bytes], path:
 
 fn blocked() -> Int = state.blocked()
 
-fn handled_by_scheduler(nr: Int) -> Bool = list.contains([93, 94, 95, 98, 129, 130, 131, 133, 137, 138, 139, 220, 221, 240, 260, 281], nr)
+fn handled_by_scheduler(nr: Int) -> Bool = list.contains([93, 94, 95, 98, 270, 271, 129, 130, 131, 133, 137, 138, 139, 220, 221, 240, 260, 281], nr)
 
 fn capable() -> Bool = int.band(state.us().caps, 1) != 0
 
@@ -392,6 +393,112 @@ effect fn copy_between(input: Int, output: Int, from_at: Int, to_at: Int, count:
     let sent = write_all(state.desc_of(output), data, 0, bytes.len(data), to_at)!
     if sent > 0 and from_at < 0 then files.moved(a, start + sent)
     sent
+  }
+}
+
+// What a pipe that is not ready answers: 0 is for its other end gone.
+fn not_yet(v: state.Desc, flags: Int) -> Int =
+  if int.band(flags, 2) != 0 or int.band(v.flags, state.nonblock()) != 0 then -11 else blocked()
+
+fn broken_pipe() -> Int = {
+  state.raise_on(state.tid(), 13, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+  -32
+}
+
+// SPLICE: up to count bytes from one descriptor to another, at least one of
+// them a pipe, without the guest seeing them.
+effect fn spliced(mut m: Buf, input: Int, in_at: Int, output: Int, out_at: Int, count: Int, flags: Int) -> Int = {
+  let a = state.file(input)
+  let b = state.file(output)
+  let from_pipe = a.kind == state.pipe_kind()
+  let to_pipe = b.kind == state.pipe_kind()
+  if count == 0 then 0
+  else if int.band(flags, int.bnot(15)) != 0 then -22
+  else if a.kind < 0 or b.kind < 0 or not files.reads(a) or not files.writes(b) then -9
+  else if (from_pipe and in_at != 0) or (to_pipe and out_at != 0) then -29
+  else if (in_at != 0 and not user.fits(m, in_at, 8)) or (out_at != 0 and not user.fits(m, out_at, 8)) then -14
+  else if not from_pipe and not to_pipe then -22
+  else if from_pipe and to_pipe and a.id == b.id then -22
+  else if (in_at != 0 and not seekable(input)) or (out_at != 0 and not seekable(output)) then -22
+  else if (in_at != 0 and user.long(m, in_at) < 0) or (out_at != 0 and user.long(m, out_at) < 0) then -22
+  else if from_pipe then {
+    let ready = files.pipe_front(a, int.min(count, if to_pipe then files.pipe_left(b) else files.pipe_room()), true)
+    let n = bytes.len(ready)
+    if to_pipe and state.pipe(b.id).readers <= 0 then broken_pipe()
+    else if bytes.len(state.pipe(a.id).data) == 0 then (if state.pipe(a.id).writers <= 0 then 0 else not_yet(a, flags))
+    else if n == 0 then not_yet(b, flags)
+    else if b.kind == state.file_kind() and int.band(b.flags, state.append()) != 0 then -22
+    else {
+      let wrote = if to_pipe then files.pipe_write(b, ready, 0, n) else files.write_some(state.desc_of(output), ready, 0, n, if out_at == 0 then -1 else user.long(m, out_at))!
+      if wrote > 0 then {
+        let _ = files.pipe_front(a, wrote, false)
+        if out_at != 0 then moved_on(m, out_at, wrote)
+      }
+      if wrote == -11 then (if int.band(b.flags, state.nonblock()) != 0 then -11 else blocked())
+      else if wrote == -32 then broken_pipe()
+      else wrote
+    }
+  }
+  else if state.pipe(b.id).readers <= 0 then broken_pipe()
+  else if files.pipe_left(b) <= 0 then not_yet(b, flags)
+  else {
+    let n = int.min(count, files.pipe_left(b))
+    if a.kind == state.socket_kind() then {
+      var got = bytes.buf(n)
+      let had = socks.recv(a.id, got, 0, n, false).count
+      if had == -11 then (if int.band(flags, 2) != 0 or int.band(a.flags, state.nonblock()) != 0 then -11 else blocked())
+      else if had <= 0 then had
+      else files.pipe_write(b, got, 0, had)
+    }
+    else if a.kind == state.null_kind() then 0
+    else {
+      if a.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, a.ino)
+      let had = copy_between(input, output, if in_at == 0 then -1 else user.long(m, in_at), -1, n)!
+      if had > 0 and in_at != 0 then moved_on(m, in_at, had)
+      had
+    }
+  }
+}
+
+// TEE: what is in one pipe also to another.
+fn teed(input: Int, output: Int, count: Int, flags: Int) -> Int = {
+  let a = state.file(input)
+  let b = state.file(output)
+  if int.band(flags, int.bnot(15)) != 0 then -22
+  else if count == 0 then 0
+  else if a.kind < 0 or b.kind < 0 or not files.reads(a) or not files.writes(b) then -9
+  else if a.kind != state.pipe_kind() or b.kind != state.pipe_kind() or a.id == b.id then -22
+  else if bytes.len(state.pipe(a.id).data) == 0 then (if state.pipe(a.id).writers <= 0 then 0 else not_yet(a, flags))
+  else if state.pipe(b.id).readers <= 0 then broken_pipe()
+  else if files.pipe_left(b) <= 0 then not_yet(b, flags)
+  else {
+    let front = files.pipe_front(a, int.min(count, files.pipe_left(b)), true)
+    files.pipe_write(b, front, 0, bytes.len(front))
+  }
+}
+
+// VMSPLICE: the guest's memory into a pipe, or a pipe's bytes into it.
+fn vmspliced(mut m: Buf, fd: Int, iov: Int, n: Int, flags: Int) -> Int = {
+  let v = state.file(fd)
+  if int.band(flags, int.bnot(15)) != 0 then -22
+  else if v.kind != state.pipe_kind() then -9
+  else match vector(m, iov, n) {
+    none => if n < 0 or n > 1024 then -22 else -14,
+    some([]) => 0,
+    some(all) => if files.writes(v) then {
+      if state.pipe(v.id).readers <= 0 then broken_pipe()
+      else if files.pipe_left(v) <= 0 then not_yet(v, flags)
+      else {
+        let b = gathered(m, all)
+        files.pipe_write(v, b, 0, int.min(bytes.len(b), files.pipe_left(v)))
+      }
+    }
+    else if bytes.len(state.pipe(v.id).data) == 0 then (if state.pipe(v.id).writers <= 0 then 0 else not_yet(v, flags))
+    else {
+      let b = files.pipe_front(v, list.fold(all, 0, (acc, (_, len)) => acc + len), false)
+      scattered(m, all, b, bytes.len(b))
+      bytes.len(b)
+    },
   }
 }
 
@@ -1190,9 +1297,9 @@ fn times_set(m: Span, a0: Int, a1: Int, a2: Int, a3: Int) -> Int = {
 }
 
 let INTEGERS: Map[Int, Int] = [
-  (1, [20, 23, 26, 27, 29, 33, 34, 44, 46, 50, 52, 53, 57, 61, 63, 64, 65, 66, 67, 68, 69, 70, 72, 78, 80, 82, 83, 84, 87, 93, 94, 113, 114, 134, 135, 144, 146, 151, 152, 155, 156, 165, 167, 200, 203, 204, 205, 267, 286, 287, 437]),
+  (1, [75, 107, 108, 109, 111, 270, 271, 20, 23, 26, 27, 29, 33, 34, 44, 46, 50, 52, 53, 57, 61, 63, 64, 65, 66, 67, 68, 69, 70, 72, 78, 80, 82, 83, 84, 87, 93, 94, 113, 114, 134, 135, 144, 146, 151, 152, 155, 156, 165, 167, 200, 203, 204, 205, 267, 286, 287, 437]),
   (2, [19, 36, 59, 98]),
-  (3, [25, 28, 32, 47, 71, 85, 86, 115, 129, 130, 138, 143, 145, 154, 210, 261]),
+  (3, [77, 110, 25, 28, 32, 47, 71, 85, 86, 115, 129, 130, 138, 143, 145, 154, 210, 261]),
   (4, [226, 233]),
   (5, [35, 38, 48, 56, 62, 76, 211, 212, 260, 276, 285, 291, 441]),
   (7, [21, 24, 55, 131, 147, 149, 198, 199, 201, 209, 240]),
@@ -1375,6 +1482,9 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if n > 0 and a3 != 0 then moved_on(m, a3, n)
     n
   },
+  75 => vmspliced(m, a0, a1, a2, a3),
+  76 => spliced(m, a0, a1, a2, a3, a4, a5)!,
+  77 => teed(a0, a1, a2, a3),
   72 => select(m, a0, a1, a2, a3, a4, a5),
   73 => poll(m, a0, a1, a2, a3),
   74 => if not user.fits(m, a1, 8) then -14 else if user.signed(a0) >= 0 then {
@@ -1461,6 +1571,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else if user.give(m, a1, shown(t.every) + shown(if t.next == 0 then 0 else int.max(t.next - state.mono(), 1000))) then 0 else -14
   },
   103 => if a0 == 0 then interval(m, a1, a2) else 0,
+  107 => tickers.made(m, a0, a1, a2),
+  108 => tickers.asked(m, a0, a1),
+  109 => tickers.missed(a0),
+  110 => tickers.set(m, a0, a1, a2, a3),
+  111 => tickers.dropped(a0),
   113 => {
     let ns = match int.band(a0, 15) {
       0 => state.now(),

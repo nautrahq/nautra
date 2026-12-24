@@ -14,6 +14,7 @@ import self.pool
 import self.procfs
 import self.socks
 import self.state
+import self.tickers
 import self.user
 import self.vfs
 import datetime
@@ -119,6 +120,8 @@ fn earliest() -> Int = {
     let t = state.timer(id)
     if t.next > 0 and (at == 0 or t.next < at) then at = t.next
   }
+  let ticks = tickers.earliest()
+  if ticks > 0 and (at == 0 or ticks < at) then at = ticks
   at
 }
 
@@ -129,6 +132,100 @@ effect fn rest() -> Unit = {
   clock()!
   socks.let_in()
   if said > 0 then state.stir()
+}
+
+// The pairs of an address and a length at iov, as they stand: whether the
+// memory they name is there is found when it is reached.
+fn stretches(m: Span, iov: Int, n: Int) -> List[(Int, Int)] =
+  list.range(0, n) |> list.map((k) => (user.long(m, iov + k * 16), user.long(m, iov + k * 16 + 8)))
+
+// PROCESS_VM_READV and PROCESS_VM_WRITEV: between this process's memory and
+// another's, or its own by its number, up to the first byte that is not there.
+fn across(mut m: Buf, pid: Int, iov: Int, n: Int, far_iov: Int, far_n: Int, flags: Int, writes: Bool) -> Int =
+  if flags != 0 or n < 0 or n > 1024 or far_n < 0 or far_n > 1024 then -22
+  else if not user.fits(m, iov, n * 16) or not user.fits(m, far_iov, far_n * 16) then -14
+  else {
+    let here = stretches(m, iov, n)
+    let there = stretches(m, far_iov, far_n)
+    let q = state.proc(pid)
+    let p = state.us()
+    let same_owner = q.uid == p.euid and q.euid == p.euid and q.suid == p.euid and q.gid == p.egid and q.egid == p.egid and q.sgid == p.egid
+    if list.any(here + there, ((_, len)) => len < 0) then -22
+    else if list.all(here, ((_, len)) => len == 0) or list.all(there, ((_, len)) => len == 0) then 0
+    else if q.pid == 0 or q.state == state.zombie() then -3
+    else if q.pid != p.pid and not same_owner then -1
+    else if q.space == p.space then {
+      let done = carried(m, here, there, writes)
+      if done == 0 then -14 else done
+    }
+    else {
+      var far = bytes.thaw(stored(q.space))
+      let done = carried_between(m, far, here, there, writes)
+      store(q.space, bytes.freeze(far))
+      if writes and done > 0 then {
+        let me = state.tid()
+        state.become(list.first(state.threads_of(q.pid)) ?? me)
+        for (a, len) in there {
+          maps.touched(a, a + len)
+        }
+        state.become(me)
+      }
+      if done == 0 then -14 else done
+    }
+  }
+
+// The next stretch both sides can do at once: no more than either has left,
+// and inside one page of each.
+fn step_of(a: Int, a_left: Int, b: Int, b_left: Int) -> Int =
+  int.min(int.min(a_left, b_left), 4096 - int.max(int.band(a, 4095), int.band(b, 4095)))
+
+fn past(all: List[(Int, Int)], by: Int) -> List[(Int, Int)] = match all {
+  [(a, len), ..rest] => if len <= by then past(rest, by - len) else [(a + by, len - by)] + rest,
+  [] => [],
+}
+
+fn carried(mut m: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
+  var (near, far) = (past(here, 0), past(there, 0))
+  var done = 0
+  while near != [] and far != [] {
+    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
+    let k = step_of(a, a_left, b, b_left)
+    if not user.fits(m, a, k) or not user.fits(m, b, k) then near = []
+    else {
+      let data = user.span(m, if writes then a else b, (if writes then a else b) + k)
+      let to = if writes then b else a
+      user.copy_in(m, to, data, 0, k)
+      maps.touched(to, to + k)
+      done = done + k
+      near = past(near, k)
+      far = past(far, k)
+    }
+  }
+  done
+}
+
+fn carried_between(mut m: Buf, mut other: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
+  var (near, far) = (past(here, 0), past(there, 0))
+  var done = 0
+  while near != [] and far != [] {
+    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
+    let k = step_of(a, a_left, b, b_left)
+    if not user.fits(m, a, k) or not user.fits(other, b, k) then near = []
+    else {
+      if writes then {
+        let data = user.span(m, a, a + k)
+        user.copy_in(other, b, data, 0, k)
+      } else {
+        let data = user.span(other, b, b + k)
+        user.copy_in(m, a, data, 0, k)
+        maps.touched(a, a + k)
+      }
+      done = done + k
+      near = past(near, k)
+      far = past(far, k)
+    }
+  }
+  done
 }
 
 fn status_word(signal: Int, code: Int) -> Int = if signal != 0 then signal else int.bshl(int.band(code, 255), 8)
@@ -171,6 +268,7 @@ effect fn end_process(m: Span, status: Int) -> Bool = {
   let_parent_go()
   let p = state.us()
   state.put_alarm(me, { next: 0, every: 0, late: 0 })
+  tickers.ended(me)
   nodes.release(p.cwd)
   for k in state.all_procs() {
     let q = state.proc(k)
@@ -791,6 +889,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
     clock()!
     alarm_due()
     timers_due()
+    tickers.due()
     files.noticed()
     turns = turns + 1
     if turns % 64 == 0 and (socks.busy() or net.asked_at(turns)) then {
@@ -960,6 +1059,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     m = bytes.thaw(pages.fresh(0))
                   }
                   let_parent_go()
+                  tickers.ended(state.pid())
                   let p = state.us()
                   state.put_proc({ ...p, handlers: map.filter(p.handlers, (_, a) => a.handler == 1) })
                   let wrong = begun(m, regs, ex, if procfs.is(ex.ino) then ex.path else shown, random.bytes(16), if turning then state.new_code() else 0, heat)
@@ -989,6 +1089,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                 0
               },
               240 => if not user.fits(m, a3, 128) then -14 else kill_thread(a0, a1, a2, { code: user.int32(m, a3 + 8), pid: user.word(m, a3 + 16), uid: user.word(m, a3 + 20), value: user.long(m, a3 + 24) }),
+              270 => across(m, a0, a1, a2, a3, a4, a5, false),
+              271 => across(m, a0, a1, a2, a3, a4, a5, true),
               220 => clone(m, regs, a0, a1, a2, a3, a4),
               _ => wait_four(m, a0, a1, a2, a3),
             }

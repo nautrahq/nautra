@@ -3,6 +3,7 @@ import self.nodes
 import self.pages
 import self.pool
 import self.state
+import self.tickers
 import self.vfs
 
 var OUT: Bytes = bytes.new()
@@ -203,6 +204,7 @@ fn cannot() -> String = {
   // through it. Such a mapping is private from then on.
   else if list.any(state.all_spaces(), (s) => list.any(state.space(s).regions, (r) => r.writes)) then "it waits for its input with shared memory mapped"
   else if list.any(state.alarms(), (p) => state.alarm(p).next > 0) then "it waits for its input with an alarm set"
+  else if tickers.any() then "it waits for its input with a timer made"
   else if state.any_locks() then "it waits for its input with a file locked"
   else ""
 }

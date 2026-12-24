@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+// The timers a process makes with timer_create, each on a clock of its own and
+// telling the process, or one of its threads, by a signal.
+import self.state
+import self.user
+
+type Ticker = { pid: Int, id: Int, clock: Int, notify: Int, sig: Int, value: Int, tid: Int, next: Int, every: Int, over: Int }
+
+var TICKERS: Map[Int, Ticker] = map.new()
+
+fn key(p: Int, id: Int) -> Int = p * 1048576 + id
+
+fn of(p: Int, id: Int) -> Option[Ticker] = if id < 0 or id >= 1048576 then none else map.get(TICKERS, key(p, id))
+
+fn any() -> Bool = map.len(TICKERS) > 0
+
+// The clocks of time spent: a process's or a thread's, given as 2 or 3 or as a
+// number below 0 that names whose.
+fn counts_work(clock: Int) -> Bool = clock == 2 or clock == 3 or clock < 0
+
+fn read(t: Ticker) -> Int =
+  if t.clock == 0 or t.clock == 11 then state.now()
+  else if counts_work(t.clock) then state.proc(t.pid).spent
+  else state.mono()
+
+fn free_id(p: Int, from: Int) -> Int = if map.contains(TICKERS, key(p, from)) then free_id(p, from + 1) else from
+
+fn made(mut m: Buf, clock: Int, event: Int, at: Int) -> Int =
+  // The clocks that wake a machine from sleep take a right no guest has.
+  if clock == 8 or clock == 9 then -1
+  else if clock > 3 and clock != 7 and clock != 11 then -22
+  else if event != 0 and not user.fits(m, event, 64) then -14
+  else {
+    let p = state.pid()
+    let id = free_id(p, 0)
+    let notify = if event == 0 then 0 else user.int32(m, event + 12)
+    let sig = if event == 0 then 14 else user.int32(m, event + 8)
+    let tid = if notify == 4 then user.int32(m, event + 16) else 0
+    if not list.contains([0, 1, 2, 4], notify) or (notify != 1 and (sig < 1 or sig > 64)) then -22
+    else if notify == 4 and (tid <= 0 or state.thread(tid).pid != p) then -22
+    else if not user.give_word(m, at, id) then -14
+    else {
+      TICKERS[key(p, id)] = { pid: p, id: id, clock: clock, notify: notify, sig: sig, value: if event == 0 then id else user.long(m, event), tid: tid, next: 0, every: 0, over: 0 }
+      0
+    }
+  }
+
+fn shown(t: Ticker) -> Bytes = user.time_bytes(t.every) + user.time_bytes(if t.next == 0 then 0 else int.max(t.next - read(t), 1))
+
+fn asked(mut m: Buf, id: Int, at: Int) -> Int = match of(state.pid(), id) {
+  none => -22,
+  some(t) => if user.give(m, at, shown(t)) then 0 else -14,
+}
+
+fn missed(id: Int) -> Int = match of(state.pid(), id) {
+  none => -22,
+  some(t) => int.min(t.over, 2147483647),
+}
+
+fn set(mut m: Buf, id: Int, flags: Int, new: Int, old: Int) -> Int =
+  if new == 0 then -22
+  else if not user.fits(m, new, 32) then -14
+  else match (user.time_at(m, new), user.time_at(m, new + 16)) {
+    (some(every), some(first)) => match of(state.pid(), id) {
+      none => -22,
+      some(t) => {
+        let before = shown(t)
+        let next = if first == 0 then 0 else if int.band(flags, 1) != 0 then first else read(t) + first
+        TICKERS[key(t.pid, id)] = { ...t, next: next, every: every, over: 0 }
+        state.stir()
+        if old != 0 and not user.give(m, old, before) then -14 else 0
+      },
+    },
+    _ => -22,
+  }
+
+fn dropped(id: Int) -> Int =
+  if of(state.pid(), id) == none then -22
+  else {
+    TICKERS = map.remove(TICKERS, key(state.pid(), id))
+    0
+  }
+
+// The process ended or became another program; neither keeps its timers.
+fn ended(p: Int) -> Unit =
+  if any() then {
+    TICKERS = map.filter(TICKERS, (_, t) => t.pid != p)
+  }
+
+// Signals for the timers whose time has come. One whose last signal still waits
+// to be taken sends no second, and counts what it missed.
+fn due() -> Unit =
+  if any() then for k in map.keys(TICKERS) {
+    match map.get(TICKERS, k) {
+      some(t) if t.next > 0 and t.next <= read(t) => {
+        let times = if t.every > 0 then 1 + (read(t) - t.next) / t.every else 1
+        let who = if t.notify == 4 then t.tid else t.pid
+        let pending = if t.notify == 4 then state.thread(t.tid).pending else state.proc(t.pid).pending
+        let last = state.info(who, t.sig)
+        let waits = int.band(pending, state.sig_bit(t.sig)) != 0 and last.code == -2 and last.pid == t.id
+        let over = if waits then t.over + times else times - 1
+        TICKERS[k] = { ...t, next: if t.every > 0 then t.next + times * t.every else 0, over: over }
+        if t.notify != 1 then {
+          let what = { code: -2, pid: t.id, uid: int.min(over, 2147483647), value: t.value }
+          if t.notify == 4 then state.raise_on(t.tid, t.sig, what) else state.raise_at(t.pid, t.sig, what)
+        }
+      },
+      _ => (),
+    }
+  }
+
+// When the next is due by the clock that does not jump, or 0. One that counts
+// work comes only while its process runs, so none is waited for.
+fn earliest() -> Int =
+  if not any() then 0
+  else map.values(TICKERS) |> list.filter((t) => t.next > 0 and not counts_work(t.clock)) |> list.fold(0, (at, t) => {
+    let then_at = int.max(state.mono() + t.next - read(t), 1)
+    if at == 0 or then_at < at then then_at else at
+  })
