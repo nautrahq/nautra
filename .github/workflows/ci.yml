@@ -13,7 +13,32 @@ permissions:
   contents: read
 
 jobs:
+  # A pull request runs the jobs its files can affect (scripts/ci_scope.py);
+  # a push to main runs them all. The links between the pages are checked
+  # here, on every change: it takes a second and needs nothing built.
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.files.outputs.suite || 'true' }}
+      engine: ${{ steps.files.outputs.engine || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out as its merge into the base, whose
+          # first parent is the base.
+          fetch-depth: 2
+      - run: python3 scripts/doc_links.py
+      - run: python3 scripts/ci_scope.py --test
+      - id: files
+        if: github.event_name == 'pull_request'
+        run: |
+          set -o pipefail
+          git diff --name-only --no-renames HEAD^1 HEAD | tee /dev/stderr | python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+
   linux:
+    needs: scope
+    if: needs.scope.outputs.suite == 'true'
     strategy:
       # One architecture's failure says nothing about the other's.
       fail-fast: false
@@ -107,6 +132,8 @@ jobs:
 
   # A Linux image under the same grants, attacked from inside.
   linux-guest:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +159,8 @@ jobs:
         run: "! LEAK=1 python3 scripts/linux_guest.py target/nautra"
 
   kernel:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -165,6 +194,8 @@ jobs:
           done
 
   compat:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -185,6 +216,8 @@ jobs:
         run: python3 scripts/compat.py target/nautra --floor kernel/check/compat-floor.txt
 
   real-use:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -217,6 +250,8 @@ jobs:
         run: "! python3 scripts/real_use.py target/nautra --only apt --no-network"
 
   kernel-cpu:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -250,6 +285,8 @@ jobs:
 
   # The parts of the engine that ask macOS for something Linux has not.
   macos-engine:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
