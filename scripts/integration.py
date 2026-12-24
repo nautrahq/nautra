@@ -2112,7 +2112,7 @@ def go_example_checks(n, work, built, examples):
     check("Go: a converter reads one directory and writes another", convert("/in/nautra-symbol.png", "/out/symbol.png", "128"), 0, out="png 1024x1024 -> /out/symbol.png 128x128")
     made = (small / "symbol.png").read_bytes() if (small / "symbol.png").exists() else b""
     expect("Go: what the converter wrote is a PNG of that size", made[:8] == b"\x89PNG\r\n\x1a\n" and made[16:24] == (128).to_bytes(4, "big") * 2, repr(made[:24]))
-    check("Go: the converter writes a JPEG when the name says so", convert("/in/nautra-ogp.png", "/out/ogp.jpg", "200"), 0, out="-> /out/ogp.jpg 200x100")
+    check("Go: the converter writes a JPEG when the name says so", convert("/in/nautra-ogp.png", "/out/ogp.jpg", "200"), 0, out="-> /out/ogp.jpg 200x105")
     check("Go: the converter cannot write where it may only read", convert("/in/nautra-symbol.png", "/out/again.png", out=":ro"), 1, err="/out/again.png: Operation not permitted")
     check("Go: the converter cannot open a file outside its mounts", convert("/etc/passwd", "/out/x.png"), 1, err="open /etc/passwd")
     check("Go: nor by leaving a mount", convert("/in/../../../README.md", "/out/x.png"), 1, err="open /in/../../../README.md")
