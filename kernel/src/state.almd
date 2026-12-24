@@ -286,6 +286,9 @@ fn drop_space(s: Int) -> Unit = {
 
 fn all_spaces() -> List[Int] = map.keys(SPACES)
 
+// How much of the space a stack may grow to: Linux's default RLIMIT_STACK.
+let STACK_ROOM = 8388608
+
 fn room_of(s: Space) -> room.Room = { end: s.top, gaps: s.gaps }
 
 fn put_room(s: Int, r: room.Room) -> Unit = {

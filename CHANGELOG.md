@@ -78,6 +78,20 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- A program built on Bun, Claude Code among them, starts and answers on a
+  Linux guest given enough memory (`-m`). What kept it from it were these,
+  now answered as Linux answers them:
+  - `madvise`, `msync` and `mincore` on memory that is not mapped say
+    `ENOMEM`; before, they said it was done.
+  - Nothing is mapped below 64 KiB: a mapping placed there (`MAP_FIXED`) is
+    refused with `EPERM`, and `/proc/sys/vm/mmap_min_addr` says so. The
+    kernel's own code that a signal handler returns by was there, and is now
+    above the stack.
+  - The standard streams of a run are pipes, as they are under Docker without
+    `-t`, and without `-i` the input is `/dev/null`; before, they were
+    character devices that no program knows. Input that arrives is told to a
+    program that waits for a change with `EPOLLET`, once for each arrival.
+    `epoll_ctl` refuses `/dev/null`, `/dev/zero` and `/dev/full` with `EPERM`.
 - `FMOV` of a constant to lanes of 16 bits put the constant of 32 bits there,
   and `SQDMULL`, `SQDMLAL` and `SQDMLSL` of two lanes of -32768 gave a result
   one too large.

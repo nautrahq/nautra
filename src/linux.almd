@@ -160,6 +160,7 @@ effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pair
   if why != "" and not quiet then eprintln("nautra: --warm: ${shown} starts anew each time: ${why}")
   let words = layered
     + (if until_idle then ["--until-idle"] else [])
+    + (if g.stdin or kept != "" then [] else ["--no-input"])
     + (kernel_names(g) |> list.flat_map((name) => ["--name", name]))
     + started
     + (g.mounts |> list.enumerate |> list.flat_map(((k, mt)) => ["--mount", "${MOUNTS}/${k}:${mt.guest}${if mt.readonly then ":ro" else ""}"]))

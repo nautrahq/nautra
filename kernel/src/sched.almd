@@ -23,7 +23,7 @@ import fs
 import io
 import random
 
-type Fresh = { ino: Int, path: String, args: List[String], envs: List[String], memory: Int, uid: Int, gid: Int, groups: List[Int], cwd: Int }
+type Fresh = { ino: Int, path: String, args: List[String], envs: List[String], memory: Int, uid: Int, gid: Int, groups: List[Int], cwd: Int, input: Bool }
 
 let START = 67108864
 
@@ -621,7 +621,7 @@ fn signal_info(sig: Int, what: state.Info) -> Bytes = {
   bytes.freeze(b)
 }
 
-fn frame_size() -> Int = 4720
+fn frame_size() -> Int = elf.SIGNAL_FRAME
 
 fn framed(mut m: Buf, mut regs: Buf, sig: Int, a: state.Action, what: state.Info, saved_mask: Int) -> Bool = {
   let t = state.me()
@@ -654,7 +654,7 @@ fn framed(mut m: Buf, mut regs: Buf, sig: Int, a: state.Action, what: state.Info
     cpu.set_x(regs, 1, at)
     cpu.set_x(regs, 2, at + 128)
     cpu.set_x(regs, 29, at + 4696)
-    cpu.set_x(regs, 30, if int.band(a.flags, 67108864) != 0 and a.restorer != 0 then a.restorer else elf.restorer())
+    cpu.set_x(regs, 30, if int.band(a.flags, 67108864) != 0 and a.restorer != 0 then a.restorer else elf.restorer(state.space(state.proc(t.pid).space).stack))
     cpu.set_xs(regs, 31, at)
     cpu.set_pc(regs, a.handler)
     true
@@ -789,7 +789,8 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   state.become(1)
   nodes.hold(f.cwd)
   for (fd, name) in list.enumerate(["/dev/stdin", "/dev/stdout", "/dev/stderr"]) {
-    state.install(fd, files.opened({ ...state.no_desc(), kind: fd + 1, flags: if fd == 0 then 0 else 1, name: name }), false)
+    let v = if fd == 0 and not f.input then { ...state.no_desc(), kind: state.null_kind(), name: "/dev/null" } else { ...state.no_desc(), kind: fd + 1, flags: if fd == 0 then 0 else 1, name: name }
+    state.install(fd, files.opened(v), false)
   }
   match kernel.planned(f.ino, f.path, f.args |> list.map(bytes.from_string), f.envs |> list.map(bytes.from_string), 0) {
     err(e) => err(match e {

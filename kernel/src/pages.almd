@@ -16,8 +16,8 @@
 // with rights to read or write) but has no frame yet. It gets one, of zeros,
 // the first time it is touched; a page whose word is 0 is not the guest's, and
 // touching it is a bad address, as on Linux.
-// Addresses below 4096 are never the guest's; the rest of the first page is,
-// as it was before (the signal restorer is at 8192).
+// Addresses below 4096 are never the guest's, and nothing is mapped in the
+// rest of the first page either: maps.map_memory refuses it.
 // A page with no frame has never been touched, or was given back: it reads as
 // zeros once it is given one.
 

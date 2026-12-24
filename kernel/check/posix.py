@@ -333,6 +333,46 @@ def memory_given_back_and_moved():
 
 
 @check
+def asked_about_memory_that_is_not_there():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.madvise.argtypes = libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    page, private = 65536, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+
+    def asked(at, size):
+        told = []
+        for call, last in ((libc.madvise, 0), (libc.msync, 1), (libc.mincore, ctypes.create_string_buffer(64))):
+            ctypes.set_errno(0)
+            told.append((call(at, size, last), errno.errorcode.get(ctypes.get_errno())))
+        return told
+
+    held = libc.mmap(None, 3 * page, 3, private, -1, 0)
+    ctypes.memset(held, 1, 3 * page)
+    seen = [asked(0, 4096), asked(held, 3 * page), asked(held + 1, 4096)]
+    libc.munmap(held + page, page)
+    seen += [asked(held, page), asked(held + page, page), asked(held, 3 * page), asked(held + 2 * page, page)]
+    for low in (4096, 8192, 61440):
+        seen.append(asked(low, 4096))
+    ctypes.set_errno(0)
+    seen.append((libc.mmap(8192, 4096, 3, private | 16, -1, 0) == 2**64 - 1, errno.errorcode.get(ctypes.get_errno())))
+    kept = libc.mmap(None, page, 0, private, -1, 0)
+    return seen + [asked(kept, page), libc.madvise(held, page, 4), ctypes.string_at(held, 2)]
+
+
+@check
+def standard_streams_of_a_run_given_no_input():
+    told = [(oct(stat.S_IFMT(os.fstat(fd).st_mode)), os.isatty(fd)) for fd in (0, 1, 2)]
+    found = [told, os.fstat(0).st_rdev, os.readlink("/proc/self/fd/0"), os.read(0, 10), os.lseek(0, 0, 1)]
+    watch = select.epoll()
+    for fd in (0, *(os.open(path, os.O_RDWR) for path in ("/dev/null", "/dev/zero", "/dev/full"))):
+        found.append(named(lambda: watch.register(fd, select.EPOLLIN)))
+    return found
+
+
+@check
 def memory_shared_with_a_child():
     m = mmap.mmap(-1, 8192)
     pid = os.fork()
