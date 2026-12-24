@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What nautra says about itself: the overview, and each command's own usage.
 
-let VERSION = "0.8.0"
+let VERSION = "0.9.0"
 
 // The grants of `run`, as the overview and `run`'s own usage both print them.
 let GRANTS = list.join([
