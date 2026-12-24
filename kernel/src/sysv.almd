@@ -227,6 +227,8 @@ fn waiting_at(id: Int, at: Int, zero: Bool) -> Int =
     map.get(WAITS, t) == some((id, at, zero)) and q.state == state.waiting() and q.done == id + 1 and (q.inside == 192 or q.inside == 193)
   }) |> list.len
 
+fn halves(m: Span, at: Int, n: Int) -> List[Int] = list.range(0, n) |> list.map((k) => user.at_u16(m, at + k * 2))
+
 fn semaphore_control(mut m: Buf, id: Int, at: Int, cmd: Int, arg: Int) -> Int =
   if id < 0 then -22
   else if cmd == 3 or cmd == 19 then {
@@ -266,10 +268,10 @@ fn semaphore_control(mut m: Buf, id: Int, at: Int, cmd: Int, arg: Int) -> Int =
           if not may(s.owner, 2) then -13
           else if not user.fits(m, arg, n * 2) then -14
           else {
-            let new = list.range(0, n) |> list.map((k) => user.at_u16(m, arg + k * 2))
-            if list.any(new, (v) => v > 32767) then -34
+            let given = halves(m, arg, n)
+            if list.any(given, (v) => v > 32767) then -34
             else {
-              SETS[id] = { ...s, changed: seconds(), sems: new |> list.map((v) => { value: v, pid: state.pid() }) }
+              SETS[id] = { ...s, changed: seconds(), sems: given |> list.map((v) => { value: v, pid: state.pid() }) }
               forgiven(id, -1)
               state.stir()
               0

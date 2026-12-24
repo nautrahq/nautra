@@ -914,7 +914,7 @@ fn broken_off(mut m: Buf, mut regs: Buf) -> Unit = {
 // What the caller's filters make of a call: 0 for it to be done, 1 when they
 // have answered it, 2 when the thread that made it is to end.
 fn filtered(mut regs: Buf, nr: Int) -> Int = {
-  let said = seccomp.verdict(state.tid(), seccomp.told(nr, cpu.pc(regs), list.range(0, 6) |> list.map((k) => cpu.x(regs, k))), nr)
+  let said = seccomp.verdict(state.tid(), seccomp.told(nr, cpu.pc(regs), [cpu.x(regs, 0), cpu.x(regs, 1), cpu.x(regs, 2), cpu.x(regs, 3), cpu.x(regs, 4), cpu.x(regs, 5)]), nr)
   let what = int.band(said, 4294901760)
   if what == 2147418112 or what == 2147221504 then 0
   else if what == 327680 or what == 2146435072 or what == 2143289344 then {

@@ -93,7 +93,8 @@ effect fn open_at(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = mat
   some(raw) => {
     let path = bytes.to_string_lossy(raw)
     let nowhere: Result[Int, Int] = err(2)
-    let base = if path == "" then nowhere else if string.starts_with(path, "/") then ok(nodes.root()) else from(fd)
+    let top: Result[Int, Int] = ok(nodes.root())
+    let base = if path == "" then nowhere else if string.starts_with(path, "/") then top else from(fd)
     match base {
       err(e) => state.errno(e),
       ok(dir) => open_from(dir, path, flags, mode, 0)!,

@@ -73,7 +73,10 @@ fn patched(had: Bytes, c: Change) -> Bytes = {
 fn gathered(mut m: Buf, s: Int, object: Int) -> Unit = {
   let ino = inode_of(object)
   let all = state.space(s).regions |> list.filter((r) => r.object == object)
-  let wrote = all |> list.flat_map((r) => changes(m, r))
+  var wrote: List[Change] = []
+  for r in all {
+    wrote = wrote + changes(m, r)
+  }
   for c in wrote {
     let n = bytes.len(c.now)
     if ino == 0 then {
@@ -196,9 +199,13 @@ fn cut(mut m: Buf, s: Int, from: Int, to: Int) -> Unit = {
   let had = state.space(s).regions
   if list.any(had, (r) => r.at < to and from < r.at + r.size) then {
     gathered_all(m, s)
+    for r in had {
+      if r.at < to and from < r.at + r.size then {
+        stored(m, r)
+        if r.writes then state.latest(r.object, s)
+      }
+    }
     let kept = had |> list.flat_map((r) => if r.at >= to or from >= r.at + r.size then [r] else {
-      stored(m, r)
-      if r.writes then state.latest(r.object, s)
       let below = if r.at < from then [{ ...r, size: from - r.at }] else []
       let above = if r.at + r.size > to then [{ ...r, at: to, size: r.at + r.size - to, off: r.off + to - r.at }] else []
       let pieces = below + above

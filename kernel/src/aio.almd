@@ -60,33 +60,31 @@ fn told(d: Int) -> Unit =
     state.came(state.object(v))
   }
 
-effect fn one(mut m: Buf, op: Int, d: Int, buf: Int, n: Int, off: Int) -> Int = match op {
-  0 => files.read_some(d, m, buf, n, off)!,
-  1 => if not user.fits(m, buf, n) then -14 else files.write_some(d, user.span(m, buf, buf + n), 0, n, off)!,
-  2 => 0,
-  3 => 0,
-  6 => 0,
-  7 => pieces(m, d, buf, n, off, false)!,
-  8 => pieces(m, d, buf, n, off, true)!,
-  _ => -22,
+effect fn plain(mut m: Buf, op: Int, d: Int, buf: Int, n: Int, off: Int) -> Int = {
+  if n <= 0 then 0
+  else if op == 0 then files.read_some(d, m, buf, n, off)!
+  else if not user.fits(m, buf, n) then -14
+  else {
+    let src = user.span(m, buf, buf + n)
+    files.write_some(d, src, 0, n, off)!
+  }
 }
 
+// The stretches of a vector one after another, up to the first that is not
+// done whole.
 effect fn pieces(mut m: Buf, d: Int, at: Int, n: Int, off: Int, writes: Bool) -> Int = {
-  if n < 0 or n > 1024 then -22
-  else if not user.fits(m, at, n * 16) then -14
-  else {
-    var sum = 0
-    var over = false
-    for k in 0..<n {
-      let len = user.long(m, at + k * 16 + 8)
-      if not over and len > 0 then {
-        let r = one(m, if writes then 1 else 0, d, user.long(m, at + k * 16), len, off + sum)!
-        over = r < len
-        sum = if r >= 0 then sum + r else if sum == 0 then r else sum
-      }
-    }
-    sum
+  let op = if writes then 1 else 0
+  var sum = 0
+  var k = if n < 0 or n > 1024 or not user.fits(m, at, n * 16) then n + 1 else 0
+  let unfit = k > n
+  while k < n {
+    let len = user.long(m, at + k * 16 + 8)
+    let from = user.long(m, at + k * 16)
+    let r = plain(m, op, d, from, len, off + sum)!
+    sum = if r >= 0 then sum + r else if sum == 0 then r else sum
+    k = if r < len then n else k + 1
   }
+  if n < 0 or n > 1024 then -22 else if unfit then -14 else sum
 }
 
 fn finished(k: Int, d: Done) -> Unit = {
@@ -120,7 +118,12 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
           let _ = user.give_word(m, block + 8, 0)
           if op == 5 then waits_more(key(ctx), { data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell })
           else {
-            let r = one(m, op, state.desc_of(fd), user.long(m, block + 24), user.long(m, block + 32), user.long(m, block + 40))!
+            let d = state.desc_of(fd)
+            let buf = user.long(m, block + 24)
+            let size = user.long(m, block + 32)
+            let off = user.long(m, block + 40)
+            // FSYNC, FDSYNC and NOOP have nothing left to do.
+            let r = if op < 2 then plain(m, op, d, buf, size, off)! else if op > 6 then pieces(m, d, buf, size, off, op == 8)! else 0
             finished(key(ctx), { data: data, block: block, result: r })
             told(tell)
             state.stir()
