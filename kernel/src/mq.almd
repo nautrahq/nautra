@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+// POSIX message queues: named, each message with a priority, and read through a
+// descriptor that can be waited on like any other.
+import self.state
+import self.user
+
+type Message = { priority: Int, data: Bytes }
+
+type Notify = { pid: Int, how: Int, sig: Int, value: Int }
+
+type Queue = { name: String, mode: Int, uid: Int, gid: Int, most: Int, size: Int, all: List[Message], linked: Bool, open: Int, tell: Notify }
+
+var QUEUES: Map[Int, Queue] = map.new()
+
+fn start() -> Unit = {
+  QUEUES = map.new()
+}
+
+fn any() -> Bool = map.len(QUEUES) > 0
+
+fn no_one() -> Notify = { pid: 0, how: 0, sig: 0, value: 0 }
+
+fn by_name(name: String) -> Int = map.keys(QUEUES) |> list.find((id) => match map.get(QUEUES, id) {
+  some(q) => q.linked and q.name == name,
+  none => false,
+}) ?? 0
+
+fn named(m: Span, at: Int) -> Result[String, Int] = match user.text_at(m, at, 256) {
+  none => err(if user.fits(m, at, 1) then 36 else 14),
+  some(b) => {
+    let name = bytes.to_string_lossy(b)
+    if name == "" then err(2) else if string.contains(name, "/") or name == "." or name == ".." then err(13) else ok(name)
+  },
+}
+
+fn may(q: Queue, want: Int) -> Bool = {
+  let p = state.us()
+  let shift = if p.euid == q.uid then 6 else if p.egid == q.gid or list.contains(p.groups, q.gid) then 3 else 0
+  int.band(p.caps, 1) != 0 or int.band(int.bshr(q.mode, shift), want) == want
+}
+
+// The number of the queue to open, and whether a descriptor may be made for it.
+fn opened(m: Span, at: Int, flags: Int, mode: Int, about: Int) -> Result[(Int, String), Int] =
+  if about != 0 and not user.fits(m, about, 64) then err(14)
+  else match named(m, at) {
+    err(e) => err(e),
+    ok(name) => {
+      let had = by_name(name)
+      let want = match int.band(flags, 3) {
+        0 => 4,
+        1 => 2,
+        _ => 6,
+      }
+      if had != 0 then match map.get(QUEUES, had) {
+        some(q) => if int.band(flags, 192) == 192 then err(17) else if int.band(flags, 3) == 3 then err(22) else if not may(q, want) then err(13) else ok((had, name)),
+        none => err(2),
+      }
+      else if int.band(flags, 64) == 0 then err(2)
+      else {
+        let most = if about == 0 then 10 else user.long(m, about + 8)
+        let size = if about == 0 then 8192 else user.long(m, about + 16)
+        if most <= 0 or size <= 0 or most > 10 or size > 8192 then err(22)
+        else {
+          let p = state.us()
+          let id = state.new_id()
+          QUEUES[id] = { name: name, mode: int.band(mode, int.band(511, int.bnot(p.umask))), uid: p.euid, gid: p.egid, most: most, size: size, all: [], linked: true, open: 0, tell: no_one() }
+          ok((id, name))
+        }
+      }
+    },
+  }
+
+fn held(id: Int, by: Int) -> Unit = match map.get(QUEUES, id) {
+  some(q) => if q.open + by <= 0 and not q.linked then QUEUES = map.remove(QUEUES, id) else QUEUES[id] = { ...q, open: q.open + by },
+  none => (),
+}
+
+fn unlinked(m: Span, at: Int) -> Int = match named(m, at) {
+  err(e) => 0 - e,
+  ok(name) => match map.get(QUEUES, by_name(name)) {
+    none => -2,
+    some(q) => if int.band(state.us().caps, 1) == 0 and state.us().euid != q.uid then -13 else {
+      let id = by_name(name)
+      QUEUES[id] = { ...q, linked: false }
+      held(id, 0)
+      0
+    },
+  },
+}
+
+// Until when a call waits: a time of the day, or none for as long as it takes.
+fn until(m: Span, at: Int) -> Result[Int, Int] =
+  if at == 0 then ok(-1)
+  else match user.time_at(m, at) {
+    some(ns) => ok(int.max(ns - state.now(), 0)),
+    none => err(if user.fits(m, at, 16) then 22 else 14),
+  }
+
+fn waits(v: state.Desc, ns: Int) -> Int =
+  if int.band(v.flags, state.nonblock()) != 0 then -11
+  else {
+    let r = state.pause(ns)
+    if r == 0 then -110 else r
+  }
+
+fn of(v: state.Desc) -> Option[Queue] = if v.kind == state.mail_kind() then map.get(QUEUES, v.id) else none
+
+fn sent(m: Span, v: state.Desc, at: Int, n: Int, priority: Int, timeout: Int) -> Int = match until(m, timeout) {
+  err(e) => 0 - e,
+  ok(ns) => if priority < 0 or priority >= 32768 then -22 else match of(v) {
+    none => -9,
+    some(q) => if int.band(v.flags, 3) == 0 then -9
+      else if n < 0 or n > q.size then -90
+      else if not user.fits(m, at, n) then -14
+      else if list.len(q.all) >= q.most then waits(v, ns)
+      else {
+        let before = q.all |> list.take_while((x) => x.priority >= priority)
+        let first = q.all == []
+        let tells = first and q.tell.pid != 0
+        QUEUES[v.id] = { ...q, all: before + [{ priority: priority, data: user.span(m, at, at + n) }] + list.drop(q.all, list.len(before)), tell: if tells then no_one() else q.tell }
+        if tells and q.tell.how == 0 then state.raise_at(q.tell.pid, q.tell.sig, { code: -3, pid: state.pid(), uid: state.us().uid, value: q.tell.value })
+        state.came(state.object(v))
+        0
+      },
+  },
+}
+
+fn received(mut m: Buf, v: state.Desc, at: Int, n: Int, priority_at: Int, timeout: Int) -> Int = match until(m, timeout) {
+  err(e) => 0 - e,
+  ok(ns) => match of(v) {
+    none => -9,
+    some(q) => if int.band(v.flags, 3) == 1 then -9
+      else if n < q.size then -90
+      else match q.all {
+        [] => waits(v, ns),
+        [x, ..rest] => {
+          QUEUES[v.id] = { ...q, all: rest }
+          state.went(state.object(v))
+          if not user.give(m, at, x.data) or (priority_at != 0 and not user.give_word(m, priority_at, x.priority)) then -14 else bytes.len(x.data)
+        },
+      },
+  },
+}
+
+fn notify(m: Span, v: state.Desc, at: Int) -> Int =
+  if at != 0 and not user.fits(m, at, 64) then -14
+  else {
+    let how = if at == 0 then 1 else user.int32(m, at + 12)
+    let sig = if at == 0 then 0 else user.int32(m, at + 8)
+    if at != 0 and (not list.contains([0, 1], how) or (how == 0 and (sig < 0 or sig > 64))) then -22
+    else match of(v) {
+      none => -9,
+      some(q) => if at == 0 then {
+        if q.tell.pid == state.pid() then QUEUES[v.id] = { ...q, tell: no_one() }
+        0
+      }
+      else if q.tell.pid != 0 then -16
+      else {
+        QUEUES[v.id] = { ...q, tell: { pid: state.pid(), how: how, sig: sig, value: user.long(m, at) } }
+        0
+      },
+    }
+  }
+
+fn left_by(p: Int, id: Int) -> Unit = match map.get(QUEUES, id) {
+  some(q) if q.tell.pid == p => {
+    QUEUES[id] = { ...q, tell: no_one() }
+  },
+  _ => (),
+}
+
+fn attributes(v: state.Desc) -> Option[Bytes] = of(v) |> option.map((q) => user.longs([int.band(v.flags, state.nonblock()), q.most, q.size, list.len(q.all), 0, 0, 0, 0]))
+
+fn ready(v: state.Desc) -> Int = match of(v) {
+  some(q) => int.bor(if q.all != [] and int.band(v.flags, 3) != 1 then 65 else 0, if list.len(q.all) < q.most and int.band(v.flags, 3) != 0 then 260 else 0),
+  none => 0,
+}

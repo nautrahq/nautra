@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: Apache-2.0
+// System V's shared memory, semaphores and message queues: named by a number
+// any process may know, and there until one of them removes them.
+import self.maps
+import self.state
+import self.user
+
+type Owner = { key: Int, uid: Int, gid: Int, cuid: Int, cgid: Int, mode: Int }
+
+type Segment = { owner: Owner, size: Int, object: Int, attached: Int, detached: Int, changed: Int, maker: Int, last: Int, ends: Bool }
+
+type Sem = { value: Int, pid: Int }
+
+type Semaphores = { owner: Owner, sems: List[Sem], used: Int, changed: Int }
+
+type Message = { kind: Int, data: Bytes }
+
+type Queue = { owner: Owner, all: List[Message], held: Int, room: Int, sent: Int, received: Int, changed: Int, sender: Int, receiver: Int }
+
+type Step = { at: Int, by: Int, flags: Int }
+
+var SEGMENTS: Map[Int, Segment] = map.new()
+
+var SETS: Map[Int, Semaphores] = map.new()
+
+var QUEUES: Map[Int, Queue] = map.new()
+
+// What each process's exit gives back, by process and set.
+var UNDO: Map[Int, Map[Int, Int]] = map.new()
+
+// The semaphore a waiting thread waits at, and whether for it to be zero.
+var WAITS: Map[Int, (Int, Int, Bool)] = map.new()
+
+var NEXT: List[Int] = [0, 0, 0]
+
+fn start() -> Unit = {
+  SEGMENTS = map.new()
+  SETS = map.new()
+  QUEUES = map.new()
+  UNDO = map.new()
+  WAITS = map.new()
+  NEXT = [0, 0, 0]
+}
+
+fn any() -> Bool = map.len(SEGMENTS) + map.len(SETS) + map.len(QUEUES) > 0
+
+fn new_number(kind: Int) -> Int = {
+  let n = list.get(NEXT, kind) ?? 0
+  NEXT = list.enumerate(NEXT) |> list.map(((k, v)) => if k == kind then v + 1 else v)
+  n
+}
+
+fn seconds() -> Int = state.now() / 1000000000
+
+fn capable() -> Bool = int.band(state.us().caps, 1) != 0
+
+fn owned(key: Int, flags: Int) -> Owner = {
+  let p = state.us()
+  { key: key, uid: p.euid, gid: p.egid, cuid: p.euid, cgid: p.egid, mode: int.band(flags, 511) }
+}
+
+// want is 4 to read and 2 to change.
+fn may(o: Owner, want: Int) -> Bool = {
+  let p = state.us()
+  let shift = if p.euid == o.uid or p.euid == o.cuid then 6 else if list.any([o.gid, o.cgid], (g) => g == p.egid or list.contains(p.groups, g)) then 3 else 0
+  capable() or int.band(int.bshr(o.mode, shift), want) == want
+}
+
+fn masters(o: Owner) -> Bool = {
+  let p = state.us()
+  capable() or p.euid == o.uid or p.euid == o.cuid
+}
+
+fn shown(id: Int, o: Owner, more: Int) -> Bytes = user.words([o.key, o.uid, o.gid, o.cuid, o.cgid, o.mode + more, id / 32768, 0]) + bytes.zeros(16)
+
+fn regiven(m: Span, at: Int, o: Owner) -> Owner = { ...o, uid: user.word(m, at + 4), gid: user.word(m, at + 8), mode: int.band(user.word(m, at + 20), 511) }
+
+// The number under a key: one that is there, or one made by make.
+fn found(key: Int, flags: Int, all: List[(Int, Owner)], fits: (Int) -> Bool, make: () -> Int) -> Int = {
+  let had = if key == 0 then none else list.find(all, ((_, o)) => o.key == key)
+  match had {
+    none => if key != 0 and int.band(flags, 512) == 0 then -2 else make(),
+    some((id, o)) => if int.band(flags, 1536) == 1536 then -17
+      else if not may(o, int.band(int.bor(int.bshr(flags, 6), int.bor(int.bshr(flags, 3), flags)), 6)) then -13
+      else if not fits(id) then -22
+      else id,
+  }
+}
+
+// ---- shared memory
+
+fn segment(id: Int) -> Option[Segment] = {
+  swept()
+  map.get(SEGMENTS, id)
+}
+
+// A segment removed while attached goes with the last process that has it.
+fn swept() -> Unit =
+  for id in map.keys(SEGMENTS) {
+    match map.get(SEGMENTS, id) {
+      some(s) if s.ends and state.users(s.object) <= 0 => {
+        SEGMENTS = map.remove(SEGMENTS, id)
+      },
+      _ => (),
+    }
+  }
+
+fn attaches(s: Segment) -> Int = state.users(s.object) - (if s.ends then 0 else 1)
+
+fn memory(key: Int, size: Int, flags: Int) -> Int = {
+  swept()
+  let all = map.keys(SEGMENTS) |> list.flat_map((id) => match map.get(SEGMENTS, id) {
+    some(s) if not s.ends => [(id, s.owner)],
+    _ => [],
+  })
+  found(key, flags, all, (id) => size <= ((map.get(SEGMENTS, id) |> option.map((s) => s.size)) ?? 0), () => {
+    if size < 1 then -22
+    else if size > 2147418112 or not maps.allowed(state.ours(), size) then -12
+    else {
+      let id = new_number(0)
+      let object = state.new_id()
+      state.put_shared(object, bytes.zeros(user.page(size)))
+      let _ = state.use_shared(object, 1)
+      SEGMENTS[id] = { owner: owned(key, flags), size: size, object: object, attached: 0, detached: 0, changed: seconds(), maker: state.pid(), last: 0, ends: false }
+      id
+    }
+  })
+}
+
+fn attach(mut m: Buf, id: Int, at: Int, flags: Int) -> Int = match segment(id) {
+  none => -22,
+  some(s) => {
+    let reads = int.band(flags, 4096) != 0
+    let want = if int.band(flags, 8192) != 0 then at - int.band(at, 4095) else at
+    if id < 0 or int.band(want, 4095) != 0 or (at == 0 and int.band(flags, 16384) != 0) then -22
+    else if not may(s.owner, if reads then 4 else 6) then -13
+    else {
+      let r = maps.attached(m, s.object, user.page(s.size), want, int.band(flags, 16384) != 0, not reads)
+      if r > 0 then SEGMENTS[id] = { ...s, attached: seconds(), last: state.pid() }
+      r
+    }
+  },
+}
+
+fn detach(mut m: Buf, at: Int) -> Int = {
+  let objects = map.values(SEGMENTS) |> list.map((s) => s.object)
+  match list.find(state.ours().regions, (r) => r.at - r.off == at and list.contains(objects, r.object)) {
+    none => -22,
+    some(r) => {
+      for piece in state.ours().regions |> list.filter((x) => x.object == r.object and x.at - x.off == at) {
+        let _ = maps.unmap(m, piece.at, piece.size)
+      }
+      for id in map.keys(SEGMENTS) {
+        match map.get(SEGMENTS, id) {
+          some(s) if s.object == r.object => {
+            SEGMENTS[id] = { ...s, detached: seconds(), last: state.pid() }
+          },
+          _ => (),
+        }
+      }
+      swept()
+      0
+    },
+  }
+}
+
+fn told_memory(id: Int, s: Segment) -> Bytes =
+  shown(id, s.owner, if s.ends then 512 else 0) + user.longs([s.size, s.attached, s.detached, s.changed]) + user.words([s.maker, s.last]) + user.longs([attaches(s), 0, 0])
+
+fn highest(all: List[Int]) -> Int = list.fold(all, 0, int.max)
+
+fn memory_control(mut m: Buf, id: Int, cmd: Int, at: Int) -> Int = {
+  swept()
+  if id < 0 or cmd < 0 then -22
+  else if cmd == 3 then (if user.give(m, at, user.longs([-1 - int.bshl(1, 24) + 1, 1, 4096, 4096, -1 - int.bshl(1, 24) + 1, 0, 0, 0, 0])) then highest(map.keys(SEGMENTS)) else -14)
+  else if cmd == 14 then {
+    let pages = map.values(SEGMENTS) |> list.fold(0, (n, s) => n + user.page(s.size) / 4096)
+    if user.give(m, at, user.words([map.len(SEGMENTS), 0]) + user.longs([pages, pages, 0, 0, 0])) then highest(map.keys(SEGMENTS)) else -14
+  }
+  else match map.get(SEGMENTS, id) {
+    none => -22,
+    some(s) => match cmd {
+      0 => if not masters(s.owner) then -1 else if s.ends then 0 else {
+        SEGMENTS[id] = { ...s, ends: true, owner: { ...s.owner, key: 0 } }
+        let _ = state.use_shared(s.object, -1)
+        swept()
+        0
+      },
+      1 => if not user.fits(m, at, 112) then -14 else if not masters(s.owner) then -1 else {
+        SEGMENTS[id] = { ...s, owner: regiven(m, at, s.owner), changed: seconds() }
+        0
+      },
+      11 => if masters(s.owner) then 0 else -1,
+      12 => if masters(s.owner) then 0 else -1,
+      _ => if not list.contains([2, 13, 15], cmd) then -22
+        else if cmd != 15 and not may(s.owner, 4) then -13
+        else if user.give(m, at, told_memory(id, s)) then (if cmd == 2 then 0 else id) else -14,
+    },
+  }
+}
+
+// ---- semaphores
+
+fn semaphores(key: Int, n: Int, flags: Int) -> Int =
+  if n < 0 or n > 32000 then -22
+  else found(key, flags, map.keys(SETS) |> list.map((id) => (id, set_of(id).owner)), (id) => n <= list.len(set_of(id).sems), () => {
+    if n == 0 then -22
+    else {
+      let id = new_number(1)
+      SETS[id] = { owner: owned(key, flags), sems: list.repeat({ value: 0, pid: 0 }, n), used: 0, changed: seconds() }
+      id
+    }
+  })
+
+fn set_of(id: Int) -> Semaphores = map.get(SETS, id) ?? { owner: { key: 0, uid: 0, gid: 0, cuid: 0, cgid: 0, mode: 0 }, sems: [], used: 0, changed: 0 }
+
+fn undo_key(p: Int, id: Int) -> Int = p * 2147483648 + id
+
+fn forgiven(id: Int, at: Int) -> Unit =
+  for k in map.keys(UNDO) {
+    if k % 2147483648 == id then UNDO[k] = if at < 0 then map.new() else map.remove(map.get(UNDO, k) ?? map.new(), at)
+  }
+
+fn waiting_at(id: Int, at: Int, zero: Bool) -> Int =
+  map.keys(WAITS) |> list.filter((t) => {
+    let q = state.thread(t)
+    map.get(WAITS, t) == some((id, at, zero)) and q.state == state.waiting() and q.done == id + 1 and (q.inside == 192 or q.inside == 193)
+  }) |> list.len
+
+fn semaphore_control(mut m: Buf, id: Int, at: Int, cmd: Int, arg: Int) -> Int =
+  if id < 0 then -22
+  else if cmd == 3 or cmd == 19 then {
+    let all = map.values(SETS) |> list.fold(0, (n, s) => n + list.len(s.sems))
+    if user.give(m, arg, user.words([1024000000, 32000, 1024000000, 1024000000, 32000, 500, 500, if cmd == 19 then map.len(SETS) else 20, 32767, if cmd == 19 then all else 32767])) then highest(map.keys(SETS)) else -14
+  }
+  else match map.get(SETS, id) {
+    none => -22,
+    some(s) => {
+      let one = list.get(s.sems, at) ?? { value: 0, pid: 0 }
+      let there = at >= 0 and at < list.len(s.sems)
+      match cmd {
+        0 => if not masters(s.owner) then -1 else {
+          SETS = map.remove(SETS, id)
+          forgiven(id, -1)
+          state.stir()
+          0
+        },
+        1 => if not user.fits(m, arg, 88) then -14 else if not masters(s.owner) then -1 else {
+          SETS[id] = { ...s, owner: regiven(m, arg, s.owner), changed: seconds() }
+          0
+        },
+        16 => {
+          let v = user.signed(arg)
+          if v < 0 or v > 32767 then -34
+          else if not there then -22
+          else if not may(s.owner, 2) then -13
+          else {
+            SETS[id] = { ...s, changed: seconds(), sems: list.enumerate(s.sems) |> list.map(((k, x)) => if k == at then { value: v, pid: state.pid() } else x) }
+            forgiven(id, at)
+            state.stir()
+            0
+          }
+        },
+        17 => {
+          let n = list.len(s.sems)
+          if not may(s.owner, 2) then -13
+          else if not user.fits(m, arg, n * 2) then -14
+          else {
+            let new = list.range(0, n) |> list.map((k) => user.at_u16(m, arg + k * 2))
+            if list.any(new, (v) => v > 32767) then -34
+            else {
+              SETS[id] = { ...s, changed: seconds(), sems: new |> list.map((v) => { value: v, pid: state.pid() }) }
+              forgiven(id, -1)
+              state.stir()
+              0
+            }
+          }
+        },
+        13 => {
+          var out = bytes.buf(list.len(s.sems) * 2)
+          for (k, x) in list.enumerate(s.sems) {
+            bytes.put_int(out, k * 2, x.value, U16Le)
+          }
+          if not may(s.owner, 4) then -13 else if user.give(m, arg, out) then 0 else -14
+        },
+        _ => if list.contains([2, 18, 20], cmd) then {
+          if cmd != 20 and not may(s.owner, 4) then -13
+          else if user.give(m, arg, shown(id, s.owner, 0) + user.longs([s.used, s.changed, list.len(s.sems), 0, 0])) then (if cmd == 2 then 0 else id)
+          else -14
+        }
+        else if not list.contains([11, 12, 14, 15], cmd) then -22
+        else if not may(s.owner, 4) then -13
+        else if not there then -22
+        else match cmd {
+          11 => one.pid,
+          12 => one.value,
+          14 => waiting_at(id, at, false),
+          _ => waiting_at(id, at, true),
+        },
+      }
+    },
+  }
+
+fn operate(m: Span, id: Int, at: Int, n: Int, timeout: Int) -> Int = {
+  let wait = if timeout == 0 then some(-1) else user.time_at(m, timeout)
+  if timeout != 0 and not user.fits(m, timeout, 16) then -14
+  else if int.band(n, 4294967295) > 500 then -7
+  else if id < 0 or n < 1 then -22
+  else if not user.fits(m, at, n * 6) then -14
+  else if wait == none then -22
+  else match map.get(SETS, id) {
+    // One that waited at a set that was removed is told so.
+    none => if state.me().done == id + 1 then -43 else -22,
+    some(s) => {
+      let steps = list.range(0, n) |> list.map((k) => {
+        let v = user.at_u16(m, at + k * 6 + 2)
+        { at: user.at_u16(m, at + k * 6), by: if v >= 32768 then v - 65536 else v, flags: user.at_u16(m, at + k * 6 + 4) }
+      })
+      if list.any(steps, (o) => o.at >= list.len(s.sems)) then -27
+      else if not may(s.owner, if list.any(steps, (o) => o.by != 0) then 2 else 4) then -13
+      else stepped(id, s, steps, wait ?? -1)
+    },
+  }
+}
+
+fn stepped(id: Int, s: Semaphores, steps: List[Step], wait: Int) -> Int = {
+  var now: Map[Int, Int] = map.new()
+  var stuck: Option[Step] = none
+  var over = false
+  for o in steps {
+    let had = map.get(now, o.at) ?? (list.get(s.sems, o.at) ?? { value: 0, pid: 0 }).value
+    if stuck == none and not over then {
+      if (o.by == 0 and had != 0) or had + o.by < 0 then stuck = some(o)
+      else if had + o.by > 32767 then over = true
+      else now[o.at] = had + o.by
+    }
+  }
+  match stuck {
+    some(o) => if int.band(o.flags, 2048) != 0 then -11 else {
+      WAITS[state.tid()] = (id, o.at, o.by == 0)
+      state.put_thread({ ...state.me(), done: id + 1 })
+      let r = state.pause(wait)
+      if r == 0 then -11 else r
+    },
+    none => if over then -34 else {
+      let me = state.pid()
+      let touched = steps |> list.map((o) => o.at)
+      SETS[id] = { ...s, used: seconds(), sems: list.enumerate(s.sems) |> list.map(((k, x)) => if list.contains(touched, k) then { value: map.get(now, k) ?? x.value, pid: me } else x) }
+      for o in steps {
+        if int.band(o.flags, 4096) != 0 and o.by != 0 then {
+          let mine = map.get(UNDO, undo_key(me, id)) ?? map.new()
+          UNDO[undo_key(me, id)] = map.set(mine, o.at, (map.get(mine, o.at) ?? 0) - o.by)
+        }
+      }
+      WAITS = map.remove(WAITS, state.tid())
+      state.stir()
+      0
+    },
+  }
+}
+
+fn ended(p: Int) -> Unit =
+  if map.len(UNDO) > 0 then for k in map.keys(UNDO) {
+    if k / 2147483648 == p then {
+      let id = k % 2147483648
+      let mine = map.get(UNDO, k) ?? map.new()
+      match map.get(SETS, id) {
+        some(s) => {
+          SETS[id] = { ...s, used: seconds(), sems: list.enumerate(s.sems) |> list.map(((at, x)) => if map.contains(mine, at) then { value: int.max(0, int.min(32767, x.value + (map.get(mine, at) ?? 0))), pid: p } else x) }
+          state.stir()
+        },
+        none => (),
+      }
+      UNDO = map.remove(UNDO, k)
+    }
+  }
+
+// ---- messages
+
+fn queue(key: Int, flags: Int) -> Int =
+  found(key, flags, map.keys(QUEUES) |> list.flat_map((id) => match map.get(QUEUES, id) {
+    some(q) => [(id, q.owner)],
+    none => [],
+  }), (_) => true, () => {
+    let id = new_number(2)
+    QUEUES[id] = { owner: owned(key, flags), all: [], held: 0, room: 16384, sent: 0, received: 0, changed: seconds(), sender: 0, receiver: 0 }
+    id
+  })
+
+fn queue_control(mut m: Buf, id: Int, cmd: Int, at: Int) -> Int =
+  if id < 0 or cmd < 0 then -22
+  else if cmd == 3 or cmd == 12 then {
+    let all = map.values(QUEUES)
+    let (pool, many, tops) = if cmd == 12 then (list.len(all), list.fold(all, 0, (n, q) => n + list.len(q.all)), list.fold(all, 0, (n, q) => n + q.held)) else (512000, 16384, 16384)
+    if user.give(m, at, user.words([pool, many, 8192, 16384, 32000, 16, tops]) + bytes.zeros(4)) then highest(map.keys(QUEUES)) else -14
+  }
+  else match map.get(QUEUES, id) {
+    none => -22,
+    some(q) => match cmd {
+      0 => if not masters(q.owner) then -1 else {
+        QUEUES = map.remove(QUEUES, id)
+        state.stir()
+        0
+      },
+      1 => if not user.fits(m, at, 120) then -14 else if not masters(q.owner) then -1 else if user.long(m, at + 88) > 16384 and user.long(m, at + 88) > q.room then -1 else {
+        QUEUES[id] = { ...q, owner: regiven(m, at, q.owner), room: user.long(m, at + 88), changed: seconds() }
+        state.stir()
+        0
+      },
+      _ => if not list.contains([2, 11, 13], cmd) then -22
+        else if cmd != 13 and not may(q.owner, 4) then -13
+        else if user.give(m, at, shown(id, q.owner, 0) + user.longs([q.sent, q.received, q.changed, q.held, list.len(q.all), q.room]) + user.words([q.sender, q.receiver]) + bytes.zeros(16)) then (if cmd == 2 then 0 else id)
+        else -14,
+    },
+  }
+
+fn waits(id: Int) -> Int = {
+  state.put_thread({ ...state.me(), done: id + 1 })
+  state.blocked()
+}
+
+fn sent(m: Span, id: Int, at: Int, n: Int, flags: Int) -> Int =
+  if not user.fits(m, at, 8) then -14
+  else if id < 0 or n < 0 or n > 8192 or user.long(m, at) < 1 then -22
+  else if not user.fits(m, at + 8, n) then -14
+  else match map.get(QUEUES, id) {
+    none => if state.me().done == id + 1 then -43 else -22,
+    some(q) => if not may(q.owner, 2) then -13
+      else if q.held + n > q.room or list.len(q.all) >= q.room then (if int.band(flags, 2048) != 0 then -11 else waits(id))
+      else {
+        QUEUES[id] = { ...q, all: q.all + [{ kind: user.long(m, at), data: user.span(m, at + 8, at + 8 + n) }], held: q.held + n, sent: seconds(), sender: state.pid() }
+        state.stir()
+        0
+      },
+  }
+
+fn wanted(all: List[Message], kind: Int, flags: Int) -> Int = {
+  let at = if int.band(flags, 16384) != 0 then kind
+    else if kind == 0 then 0
+    else if kind > 0 then (list.enumerate(all) |> list.find(((_, x)) => (x.kind == kind) != (int.band(flags, 8192) != 0)) |> option.map(((k, _)) => k)) ?? -1
+    else {
+      let least = list.fold(all, 0 - kind + 1, (acc, x) => int.min(acc, x.kind))
+      if least > 0 - kind then -1 else (list.enumerate(all) |> list.find(((_, x)) => x.kind == least) |> option.map(((k, _)) => k)) ?? -1
+    }
+  if at >= list.len(all) then -1 else at
+}
+
+fn received(mut m: Buf, id: Int, at: Int, n: Int, kind: Int, flags: Int) -> Int = {
+  let copies = int.band(flags, 16384) != 0
+  if id < 0 or n < 0 or (copies and (int.band(flags, 8192) != 0 or int.band(flags, 2048) == 0 or kind < 0)) then -22
+  else match map.get(QUEUES, id) {
+    none => if state.me().done == id + 1 then -43 else -22,
+    some(q) => {
+      let k = wanted(q.all, kind, flags)
+      if not may(q.owner, 4) then -13
+      else match (if k < 0 then none else list.get(q.all, k)) {
+        none => if int.band(flags, 2048) != 0 then -42 else waits(id),
+        some(x) => {
+          let len = int.min(bytes.len(x.data), n)
+          if len < bytes.len(x.data) and int.band(flags, 4096) == 0 then -7
+          else {
+            if not copies then {
+              QUEUES[id] = { ...q, all: list.take(q.all, k) + list.drop(q.all, k + 1), held: q.held - bytes.len(x.data), received: seconds(), receiver: state.pid() }
+              state.stir()
+            }
+            if user.give_long(m, at, x.kind) and user.give(m, at + 8, bytes.slice(x.data, 0, len)) then len else -14
+          }
+        },
+      }
+    },
+  }
+}
