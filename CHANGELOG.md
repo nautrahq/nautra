@@ -91,6 +91,10 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- Claude Code, a program compiled with Bun, starts in a Linux
+  guest. It asks that nothing be mapped at the lowest addresses, and nautra
+  kept two instructions of its own there and said yes to `madvise` and `msync`
+  where nothing is.
 - What a Linux guest wrote through one of two shared mappings of the same file
   in a process could be lost. Python's `multiprocessing.shared_memory` met it: a
   child that opened by name what its parent had made wrote to it in vain.

@@ -1305,6 +1305,22 @@ def the_newer_of_the_old():
 
 
 @check
+def where_nothing_is():
+    """What the calls on memory say of the lowest pages, of a hole, and of a
+    range set aside with no rights."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    place = lambda at, size, flags: libc.mmap(ctypes.c_void_p(at), ctypes.c_size_t(size), 0, flags, -1, ctypes.c_long(0))
+    whole = place(0, 1 << 20, 0x22)
+    libc.munmap(ctypes.c_void_p(whole + (1 << 19)), ctypes.c_size_t(1 << 18))
+    into = ctypes.create_string_buffer(256)
+    asks = lambda at, size: [raw(233, 28, at, size, 0), raw(233, 28, at, size, 4), raw(227, 26, at, size, 1), raw(232, 27, at, size, into)]
+    low = [asks(at, 4096) for at in (0, 4096, 32768, 65536)]
+    lowest = [errno.errorcode[ctypes.get_errno()] if place(at, 4096, 0x32) == ctypes.c_void_p(-1).value else "placed" for at in (0, 4096)]
+    return low, lowest, asks(whole, 1 << 19), asks(whole + (1 << 19), 4096), asks(whole, 1 << 20)
+
+
+@check
 def every_call_is_answered():
     """The numbers from 0 to 456 a container's kernel says it does not have: on
     arm64, one that needs an argument to be known and the one Docker hides."""

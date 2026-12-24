@@ -836,7 +836,7 @@ fn framed(mut m: Buf, mut regs: Buf, sig: Int, a: state.Action, what: state.Info
     cpu.set_x(regs, 1, at)
     cpu.set_x(regs, 2, at + 128)
     cpu.set_x(regs, 29, at + 4696)
-    cpu.set_x(regs, 30, if int.band(a.flags, 67108864) != 0 and a.restorer != 0 then a.restorer else elf.restorer())
+    cpu.set_x(regs, 30, if int.band(a.flags, 67108864) != 0 and a.restorer != 0 then a.restorer else elf.restorer(state.ours().stack))
     cpu.set_xs(regs, 31, at)
     cpu.set_pc(regs, a.handler)
     true

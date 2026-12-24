@@ -1524,7 +1524,7 @@ fn protected(mut m: Buf, at: Int, len: Int, rights: Int) -> Int =
   }
 
 // Every page of a range is the guest's.
-fn held(m: Span, at: Int, len: Int) -> Bool = len >= 0 and at >= 0 and user.fits(m, at - int.band(at, 4095), user.page(len + int.band(at, 4095)))
+fn held(m: Span, at: Int, len: Int) -> Bool = len >= 0 and at >= 0 and maps.there(m, at - int.band(at, 4095), user.page(at + len))
 
 // What Linux refuses a container that was given no more rights than Docker
 // gives one: the machine's own affairs, other processes' insides, and the calls
@@ -2045,7 +2045,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   230 => if a0 <= 0 or a0 > 7 or a0 == 4 then -22 else 0,
   231 => 0,
   284 => if int.band(a2, int.bnot(1)) != 0 then -22 else if held(m, a0, a1) then 0 else if a1 < 0 then -22 else -12,
-  232 => if int.band(a0, 4095) != 0 then -22 else if a1 < 0 or not user.fits(m, a0, user.page(a1)) then -12 else if user.give(m, a2, bytes.from_list(list.repeat(1, (a1 + 4095) / 4096))) then 0 else -14,
+  232 => if int.band(a0, 4095) != 0 then -22 else if a1 < 0 or not maps.there(m, a0, a0 + user.page(a1)) then -12 else if user.give(m, a2, bytes.from_list(list.repeat(1, (a1 + 4095) / 4096))) then 0 else -14,
   233 => maps.advised(m, a0, a1, a2),
   223 => if state.file(a0).kind < 0 then -9 else if state.file(a0).kind == state.pipe_kind() then -29 else if a3 < 0 or a3 > 5 or a2 < 0 then -22 else 0,
   213 => if state.file(a0).kind < 0 or not files.reads(state.file(a0)) then -9 else if state.file(a0).kind != state.file_kind() then -22 else 0,

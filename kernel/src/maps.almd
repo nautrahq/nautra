@@ -332,7 +332,8 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
   // What processes share is kept in the kernel's own memory, as one block of bytes.
   else if shared and len > 2147418112 then -12
   else if not anonymous and shared and int.band(rights, 2) != 0 and v.kind == state.file_kind() and int.band(v.flags, 3) != 2 then -13
-  else if fixed and (want < 4096 or want + size > reach()) then -12
+  else if fixed and want < 65536 then -1
+  else if fixed and want + size > reach() then -12
   else if rights != 0 and not allowed(s, size) then -12
   else if int.band(flags, 1048576) != 0 and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then -17
   else match placed(s, want, size, fixed) {
@@ -459,9 +460,17 @@ fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int
   }
 }
 
+// Whether something is mapped all the way from from up to to, a range set
+// aside with no rights included.
+fn there(m: Span, from: Int, to: Int) -> Bool = {
+  let s = state.ours()
+  from >= to or (from >= 4096 and pages.all_mapped(m, from, to)) or (from >= base_of(s) and to <= s.top and room.covered(s.gaps, [], from, to) == 0)
+}
+
 fn advised(mut m: Buf, at: Int, len: Int, advice: Int) -> Int =
   if int.band(at, 4095) != 0 or len < 0 or not (advice >= 0 and advice <= 25 and not list.contains([5, 6, 7], advice)) then -22
-  else if advice == 4 and len > 0 and at >= 4096 and pages.all_mapped(m, at, at + len) then {
+  else if not there(m, at, at + user.page(len)) then -12
+  else if advice == 4 and len > 0 then {
     let s = state.us().space
     let size = user.page(len)
     gathered_all(m, s)
@@ -483,7 +492,7 @@ fn synced(mut m: Buf, at: Int, len: Int) -> Int = {
   for r in state.space(state.us().space).regions {
     if r.at < at + user.page(len) and at < r.at + r.size then stored(m, r)
   }
-  0
+  if there(m, at, at + user.page(len)) then 0 else -12
 }
 
 fn place_of(a: Int) -> Int = {
