@@ -3,6 +3,7 @@
 | File | Use |
 |---|---|
 | `nautra-symbol.png`, `nautra-symbol-dark.png` | The symbol alone, transparent, 1024×1024. For 40 px and up. |
+| `nautra-symbol.svg`, `nautra-symbol-dark.svg` | The same as vectors, for showing it large. |
 | `nautra-symbol-small.png` | The simplified symbol, for anything shown under 40 px, such as a favicon. |
 | `nautra-logo-horizontal.png`, `nautra-logo-horizontal-dark.png` | Symbol and wordmark, transparent. |
 | `nautra-cover.png`, `nautra-cover-dark.png` | README header, 1440×606. |

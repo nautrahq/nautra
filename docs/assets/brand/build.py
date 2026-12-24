@@ -6,6 +6,7 @@
 
 source/nautra-brand.pdf holds every form of the logo as vectors, one to a
 page; nothing here redraws or recolours it. Outputs, next to this file:
+    nautra-symbol.svg / -dark.svg               the symbol as vectors, for any size
     nautra-symbol.png / -dark.png               transparent symbol, 1024x1024
     nautra-symbol-small.png                     the form for under 40 px, 1024x1024
     nautra-logo-horizontal.png / -dark.png      symbol + wordmark, transparent
@@ -13,9 +14,11 @@ page; nothing here redraws or recolours it. Outputs, next to this file:
     nautra-ogp.png                              social preview, 1200x630
     nautra-avatar.png                           GitHub organization picture, 512x512
 """
+import ctypes
 from pathlib import Path
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdf_c
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
@@ -47,6 +50,47 @@ def squared(im, side, share):
     return sq
 
 
+def vectors(pdf, number):
+    """The filled paths of one page, as an SVG with the clear edge `squared` leaves."""
+    p = pdf[number - 1]
+    shapes, xs, ys = [], [], []
+    for item in p.get_objects(filter=[pdf_c.FPDF_PAGEOBJ_PATH], max_depth=8):
+        fill, stroke = ctypes.c_int(), ctypes.c_int()
+        pdf_c.FPDFPath_GetDrawMode(item, fill, stroke)
+        if not fill.value:
+            continue
+        if stroke.value:
+            raise SystemExit(f"page {number}: a stroked path, which this does not carry over")
+        r, g, b, a = (ctypes.c_uint() for _ in range(4))
+        pdf_c.FPDFPageObj_GetFillColor(item, r, g, b, a)
+        m = item.get_matrix()
+        d, points = [], []
+        for i in range(pdf_c.FPDFPath_CountSegments(item)):
+            segment = pdf_c.FPDFPath_GetPathSegment(item, i)
+            x, y = ctypes.c_float(), ctypes.c_float()
+            pdf_c.FPDFPathSegment_GetPoint(segment, x, y)
+            px, py = m.on_point(x.value, y.value)
+            at = (px, p.get_height() - py)
+            xs.append(at[0])
+            ys.append(at[1])
+            points.append(f"{at[0]:.2f} {at[1]:.2f}")
+            kind = pdf_c.FPDFPathSegment_GetType(segment)
+            if kind == pdf_c.FPDF_SEGMENT_BEZIERTO:
+                if len(points) == 3:
+                    d.append("C" + " ".join(points))
+                    points = []
+            else:
+                d.append(("M" if kind == pdf_c.FPDF_SEGMENT_MOVETO else "L") + points.pop())
+            if pdf_c.FPDFPathSegment_GetClose(segment):
+                d.append("Z")
+        rule = ' fill-rule="evenodd"' if fill.value == pdf_c.FPDF_FILLMODE_ALTERNATE else ""
+        shapes.append(f'<path fill="#{r.value:02X}{g.value:02X}{b.value:02X}"{rule} d="{"".join(d)}"/>')
+    w, h = max(xs) - min(xs), max(ys) - min(ys)
+    side = max(w, h) / 0.9
+    box = f"{min(xs) - (side - w) / 2:.2f} {min(ys) - (side - h) / 2:.2f} {side:.2f} {side:.2f}"
+    return f'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="{box}">' + "".join(shapes) + "</svg>\n"
+
+
 def save(im, name):
     im.save(HERE / name, optimize=True)
 
@@ -56,6 +100,8 @@ def main():
     for number, name in ((SYMBOL, "nautra-symbol"), (SYMBOL_DARK, "nautra-symbol-dark"),
                          (SYMBOL_SMALL, "nautra-symbol-small")):
         save(squared(cropped(page(pdf, number, 2048)), 1024, 0.9), f"{name}.png")
+        if number != SYMBOL_SMALL:
+            (HERE / f"{name}.svg").write_text(vectors(pdf, number))
     for number, name in ((HORIZONTAL, "nautra-logo-horizontal"),
                          (HORIZONTAL_DARK, "nautra-logo-horizontal-dark")):
         logo = cropped(page(pdf, number, 4096))
