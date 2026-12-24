@@ -201,6 +201,20 @@ fn pipe_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   }
 }
 
+// Up to n bytes from the front of a pipe, taken out of it unless they stay.
+fn pipe_front(v: state.Desc, n: Int, stay: Bool) -> Bytes = {
+  let p = state.pipe(v.id)
+  let had = bytes.len(p.data)
+  let some_of = bytes.slice(p.data, 0, int.min(n, had))
+  if not stay and bytes.len(some_of) > 0 then {
+    state.put_pipe(v.id, { ...p, data: bytes.slice(p.data, bytes.len(some_of), had) })
+    state.went(state.object(v))
+  }
+  some_of
+}
+
+fn pipe_left(v: state.Desc) -> Int = pipe_room() - bytes.len(state.pipe(v.id).data)
+
 fn event_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let had = state.counted(v.id)
   if count < 8 then -22

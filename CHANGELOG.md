@@ -42,6 +42,11 @@ Releases before this file was started are described on the
   registers. A program built for such a processor that does not ask first
   stopped with an illegal instruction before. A guest is still told of the
   first version only, so one that asks takes the way it did.
+- A Linux guest may read and write another process's memory
+  (`process_vm_readv`, `process_vm_writev`), move bytes between a pipe and a
+  file, a socket or another pipe (`splice`, `tee`, `vmsplice`), and make timers
+  that tell it by a signal (`timer_create` and its calls). Before, these said
+  they were not implemented.
 
 ### Changed
 

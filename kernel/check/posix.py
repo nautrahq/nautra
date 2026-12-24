@@ -653,6 +653,179 @@ def timers_as_descriptors():
     return first, later in (3, 4), near(time.monotonic() - begun, 0.55)
 
 
+def raw(arm, amd, *given):
+    import platform
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    said = libc.syscall(ctypes.c_long(arm if platform.machine() == "aarch64" else amd), *[ctypes.c_long(x) if isinstance(x, int) else x for x in given])
+    return said if said >= 0 else errno.errorcode[ctypes.get_errno()]
+
+
+def pieces(*all):
+    return ctypes.create_string_buffer(b"".join(struct.pack("<QQ", at, size) for at, size in all), max(16 * len(all), 16))
+
+
+@check
+def memory_of_another_process():
+    read, write = (270, 310), (271, 311)
+    told, tell = os.pipe()
+    done, finish = os.pipe()
+    theirs = ctypes.create_string_buffer(b"what the child holds" + bytes(200000), 200020)
+    at = ctypes.addressof(theirs)
+    child = os.fork()
+    if child == 0:
+        os.close(finish)
+        theirs[:4] = b"WHAT"
+        theirs[199990:199994] = b"last"
+        os.write(tell, b"x")
+        os.read(done, 1)
+        os.write(tell, theirs[5:12])
+        os._exit(0)
+    os.read(told, 1)
+    mine = ctypes.create_string_buffer(200020)
+    here = ctypes.addressof(mine)
+    one = raw(*read, child, pieces((here, 4), (here + 10, 16)), 2, pieces((at, 20)), 1, 0)
+    first = (one, mine.raw[:4], mine.raw[10:26])
+    whole = (raw(*read, child, pieces((here, 200020)), 1, pieces((at, 200020)), 1, 0), mine.raw[199988:199996])
+    mine[:7] = b"written"
+    wrote = raw(*write, child, pieces((here, 7)), 1, pieces((at + 5, 7)), 1, 0)
+    own = (raw(*read, os.getpid(), pieces((here + 100, 7)), 1, pieces((here, 7)), 1, 0), mine.raw[100:107])
+    hole = mmap.mmap(-1, 1 << 17)
+    top = ctypes.addressof(ctypes.c_char.from_buffer(hole)) + 65535 & ~65535
+    ctypes.CDLL(None).munmap(ctypes.c_void_p(top), ctypes.c_size_t(65536))
+    wrong = [
+        raw(*read, child, pieces((here, 4)), 1, pieces((8, 4)), 1, 0),
+        raw(*read, os.getpid(), pieces((here, 4)), 1, pieces((top, 4)), 1, 0),
+        raw(*read, os.getpid(), pieces((here, 8)), 1, pieces((here, 4), (top, 4)), 2, 0),
+        raw(*read, os.getpid(), pieces((8, 4)), 1, pieces((here, 4)), 1, 0),
+        raw(*read, child, pieces((here, 4)), 1, pieces((at, 4)), 1, 1),
+        raw(*read, child, pieces((here, 0)), 1, pieces((at, 4)), 1, 0),
+        raw(*read, child, pieces((here, 4)), 1, pieces((at, 4)), 1025, 0),
+        raw(*read, 4000000, pieces((here, 4)), 1, pieces((at, 4)), 1, 0),
+        raw(*read, child, 8, 1, pieces((at, 4)), 1, 0),
+    ]
+    os.close(finish)
+    said = os.read(told, 7)
+    os.waitpid(child, 0)
+    return first, whole, wrote, own, wrong, said
+
+
+@check
+def spliced_through_pipes():
+    r, w = os.pipe()
+    r2, w2 = os.pipe()
+    with open("from", "wb") as f:
+        f.write(bytes(range(256)) * 1000)
+    source, to = os.open("from", os.O_RDONLY), os.open("to", os.O_RDWR | os.O_CREAT)
+    said = [os.splice(source, w, 10), os.splice(source, w, 10, offset_src=1000), os.lseek(source, 0, 1)]
+    said += [raw(77, 276, r, w2, 15, 0), os.read(r2, 100).hex()]
+    said += [os.splice(r, to, 100), os.splice(source, w, 5), os.splice(r, to, 100, offset_dst=30), os.lseek(to, 0, 1), os.pread(to, 100, 0).hex()]
+    moved = 0
+    while n := os.splice(source, w, 1 << 20):
+        while n:
+            k = os.splice(r, to, n)
+            n, moved = n - k, moved + k
+    said += [moved, os.fstat(to).st_size]
+    room = os.splice(os.open("/dev/zero", os.O_RDONLY), w, 1 << 20)
+    said += [room, named(lambda: os.splice(source, w, 1, offset_src=0, flags=2)), named(lambda: os.splice(r2, w, 1, flags=2))]
+    said += [named(lambda: os.splice(source, to, 1)), named(lambda: os.splice(r, w, 1)), named(lambda: os.splice(r, to, 1, offset_src=0)), named(lambda: os.splice(w, to, 1)), named(lambda: os.splice(99, w, 1))]
+    added = os.open("to", os.O_WRONLY | os.O_APPEND)
+    said += [named(lambda: os.splice(r, added, 1)), raw(76, 275, r, 0, to, 0, 1, 64)]
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    os.close(r2)
+    said += [named(lambda: os.splice(r, w2, 1)), os.splice(source, w, 0)]
+    a, b = socket.socketpair()
+    a.sendall(b"by a socket")
+    r3, w3 = os.pipe()
+    said += [os.splice(b.fileno(), w3, 100), os.splice(r3, b.fileno(), 100), a.recv(100)]
+    os.close(w3)
+    said += [os.splice(r3, to, 1)]
+    return said
+
+
+@check
+def a_splice_waits():
+    r, w = os.pipe()
+    out = os.open("out", os.O_RDWR | os.O_CREAT)
+    if os.fork() == 0:
+        time.sleep(0.2)
+        os.write(w, b"late")
+        os._exit(0)
+    start = time.monotonic()
+    n = os.splice(r, out, 100)
+    return n, os.pread(out, 10, 0), near(time.monotonic() - start, 0.2)
+
+
+@check
+def memory_into_a_pipe():
+    r, w = os.pipe()
+    data = ctypes.create_string_buffer(b"one two three", 13)
+    at = ctypes.addressof(data)
+    said = [raw(75, 278, w, pieces((at, 3), (at + 8, 5)), 2, 0), os.read(r, 100)]
+    os.write(w, b"back")
+    said += [raw(75, 278, r, pieces((at, 2), (at + 4, 100 % 9)), 2, 0), data.raw]
+    said += [raw(75, 278, os.open("/dev/null", os.O_RDWR), pieces((at, 2)), 1, 0), raw(75, 278, w, pieces((8, 2)), 1, 0), raw(75, 278, w, pieces((at, 0)), 1, 0)]
+    return said
+
+
+def event(value, sig, notify, tid=0):
+    return ctypes.create_string_buffer(struct.pack("<qiii", value, sig, notify, tid), 64)
+
+
+def spec(first, every=0.0):
+    split = lambda s: (int(s), round(s % 1 * 1e9))
+    return ctypes.create_string_buffer(struct.pack("<qqqq", *split(every), *split(first)), 32)
+
+
+@check
+def timers_of_a_process():
+    create, asked, missed, settime, delete = (107, 222), (108, 224), (109, 225), (110, 223), (111, 226)
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM])
+    made = ctypes.c_int(-1)
+    said = [raw(*create, 1, event(77, signal.SIGUSR1, 0), ctypes.byref(made)), made.value]
+    one = made.value
+    start = time.monotonic()
+    said += [raw(*settime, one, 0, spec(0.1), None)]
+    got = signal.sigwaitinfo([signal.SIGUSR1])
+    said += [near(time.monotonic() - start, 0.1), got.si_code, raw(*missed, one)]
+    old = ctypes.create_string_buffer(32)
+    said += [raw(*settime, one, 0, spec(100, 5), None), raw(*settime, one, 0, spec(0.02, 0.02), old)]
+    every, _, left, _ = struct.unpack("<qqqq", old.raw)
+    said += [every, left]
+    time.sleep(0.3)
+    signal.sigwaitinfo([signal.SIGUSR1])
+    many = raw(*missed, one)
+    said += ["many" if 8 <= many <= 30 else many]
+    said += [raw(*settime, one, 0, spec(0), None), raw(*asked, one, old), old.raw == bytes(32)]
+    now = time.time()
+    said += [raw(*create, 0, None, ctypes.byref(made)), raw(*settime, made.value, 1, spec(now + 0.1), None)]
+    start = time.monotonic()
+    got = signal.sigwaitinfo([signal.SIGALRM])
+    said += [near(time.monotonic() - start, 0.1), got.si_code]
+    said += [raw(*create, 1, event(0, signal.SIGUSR2, 4, threading.get_native_id()), ctypes.byref(made)), raw(*settime, made.value, 0, spec(0.05), None), signal.sigwaitinfo([signal.SIGUSR2]).si_signo]
+    said += [raw(*create, 1, event(0, 0, 1), ctypes.byref(made)), raw(*settime, made.value, 0, spec(50), None), raw(*asked, made.value, old), struct.unpack("<qqqq", old.raw)[2]]
+    said += [raw(*delete, one), raw(*delete, one), raw(*asked, one, old), raw(*settime, made.value, 0, None, None)]
+    said += [raw(*create, 1, event(0, 99, 0), ctypes.byref(made)), raw(*create, 1, event(0, 10, 9), ctypes.byref(made)), raw(*create, 1, event(0, 10, 4, 1), ctypes.byref(made)), raw(*create, 50, None, ctypes.byref(made)), raw(*create, 1, None, None)]
+    if os.fork() == 0:
+        os._exit(7 if raw(*delete, made.value) == "EINVAL" else 8)
+    said += [os.waitstatus_to_exitcode(os.wait()[1])]
+    return said
+
+
+@check
+def a_timer_of_work_done():
+    create, settime = (107, 222), (110, 223)
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    made = ctypes.c_int(-1)
+    said = [raw(*create, 2, event(0, signal.SIGUSR1, 0), ctypes.byref(made)), raw(*settime, made.value, 0, spec(0.2), None)]
+    time.sleep(0.5)
+    said += [signal.sigtimedwait([signal.SIGUSR1], 0)]
+    start = time.process_time()
+    while signal.sigtimedwait([signal.SIGUSR1], 0) is None and time.process_time() - start < 5:
+        pass
+    return said + [near(time.process_time() - start, 0.15)]
+
+
 @check
 def a_terminal_is_asked_for():
     return os.isatty(0), named(lambda: os.ttyname(0)), named(lambda: os.get_terminal_size(1))
