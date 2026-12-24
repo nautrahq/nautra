@@ -1304,6 +1304,106 @@ def the_newer_of_the_old():
     return modes, held, barrier, asks, locks, keys
 
 
+def ptrace(op, pid, at=0, data=0):
+    return raw(117, 101, op, pid, at, data)
+
+
+def standing(pid):
+    """What a watched process stands at: before a call, after one, or neither."""
+    into = ctypes.create_string_buffer(88)
+    ptrace(0x420E, pid, 88, into)
+    op, args = into.raw[0], struct.unpack_from("<q6Q", into, 24)
+    return ("enters", args) if op == 1 else ("leaves", args[0], into.raw[32]) if op == 2 else ("stands",)
+
+
+def said_of(pid, flags=0x40000000):
+    _, word = os.waitpid(pid, flags)
+    return hex(word)
+
+
+@check
+def one_process_watches_another():
+    CONT, STEP, SYSCALL, OPTIONS, MESSAGE, SIGINFO, PEEK, POKE = 7, 9, 24, 0x4200, 0x4201, 0x4202, 2, 5
+    word = ctypes.c_long(1234)
+    at = ctypes.addressof(word)
+    kills = 129 if os.uname().machine == "aarch64" else 62
+    child = os.fork()
+    if child == 0:
+        first = ptrace(0, 0)
+        os.kill(os.getpid(), signal.SIGSTOP)
+        raw(129, 62, os.getpid(), 77)
+        raw(129, 62, os.getpid(), 0)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        os._exit(word.value % 200 + (first != 0))
+    began = said_of(child), ptrace(OPTIONS, child, 0, 1), ptrace(OPTIONS, child, 0, 1 << 30)
+    seen = ctypes.c_long()
+    memory = ptrace(PEEK, child, at, ctypes.byref(seen)), seen.value, ptrace(POKE, child, at, 1307), ptrace(PEEK, child, 8, ctypes.byref(seen)), ptrace(PEEK, child, at, ctypes.byref(seen)), seen.value, word.value
+    calls = []
+    while len(calls) < 4:
+        ptrace(SYSCALL, child)
+        stop = said_of(child)
+        now = standing(child)
+        if now[0] == "enters" and now[1][0] == kills:
+            calls.append((stop, now[1][1] == child, now[1][2]))
+            ptrace(SYSCALL, child)
+            calls.append((said_of(child), standing(child)))
+    ptrace(CONT, child)
+    info = ctypes.create_string_buffer(128)
+    told = said_of(child), ptrace(SIGINFO, child, 0, info), struct.unpack_from("<iii", info), standing(child)
+    steps = [(ptrace(STEP, child), said_of(child)) for _ in range(3)]
+    return began, memory, calls, told, steps, ptrace(CONT, child), said_of(child), ptrace(CONT, child), ptrace(CONT, os.getpid())
+
+
+@check
+def what_a_watched_process_starts():
+    child = os.fork()
+    if child == 0:
+        os.kill(os.getpid(), signal.SIGSTOP)
+        grandchild = os.fork()
+        if grandchild == 0:
+            os._exit(4)
+        os.waitpid(grandchild, 0)
+        os.execv("/bin/sh", ["sh", "-c", "exit 9"])
+    os.waitpid(child, os.WUNTRACED)
+    # Told of a fork, of another program and of an end, and watching children too.
+    seized = ptrace(0x4206, child, 0, 1 | 1 << 1 | 1 << 4 | 1 << 6), ptrace(0x4206, child, 0, 0), ptrace(0x4207, child)
+    stops, message = [], ctypes.c_ulong()
+    stops.append(said_of(child))
+    os.kill(child, signal.SIGCONT)
+    ptrace(7, child)
+    left, other = {child}, None
+    while left:
+        pid, status = os.waitpid(-1, 0x40000000)
+        if pid not in left:
+            left.add(pid)
+        who = "child" if pid == child else "grandchild"
+        if os.WIFEXITED(status):
+            left.discard(pid)
+            stops.append((who, "ended", os.WEXITSTATUS(status)))
+            continue
+        event, sig = status >> 16, os.WSTOPSIG(status)
+        if event in (1, 6):
+            ptrace(0x4201, pid, 0, ctypes.byref(message))
+        stops.append((who, event, sig, message.value if event == 6 else None))
+        ptrace(7, pid, 0, sig if event == 0 else 0)
+    alone = [s for s in stops if s[0] == "child"], [s for s in stops if s[0] == "grandchild"]
+    return seized, stops[0], alone
+
+
+@check
+def watched_while_it_runs():
+    child = os.fork()
+    if child == 0:
+        while True:
+            time.sleep(0.01)
+    time.sleep(0.05)
+    got = ptrace(16, child), said_of(child), ptrace(16, child), ptrace(17, child)
+    time.sleep(0.05)
+    free = ptrace(7, child), os.waitpid(child, os.WNOHANG)
+    again = ptrace(16, child), said_of(child), ptrace(8, child), said_of(child)
+    return got, free, again, ptrace(16, os.getpid()), ptrace(16, 4000000)
+
+
 @check
 def where_nothing_is():
     """What the calls on memory say of the lowest pages, of a hole, and of a
@@ -1311,7 +1411,7 @@ def where_nothing_is():
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mmap.restype = ctypes.c_void_p
     place = lambda at, size, flags: libc.mmap(ctypes.c_void_p(at), ctypes.c_size_t(size), 0, flags, -1, ctypes.c_long(0))
-    whole = place(0, 1 << 20, 0x22)
+    whole = place(5 << 32, 1 << 20, 0x100022)
     libc.munmap(ctypes.c_void_p(whole + (1 << 19)), ctypes.c_size_t(1 << 18))
     into = ctypes.create_string_buffer(256)
     asks = lambda at, size: [raw(233, 28, at, size, 0), raw(233, 28, at, size, 4), raw(227, 26, at, size, 1), raw(232, 27, at, size, into)]

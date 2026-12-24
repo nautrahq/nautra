@@ -8,6 +8,7 @@ import self.pool
 import self.state
 import self.sysv
 import self.tickers
+import self.trace
 import self.vfs
 
 var OUT: Bytes = bytes.new()
@@ -210,6 +211,7 @@ fn cannot() -> String = {
   else if list.any(state.alarms(), (p) => state.alarm(p).next > 0) then "it waits for its input with an alarm set"
   else if tickers.any() then "it waits for its input with a timer made"
   else if sysv.any() or mq.any() or aio.any() then "it waits for its input with a System V object, a message queue or an asynchronous read made"
+  else if trace.any() then "it waits for its input while one process watches another"
   else if state.any_locks() then "it waits for its input with a file locked"
   else ""
 }

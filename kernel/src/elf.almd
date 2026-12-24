@@ -1,3 +1,4 @@
+import self.aside
 import self.bits
 import self.nodes
 import self.pages
@@ -139,6 +140,7 @@ fn prepare_stack(mut m: Buf, img: Image, args: List[Bytes], envs: List[Bytes], e
   user.copy_in(m, at, seed16, 0, 16)
   let secure = if p.uid != p.euid or p.gid != p.egid then 1 else 0
   let aux = [3, img.phdr, 4, 56, 5, img.phnum, 6, 4096, 7, img.base, 8, 0, 9, img.start, 11, p.uid, 12, p.euid, 13, p.gid, 14, p.egid, 15, platform, 16, 1, 17, 100, 23, secure, 25, at, 31, execfn, 51, 4720, 0, 0]
+  aside.put(aside.started_with(), p.pid, aux)
   let values = [list.len(args)] + arg_at + [0] + env_at + [0] + aux
   let sp = int.band(at - list.len(values) * 8, int.bnot(15))
   for (k, w) in list.enumerate(values) {

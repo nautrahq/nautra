@@ -20,6 +20,7 @@ import self.socks
 import self.state
 import self.sysv
 import self.tickers
+import self.trace
 import self.user
 import self.vfs
 import datetime
@@ -77,7 +78,9 @@ fn due(t: state.Thread) -> Bool = t.deadline > 0 and t.deadline <= state.mono()
 
 fn can_run(id: Int) -> Bool = {
   let t = state.thread(id)
-  if t.state == state.lent() then false
+  if trace.held(id) then trace.wakes(t)
+  else if trace.of(id).asked then t.state != state.zombie()
+  else if t.state == state.lent() then false
   else if state.proc(t.pid).state == state.stopped() then deliverable(t) != 0
   else if t.state == state.running() then true
   else if t.state != state.waiting() then false
@@ -298,6 +301,7 @@ fn lock_left(mut m: Buf, who: Int, entry: Int, off: Int) -> Unit = {
 effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   let me = state.pid()
   for t in state.threads_of(me) {
+    trace.ended(t, if t == me then state.us().ppid else 0, status)
     locks_left(m, t)
     if t != me then aside.gone(t)
     state.drop_thread(t)
@@ -311,6 +315,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   sysv.ended(me)
   aio.ended(me)
   aside.gone(me)
+  trace.alone(me)
   nodes.release(p.cwd)
   for k in state.all_procs() {
     let q = state.proc(k)
@@ -639,6 +644,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
       state.put_thread({ ...state.no_thread(), tid: id, pid: id, regs: bytes.to_bytes(child), mask: t.mask, state: state.running(), alt: if shares and not vfork then 0 else t.alt, alt_size: t.alt_size, clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
       if vfork then state.put_thread({ ...state.me(), state: state.lent() })
     }
+    trace.born(t.tid, id, vfork, int.band(flags, 255) == 17)
     id
   }
 }
@@ -692,20 +698,22 @@ fn gone_child(k: Int, want: Int) -> Bool = {
 type Ended = { pid: Int, word: Int, none: Int }
 
 fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> Ended = {
-  let mine = list.sort(state.all_procs()) |> list.filter((k) => gone_child(k, want))
+  let news = trace.news(want, keep)
+  let mine = if news.tid != 0 then [] else list.sort(state.all_procs()) |> list.filter((k) => gone_child(k, want))
   let found = mine |> list.find((k) => {
     let q = state.proc(k)
     (exited and q.state == state.zombie()) or (stops and q.state == state.stopped() and not q.told) or (continues and q.state == state.running() and q.code == 65535 and not q.told)
   })
   match found {
-    none => { pid: 0, word: 0, none: if mine == [] then -10 else 0 },
+    none => { pid: news.tid, word: news.word, none: if mine == [] and not news.any then -10 else 0 },
     some(k) => {
       let q = state.proc(k)
       if not keep then {
         if q.state == state.zombie() then {
           state.drop_proc(k)
           let p = state.us()
-          if not list.any(state.all_procs(), (j) => state.proc(j).ppid == p.pid and state.proc(j).state == state.zombie()) then state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(17))) })
+          // One that is watched is still to be seen getting the signal.
+          if not trace.is(p.pid) and not list.any(state.all_procs(), (j) => state.proc(j).ppid == p.pid and state.proc(j).state == state.zombie()) then state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(17))) })
         }
         else state.put_proc({ ...q, told: true })
       }
@@ -746,8 +754,8 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
     if e.pid != 0 or (e.none == 0 and int.band(options, 1) != 0) then {
       if at != 0 then {
         let sig = int.band(e.word, 127)
-        let code = if e.pid == 0 then 0 else if e.word == 65535 then 6 else if sig == 127 then 5 else if sig != 0 then 2 else 1
-        let value = if sig == 127 or sig == 0 then int.band(int.bshr(e.word, 8), 255) else sig
+        let code = if e.pid == 0 then 0 else if e.word == 65535 then 6 else if sig == 127 then (if trace.is(e.pid) then 4 else 5) else if sig != 0 then 2 else 1
+        let value = if sig == 127 or sig == 0 then int.bshr(e.word, 8) else sig
         let _ = user.give(m, at, user.words([if e.pid == 0 then 0 else 17, 0, code, 0, e.pid, 0, value, 0]) + bytes.zeros(96))
       }
       0
@@ -948,7 +956,19 @@ fn taken(sig: Int) -> state.Info = {
 }
 
 effect fn signalled(mut m: Buf, mut regs: Buf, sig: Int) -> Int = {
-  let what = taken(sig)
+  let watched = trace.is(state.tid()) and sig != 9
+  let given = watched and trace.of(state.tid()).given == sig
+  let what = if given then trace.of(state.tid()).what else taken(sig)
+  if given then trace.put({ ...trace.of(state.tid()), given: 0 })
+  if watched and not given then {
+    trace.stop(state.tid(), trace.signal(), sig, 0, sig, what)
+    0
+  }
+  else reached(m, regs, sig, what)!
+}
+
+// A signal that nothing holds back any more does what it does.
+effect fn reached(mut m: Buf, mut regs: Buf, sig: Int, what: state.Info) -> Int = {
   let p = state.us()
   let t = state.me()
   let a = map.get(p.handlers, sig) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }
@@ -974,6 +994,10 @@ effect fn signalled(mut m: Buf, mut regs: Buf, sig: Int) -> Int = {
   else if sig != 9 and sig != 19 and a.handler == 1 and not fault then 0
   else if quiet_by_default(sig) then 0
   else if p.pid == 1 and not fault and what.code <= 0 and what.pid != 0 then 0
+  else if stops_by_default(sig) and trace.is(t.tid) then {
+    trace.grouped(t.tid, sig)
+    0
+  }
   else if stops_by_default(sig) then {
     state.put_proc({ ...state.us(), state: state.stopped(), code: int.bshl(sig, 8) + 127, told: false })
     told_parent(p, 5, sig)
@@ -982,6 +1006,196 @@ effect fn signalled(mut m: Buf, mut regs: Buf, sig: Int) -> Int = {
   else {
     if fault then say("pid ${p.pid}: ${if sig == 11 then "segmentation fault at 0x${int.to_hex(what.value)}" else if sig == 4 then "unknown instruction 0x${int.to_hex(what.pid)}" else "stopped by signal ${sig}"} (pc 0x${int.to_hex(cpu.pc(regs))}, ${p.exe})")!
     sig
+  }
+}
+
+// The signal to be seen to next: a tracer's, or one that waits.
+fn next_signal() -> Int = {
+  let t = state.me()
+  if trace.is(t.tid) and trace.of(t.tid).given > 0 then trace.of(t.tid).given else deliverable(t)
+}
+
+// A watched thread that waits in a call looks once more whether the call is
+// done before a signal breaks it off: a wait for a child that just ended says
+// so, and the signal of its end comes after.
+fn tries_again(t: state.Thread) -> Bool =
+  trace.of(t.tid).inside and t.state == state.waiting() and t.futex == 0 and t.seen != state.clock() and int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(9)) == 0
+
+// What a watched thread has to stop for before it runs: whether it stands
+// still now.
+fn stands(t: state.Thread) -> Bool = {
+  let v = trace.of(t.tid)
+  let killed = int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(9)) != 0
+  if killed then {
+    if v.phase != trace.runs() then trace.put({ ...v, phase: trace.runs(), listens: false })
+    false
+  }
+  else if v.phase != trace.runs() then {
+    if v.listens and trace.wakes(t) then {
+      trace.put({ ...v, paused: false })
+      trace.meets(t.tid, 128, trace.event(), 0)
+    }
+    true
+  }
+  // One that stood still with its group is told of that group going on.
+  else if v.paused and int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(18)) != 0 then {
+    trace.put({ ...v, paused: false })
+    trace.meets(t.tid, 128, trace.event(), 0)
+    true
+  }
+  else if v.ahead or v.given > 0 then false
+  else if v.inside and t.state == state.running() then {
+    trace.put({ ...v, inside: false })
+    if v.how == 1 then trace.trap(t.tid, trace.leaves(), 2)
+    v.how == 1
+  }
+  else if v.stepped and t.state == state.running() then {
+    trace.put({ ...v, stepped: false })
+    // Where the instruction itself brought a signal, that is what it stops for.
+    let quiet = deliverable(t) == 0
+    if quiet then trace.stop(t.tid, trace.signal(), 5, 0, 5, { code: 2, pid: 0, uid: 0, value: cpu.pc(t.regs) })
+    quiet
+  }
+  else if v.asked then {
+    trace.put({ ...v, asked: false })
+    trace.meets(t.tid, 128, trace.event(), 0)
+    true
+  }
+  else if v.inside and v.how == 1 and t.state == state.waiting() and deliverable(t) != 0 and not tries_again(t) then {
+    trace.trap(t.tid, trace.broken(), 2)
+    true
+  }
+  else false
+}
+
+// A word of a watched process's memory, or none where nothing is.
+fn far_word(m: Span, q: state.Proc, at: Int) -> Option[Int] =
+  if q.space == state.us().space then (if user.fits(m, at, 8) then some(user.long(m, at)) else none)
+  else {
+    let far = stored(q.space)
+    let v = if user.fits(far, at, 8) then some(user.long(far, at)) else none
+    store(q.space, far)
+    v
+  }
+
+fn put_far_word(mut m: Buf, q: state.Proc, at: Int, v: Int) -> Int = {
+  let me = state.tid()
+  let there = if q.space == state.us().space then user.give_long(m, at, v)
+    else {
+      var far = bytes.thaw(stored(q.space))
+      let wrote = user.give_long(far, at, v)
+      store(q.space, bytes.freeze(far))
+      wrote
+    }
+  if there then {
+    state.become(list.first(state.threads_of(q.pid)) ?? me)
+    maps.touched(at, at + 8)
+    state.become(me)
+    0
+  }
+  else -5
+}
+
+// PTRACE_ATTACH and PTRACE_SEIZE.
+fn watched_by_us(t: Int, seized: Bool, options: Int) -> Int = {
+  let q = state.thread(t)
+  let p = state.proc(q.pid)
+  if q.tid == 0 then -3
+  else if q.pid == state.pid() or trace.is(t) or not may_signal(p) then -1
+  else if int.band(options, int.bnot(3145983)) != 0 then -22
+  else {
+    trace.began(t, state.pid(), seized, options)
+    if not seized then state.raise_on(t, 19, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+    0
+  }
+}
+
+fn ptrace(mut m: Buf, op: Int, t: Int, at: Int, data: Int) -> Int = {
+  let v = trace.of(t)
+  let q = state.proc(state.thread(t).pid)
+  if op == 0 then {
+    let p = state.us()
+    if trace.is(state.tid()) or p.ppid == 0 then -1
+    else {
+      trace.began(state.tid(), p.ppid, false, 0)
+      0
+    }
+  }
+  else if op == 16 then watched_by_us(t, false, 0)
+  else if op == 16902 then (if at != 0 then -5 else watched_by_us(t, true, data))
+  else if not trace.is(t) or v.by != state.pid() then -3
+  else if op == 16903 then {
+    if not v.seized then -5
+    else {
+      // One that stood still with its group stands still for its tracer now.
+      if q.state == state.stopped() then {
+        state.put_proc({ ...q, state: state.running() })
+        trace.grouped(t, int.band(int.bshr(q.code, 8), 127))
+      }
+      else if v.phase == trace.runs() then trace.put({ ...v, asked: true })
+      state.stir()
+      0
+    }
+  }
+  else if op == 8 then {
+    state.raise_at(q.pid, 9, trace.nothing())
+    0
+  }
+  else if q.state == state.stopped() and v.phase == trace.runs() then {
+    state.put_proc({ ...q, state: state.running() })
+    trace.grouped(t, int.band(int.bshr(q.code, 8), 127))
+    trace.put({ ...trace.of(t), told: true })
+    ptrace(m, op, t, at, data)
+  }
+  else if v.phase == trace.runs() then -3
+  else match op {
+    1 => match far_word(m, q, at) {
+      some(w) => if user.give_long(m, data, w) then 0 else -14,
+      none => -5,
+    },
+    2 => match far_word(m, q, at) {
+      some(w) => if user.give_long(m, data, w) then 0 else -14,
+      none => -5,
+    },
+    4 => put_far_word(m, q, at, data),
+    5 => put_far_word(m, q, at, data),
+    7 => trace.goes_on(t, 0, data),
+    9 => trace.goes_on(t, 2, data),
+    24 => trace.goes_on(t, 1, data),
+    17 => {
+      let r = trace.goes_on(t, 0, data)
+      if r == 0 then {
+        let given = trace.of(t).given
+        let what = trace.of(t).what
+        trace.let_go(t)
+        if given > 0 then state.raise_on(t, given, what)
+      }
+      r
+    },
+    16896 => if int.band(data, int.bnot(3145983)) != 0 then -22 else {
+      trace.put({ ...v, options: data })
+      0
+    },
+    16897 => if user.give_long(m, data, v.message) then 0 else -14,
+    16898 => if v.sig == 0 then -22 else if user.give(m, data, signal_info(v.sig, v.what)) then 0 else -14,
+    16899 => if not user.fits(m, data, 128) then -14 else {
+      trace.put({ ...v, sig: user.int32(m, data), what: { code: user.int32(m, data + 8), pid: user.word(m, data + 16), uid: user.word(m, data + 20), value: user.long(m, data + 24) } })
+      0
+    },
+    16900 => trace.registers(m, t, at, data),
+    16901 => trace.set_registers(m, t, at, data),
+    16904 => if not v.seized or v.phase != trace.group() then -5 else {
+      trace.put({ ...v, listens: true })
+      state.stir()
+      0
+    },
+    16906 => if at != 8 then -22 else if user.give_long(m, data, state.thread(t).mask) then 0 else -14,
+    16907 => if at != 8 then -22 else if not user.fits(m, data, 8) then -14 else {
+      state.put_thread({ ...state.thread(t), mask: int.band(user.long(m, data), kernel.unmaskable()) })
+      0
+    },
+    16910 => trace.call_told(m, t, at, data),
+    _ => -5,
   }
 }
 
@@ -1005,6 +1219,7 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   aside.start()
   sysv.start()
   mq.start()
+  trace.start()
   aio.start()
   state.booted(random.bytes(16))
   clock()!
@@ -1131,7 +1346,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
     }
     let cur = state.tid_at(turns)
     let t0 = state.thread(cur)
-    let stays = t0.tid != 0 and left > 0 and t0.state == state.running() and state.proc(t0.pid).state == state.running()
+    let stays = t0.tid != 0 and not trace.held(cur) and left > 0 and t0.state == state.running() and state.proc(t0.pid).state == state.running()
     let next = if stays then cur else next_after(cur)
     if next == 0 and IDLE_ENDS then result = some(0)
     else if next == 0 then {
@@ -1140,7 +1355,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
     }
     else {
       if not stays then left = slice()
-      if next != cur or t0.tid == 0 then {
+      if next != cur or t0.tid == 0 or trace.is(cur) then {
         state.become(next)
         regs = bytes.thaw(state.me().regs)
       }
@@ -1161,11 +1376,12 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), futex: 0, done: 0, deadline: 0, state: state.running() })
       }
       var died = 0
-      var sig = deliverable(state.me())
+      let still = trace.is(state.tid()) and stands(state.me())
+      var sig = if still or trace.of(state.tid()).ahead or (trace.is(state.tid()) and tries_again(state.me())) then 0 else next_signal()
       while sig != 0 and died == 0 {
         died = signalled(m, regs, sig)!
         state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
-        sig = if died == 0 and state.us().state != state.stopped() then deliverable(state.me()) else 0
+        sig = if died == 0 and state.us().state != state.stopped() and not trace.held(state.tid()) then next_signal() else 0
       }
       let now = state.me()
       if died != 0 then {
@@ -1178,22 +1394,37 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         if one then result = some(128 + int.band(died, 127))
         held = if bytes.len(m) == 0 then 0 else held
       }
-      else if state.us().state == state.stopped() or (now.state == state.waiting() and not due(now) and (now.futex != 0 or now.seen == state.clock())) then ()
+      else if trace.held(now.tid) or state.us().state == state.stopped() or (now.state == state.waiting() and not due(now) and (now.futex != 0 or now.seen == state.clock())) then ()
       else {
         if now.state == state.waiting() then state.put_thread({ ...now, state: state.running() })
         let code = state.take_code(held)
         let before = code.ran + code.stepped
         let begin = datetime.monotonic_ns()
-        let after = jit.burst(m, regs, left, code)
+        // One instruction at a time is run as it stands, not translated.
+        let single = trace.is(now.tid) and trace.of(now.tid).how == 2
+        if single then trace.put({ ...trace.of(now.tid), stepped: true })
+        let after = jit.burst(m, regs, if single then 1 else left, if single then { ...code, on: false } else code)
         left = left - (after.ran + after.stepped - before) - 1
-        state.put_code(held, after)
+        state.put_code(held, if single then { ...after, on: code.on } else after)
         clock()!
         state.put_proc({ ...state.us(), spent: state.us().spent + state.mono() - begin })
         let why = cpu.stop(regs)
         if why == cpu.system_call() then {
           cpu.resume(regs)
           let asked = cpu.x(regs, 8)
-          let barred = if aside.any_filter() then filtered(regs, asked) else 0
+          let view = trace.of(state.tid())
+          let enters = view.tid != 0 and view.how == 1 and not view.ahead and not view.inside
+          let leaving = view.tid != 0 and not enters and not view.ending and (asked == 93 or asked == 94) and int.band(view.options, 64) != 0
+          if view.tid != 0 and not enters and not leaving then trace.put({ ...view, ahead: false })
+          if enters or leaving then {
+            state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
+            if enters then trace.trap(view.tid, trace.enters(), 1)
+            else {
+              trace.meets(view.tid, 6, trace.ends(), int.bshl(int.band(cpu.x(regs, 0), 255), 8))
+              trace.put({ ...trace.of(view.tid), ending: true })
+            }
+          }
+          let barred = if enters or leaving then 1 else if aside.any_filter() then filtered(regs, asked) else 0
           let nr = if barred == 2 then 93 else asked
           let a0 = kernel.argument(nr, 0, cpu.x(regs, 0))
           let a1 = kernel.argument(nr, 1, cpu.x(regs, 1))
@@ -1223,6 +1454,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           }
           else if nr == 93 and list.len(state.threads_of(state.pid())) > 1 then {
             let t1 = state.me()
+            trace.ended(t1.tid, 0, int.bshl(int.band(a0, 255), 8))
             locks_left(m, t1.tid)
             aside.gone(t1.tid)
             state.stir()
@@ -1269,6 +1501,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   if me != state.pid() then {
                     aside.new_thread(me, state.pid())
                     aside.gone(me)
+                    trace.renamed(me, state.pid())
                     state.put_thread({ ...state.me(), tid: state.pid() })
                     state.drop_thread(me)
                     state.become(state.pid())
@@ -1304,6 +1537,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     state.raise_at(state.pid(), 9, { code: 128, pid: 0, uid: 0, value: 0 })
                   }
                   state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
+                  if trace.asks(state.pid(), 16) then trace.meets(state.pid(), 4, trace.event(), me)
+                  else if trace.is(state.pid()) and not trace.of(state.pid()).seized then state.raise_on(state.pid(), 5, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
                 }
               },
             }
@@ -1311,6 +1546,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           else {
             let r = match nr {
               95 => wait_id(m, a0, a1, a2, a3),
+              117 => ptrace(m, a0, a1, a2, a3),
               98 => futex(m, regs, a0, a1, a2, a3, a4, a5),
               99 => if a1 != 24 then -22 else {
                 aside.put(aside.robust(), who, if a0 == 0 then [] else [a0])
