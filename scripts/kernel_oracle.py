@@ -17,8 +17,8 @@ work = pathlib.Path(tempfile.mkdtemp())
 atexit.register(shutil.rmtree, work, ignore_errors=True)
 image = "mirror.gcr.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 python_image = "mirror.gcr.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d"
-busybox_apk = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/busybox-static-1.37.0-r21.apk"
-busybox_sha256 = "0abd6363fa000084690b08e3df5500c3ea890a641d6807666c06ad2b0fa60541"
+busybox_apk = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/busybox-static-1.37.0-r24.apk"
+busybox_sha256 = "109b73f1c6cddcc7b4f16daf95fa2c2b907c80fe19287978a30f84c5efdc336c"
 env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
 
 cases = [
