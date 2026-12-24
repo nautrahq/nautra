@@ -456,8 +456,14 @@ let MAX_DEPTH = 4
 local fn entry_line(options: List[String], image_text: String, args: List[String], parent: grants.Grants, what: String) -> grants.RunLine! = {
   let parsed = grants.parse_run(options + [image_text] + args) |> result.map_err((e) => "${what}: ${e}")!
   unstaged(parsed) |> result.map_err((e) => "${what}: ${e}")!
-  { ...parsed, grants: { ...parsed.grants, audit: parent.audit, declared_only: parsed.grants.declared_only or parent.declared_only } }
+  handed_input({ ...parsed, grants: { ...parsed.grants, audit: parent.audit, declared_only: parsed.grants.declared_only or parent.declared_only } })
 }
+
+// A run that is handed its input by nautra each time it is started: a tool's
+// arguments, what a check is asked, a request's body. A Linux image is told
+// when it starts whether it has an input at all, with -i or without.
+local fn handed_input(line: grants.RunLine) -> grants.RunLine =
+  if line.grants.linux then { ...line, grants: { ...line.grants, stdin: true } } else line
 
 // Only a run itself has staged directories: one it shares with its tools and
 // checks would have to be the same copy for all of them.
@@ -603,8 +609,9 @@ local effect fn waiting(s: staged.Stage) -> Int = {
 }
 
 local effect fn run_given(line: grants.RunLine, composed: compose.Composition?, mode: String, written: List[String]) -> Int = {
-  let whole = whole_request(line, composed, mode, written, 0)!
-  let request = match invoked(composed)! {
+  let door = invoked(composed)!
+  let whole = whole_request(if door == none then line else handed_input(line), composed, mode, written, 0)!
+  let request = match door {
     some(door) => {
       guard mode == "" else err("[invoke] takes requests from outside, which a record cannot replay: --record is for a run that ends")!
       value.merge(whole, door)
