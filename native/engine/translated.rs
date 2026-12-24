@@ -162,7 +162,6 @@ impl Pool {
 
 fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
     let (lock, ready) = shared;
-    let mut used = false;
     loop {
         let (job, whole) = {
             let Ok(mut queue) = lock.lock() else { return };
@@ -174,16 +173,6 @@ fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
                 if queue.closed {
                     return;
                 }
-                if used {
-                    used = false;
-                    drop(queue);
-                    give_back();
-                    queue = match lock.lock() {
-                        Ok(queue) => queue,
-                        Err(_) => return,
-                    };
-                    continue;
-                }
                 queue = match ready.wait(queue) {
                     Ok(queue) => queue,
                     Err(_) => return,
@@ -193,7 +182,9 @@ fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
         let running = Running(shared);
         job(whole);
         drop(running);
-        used = true;
+        // What a unit took to compile goes back before the next one: held until
+        // there was nothing left to do, it was 40 to 60 MiB more at the most.
+        give_back();
     }
 }
 
