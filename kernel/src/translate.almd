@@ -898,7 +898,9 @@ fn system(mut out: Buf, i: Int) -> Int = {
   let crm = bits.field(i, 8, 4)
   let op2 = bits.field(i, 5, 3)
   let t = bits.field(i, 0, 5)
-  if op0 == 0 then {
+  // CFINV, XAFLAG and AXFLAG, which only the interpreter does.
+  if op0 == 0 and op1 == 0 and crn == 4 and op2 <= 2 then 0
+  else if op0 == 0 then {
     if op1 == 3 and crn == 3 and op2 == 2 then {
       k(out, 0)
       regstore(out, cpu.at_reserved())
