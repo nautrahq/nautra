@@ -6,7 +6,7 @@
 
 Needs openssl and mirror.gcr.io, for python:3.13-alpine. The servers are local and the key is
 random."""
-import atexit, base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, shutil, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+import atexit, base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, shutil, socket, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 nautra = pathlib.Path(sys.argv[1]).resolve()
@@ -374,6 +374,42 @@ expect("a warm tool answers the same", (code, out.splitlines()) == (0, wanted), 
 composed.write_text(plain)
 code, out, err = compose("half")
 expect("a Linux check that does not agree ends the run with 4", code == 4 and "not finished" in err, (code, err))
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    door = probe.getsockname()[1]
+answers = """
+import os, sys, urllib.request
+body = sys.stdin.read()
+asked = urllib.request.Request(f"https://{os.environ['API']}/served", headers={"Authorization": "Bearer " + os.environ["API_KEY"]})
+print(body[::-1], urllib.request.urlopen(asked, timeout=20).status)
+"""
+(work / "served.toml").write_text(f"""
+[agent]
+image = "{image}"
+linux = true
+args = {words("python3", "-c", answers)}
+env = ["API=api.test:{api}"]
+secrets = ["API_KEY@api.test:{api}"]
+net = ["127.0.0.0/8:{api}"]
+
+[invoke]
+listen = "{door}"
+""")
+serving = subprocess.Popen([nautra, "run", "-f", work / "served.toml"], env=env, stderr=subprocess.PIPE, text=True)
+answer = ""
+for _ in range(120):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{door}/invocations", data=b"abc"), timeout=60) as reply:
+            answer = reply.read().decode()
+        break
+    except urllib.error.HTTPError as error:
+        answer = f"{error.code} {error.read().decode()}"
+        break
+    except OSError:
+        time.sleep(0.25)
+serving.terminate()
+said = serving.communicate(timeout=30)[1]
+expect("a published Linux image is given a request's body, and reaches what it is granted", answer.strip() == "cba 200", (answer, said))
 going = subprocess.run([nautra, "run", image, "true"], env=env, capture_output=True, text=True)
 expect("without --linux a stored Linux image says what to add", going.returncode != 0 and "--linux" in going.stderr, going.stderr)
 (work / "project").mkdir()

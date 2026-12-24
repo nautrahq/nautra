@@ -88,7 +88,7 @@ impl Stamp {
 /// does not take.
 pub(super) fn prepare_invoke(request: &Value) -> Option<Prepared> {
     let named = |field: &str| request[field].as_array().is_some_and(|items| !items.is_empty());
-    if native::is_native(request) || request["linux"].is_object() || request["journal"]["path"].as_str().is_some_and(|path| !path.is_empty()) {
+    if native::is_native(request) || request["kernel"] == json!(true) || request["journal"]["path"].as_str().is_some_and(|path| !path.is_empty()) {
         return None;
     }
     let path = request["path"].as_str()?.to_owned();
