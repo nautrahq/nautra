@@ -65,6 +65,8 @@ mod resolve;
 mod sealed;
 #[path = "engine/serve.rs"]
 mod serve;
+#[path = "engine/hints.rs"]
+mod hints;
 #[path = "engine/tools.rs"]
 mod tools;
 #[path = "engine/trees.rs"]
@@ -553,6 +555,7 @@ fn config_for(fuel: bool, epoch: bool, inline: bool) -> Config {
         config.cranelift_opt_level(wasmtime::OptLevel::None);
     }
     if inline {
+        config.wasm_branch_hinting(true);
         config.generate_address_map(false);
         config.native_unwind_info(false);
     }

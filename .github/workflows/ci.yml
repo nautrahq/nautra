@@ -274,6 +274,11 @@ jobs:
           python3 kernel/check/cpu.py --lines target/bin/bin/busybox.static target/bin/py/ld-musl-aarch64.so.1 target/bin/py/libcrypto.so.3 target/bin/py/libpython3.13.so.1.0 target/bin/py/lib-dynload/*.so > target/states.txt
           bash kernel/check/translated.sh target/nautra target/jitcheck.wasm target/states.txt
           bash kernel/check/translated.sh target/nautra target/jitcheck-wide.wasm target/states.txt
+      - run: cd kernel && ../.tools/almide/almide build src/runcheck.almd --target wasm --allow-incomplete-verification -o ../target/runcheck.wasm
+      - name: Short programs of branches, loops, calls and flags, translated and interpreted
+        run: |
+          python3 kernel/check/programs.py 60000 ${{ github.run_number }} > target/programs.txt
+          bash kernel/check/translated.sh target/nautra target/runcheck.wasm target/programs.txt
       - run: cd kernel && ../.tools/almide/almide build src/copycheck.almd --target wasm --allow-incomplete-verification -o ../target/copycheck.wasm
       - name: No instruction copies the memory it works in
         run: bash kernel/check/copies.sh target/nautra target/copycheck.wasm target/states.txt

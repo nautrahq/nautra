@@ -79,7 +79,10 @@ fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
     cpu.store(m, spot(k), 4, list.get(nums, 0) ?? 0)
     cpu.store(theirs, spot(k), 4, list.get(nums, 0) ?? 0)
     cpu.step(m, expected)
-    let ran = if base < 0 then 0 else jit.enter(space, theirs, got, cache, 1)
+    // As the kernel does it: the registers are the first bytes of the memory.
+    bytes.copy_from(theirs, got, 0, 0, cpu.size())
+    let ran = if base < 0 then 0 else jit.enter(space, theirs, theirs, cache, 1)
+    if ran > 0 then bytes.copy_from(got, theirs, 0, 0, cpu.size())
     if ran == 0 then cpu.step(theirs, got)
     if ran > 0 then {
       translated = translated + 1

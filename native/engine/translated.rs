@@ -12,8 +12,8 @@ use wasmtime::{Caller, Error, Extern, Func, Linker, Memory, Module, Ref, RefType
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
 
-type Carried = (i64, i64, i64, i64, i64, i64, i64, i64);
-type Entry = TypedFunc<(i32, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64), i64>;
+type Carried = (f64, f64, f64, f64, f64, f64, f64, f64);
+type Entry = TypedFunc<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>;
 
 #[derive(Default, Clone, Copy)]
 struct Quick(u64);
@@ -473,8 +473,8 @@ impl Keeps {
     /// Where what is translated for such a kernel is kept: it is not for another.
     fn dir(self) -> &'static str {
         match self {
-            Keeps::Together => "translated-9",
-            Keeps::Wide => "translated-9-wide",
+            Keeps::Together => "translated-11",
+            Keeps::Wide => "translated-11-wide",
         }
     }
 
@@ -656,7 +656,7 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 // The layout of kernel/src/wasm.almd's assemble: four types, the four
 // imports, the lookup of an address in the table of pages as function 2
 // (type 3, the first body), then the regions, exported by number.
-const TYPES: [u8; 39] = [4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
+const TYPES: [u8; 46] = [4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
 const FIRST_REGION: usize = 3;
 
 fn imports(keeps: Keeps) -> Vec<u8> {
@@ -670,6 +670,35 @@ fn imports(keeps: Keeps) -> Vec<u8> {
         out.extend_from_slice(kind);
     }
     out
+}
+
+/// The same module, with what its units say of their branches (hints.rs).
+pub(super) fn hinted(wasm: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let said = || {
+        let units: Vec<_> = bodies(wasm)?.iter().enumerate().skip(1).filter_map(|(k, body)| Some((k + FIRST_REGION - 1, super::hints::of(body)?))).filter(|(_, said)| !said.is_empty()).collect();
+        let name = "metadata.code.branch_hint";
+        let mut hints = Vec::new();
+        put_leb(&mut hints, name.len());
+        hints.extend_from_slice(name.as_bytes());
+        put_leb(&mut hints, units.len());
+        for (func, said) in units {
+            put_leb(&mut hints, func);
+            put_leb(&mut hints, said.len());
+            for (at, taken) in said {
+                put_leb(&mut hints, at as usize);
+                hints.extend_from_slice(&[1, u8::from(taken)]);
+            }
+        }
+        let mut out = wasm[..8].to_vec();
+        for (id, body) in sections(wasm)? {
+            if id == 10 {
+                section(&mut out, 0, &hints);
+            }
+            section(&mut out, id, body);
+        }
+        Some(out)
+    };
+    said().map_or(wasm.into(), Into::into)
 }
 
 fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
@@ -887,7 +916,7 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         if slot >= caller.data().translated.modules.len() as u64 {
             continue;
         }
-        let run = instance.get_typed_func::<(i32, i64, i32, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64), i64>(&mut *caller, &k.to_string())?;
+        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>(&mut *caller, &k.to_string())?;
         table.set(&mut *caller, slot, Ref::Func(Some(*run.func())))?;
         caller.data_mut().translated.modules[slot as usize] = Some(run);
     }
@@ -1297,7 +1326,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             let (mbase, msize, rbase) = {
                 let data = memory.data(&caller);
                 let (Some((mbase, msize)), Some((rbase, rlen))) = (block(data, mem), block(data, regs)) else { return Ok(0i64) };
-                if rlen < 1024 || mbase > u32::MAX as usize || rbase > u32::MAX as usize {
+                if rlen < 1024 || mbase > u32::MAX as usize || rbase != mbase {
                     return Ok(0);
                 }
                 (mbase, msize, rbase)
@@ -1332,10 +1361,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                 };
                 let c: Carried = {
                     let data = memory.data(&caller);
-                    let r = |n: usize| long(data, rbase + n * 8).unwrap_or(0);
+                    let r = |n: usize| f64::from_bits(long(data, rbase + n * 8).unwrap_or(0) as u64);
                     (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
                 };
-                let total = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, rbase as u32 as i32, budget, done, pc, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
+                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
+                let total = budget - (gave.0 >> 1);
                 if total <= done {
                     probe(10);
                     break;

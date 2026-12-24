@@ -50,6 +50,13 @@ Releases before this file was started are described on the
 
 ### Changed
 
+- Linux programs run faster: making and serving a Rails application takes
+  about a fifth less time, and compiling one large C file with GCC a quarter
+  less. A guest's function call is now a call in the translated code too, and
+  its return a return
+  ([ADR-0015](docs/adr/0015-translated-code-enters-rarely.md)). Translations
+  kept by an earlier version are not used, so the first run of an image after
+  the upgrade translates it again.
 - A Linux guest's memory is a table of 64 KiB pages for each process, as
   Linux keeps it ([ADR-0013](docs/adr/0013-nautra-is-the-kernel.md) §3): a
   program may map anywhere below 2^47, a page holds memory only once it is
