@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! class: C — network, TLS and HTTP plumbing. Judgment still here: callers from elsewhere and tokens, the answers of /mcp and /invocations, CGI's variables and reply, their wording (steps 4 and 5).
+//! class: C — network, TLS and HTTP plumbing. Judgment still here: callers from elsewhere and tokens, the answers of /mcp, their wording (step 5).
 //! Serving an HTTP component on a published address.
 //!
 //! A Wasm HTTP service has no port of its own: it exports a handler, and the
@@ -23,7 +23,6 @@ use wasmtime_wasi_http::handler::{
 };
 use wasmtime_wasi_http::{WasiBody, WasiHttpCtxView, WasiHttpView};
 
-use super::invoke::{invoke, prepare_invoke, with_env, Prepared};
 use super::outbound::Audit;
 use super::tools::Tools;
 use super::{engine_config, is_component, lookup, refused, wasi_builder, ComponentCtx, Limits};
@@ -54,10 +53,6 @@ fn serve(request: Value) -> Result<Value, String> {
         Some(path) if !path.is_empty() => path.to_owned(),
         _ => return publish_tools(address, &request),
     };
-    // A workload that ends, published: run once for each request.
-    if request["invoke"] == json!(true) {
-        return publish_agent(address, &request);
-    }
     let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
     if !is_component(&bytes) {
         return Err("-p publishes an HTTP service, and this is a core module with no HTTP handler".into());
@@ -257,15 +252,6 @@ async fn respond(handler: ProxyHandler<Serving>, request: hyper::Request<Incomin
     }
 }
 
-/// What is published when no HTTP component is: a composition's tools, or a
-/// workload that ends, run once for each request.
-enum Published {
-    Tools(Arc<Tools>),
-    /// The run request of each POST, the guest prepared for it once when it
-    /// can be (`invoke.rs`), and whether requests and answers are CGI's.
-    Agent(Arc<Value>, Option<Arc<Prepared>>, bool),
-}
-
 /// A composition's tools published as an MCP server: the caller is whoever
 /// connects, where in a run it is the workload. Each call is the same fresh,
 /// captured run under the tool's own grants, checked and recorded the same
@@ -273,28 +259,7 @@ enum Published {
 fn publish_tools(address: SocketAddr, request: &Value) -> Result<Value, String> {
     let audit = Audit::of(request)?;
     let tools = Tools::of(request, audit, None)?.ok_or("there are no tools to publish")?;
-    publish(address, request, Published::Tools(tools), "tools published at", "/mcp")
-}
-
-/// A workload that ends, published: each POST is one whole run of it — its
-/// tools and checks with it — given the request body on stdin, and answered
-/// with what it wrote. Nothing is kept from one request to the next.
-fn publish_agent(address: SocketAddr, request: &Value) -> Result<Value, String> {
-    // A schema that is not one, or an audit file that cannot be opened, is
-    // said now rather than on the first request.
-    Tools::of(request, Audit::of(request)?, None)?;
-    let mut each = request.clone();
-    if let Some(fields) = each.as_object_mut() {
-        fields.remove("invoke");
-        fields.remove("token");
-        fields.remove("here_only");
-        fields.remove("cgi");
-        fields.insert("listen".into(), json!(""));
-    }
-    let prepared = prepare_invoke(&each).map(Arc::new);
-    let cgi = request["cgi"].as_bool().unwrap_or(false);
-    let says = if cgi { "each request runs the workload, as CGI:" } else { "each POST runs the workload:" };
-    publish(address, request, Published::Agent(Arc::new(each), prepared, cgi), says, "/invocations")
+    publish(address, request, tools, "tools published at", "/mcp")
 }
 
 /// Who may call a published address. With a token, whoever presents it. With
@@ -306,14 +271,14 @@ struct Door {
     here_only: bool,
 }
 
-fn publish(address: SocketAddr, request: &Value, what: Published, says: &'static str, path: &'static str) -> Result<Value, String> {
+fn publish(address: SocketAddr, request: &Value, what: Arc<Tools>, says: &'static str, path: &'static str) -> Result<Value, String> {
     let token = request["token"].as_str().filter(|token| !token.is_empty()).map(str::to_owned);
     let door = Door { token, here_only: request["here_only"].as_bool().unwrap_or(false) };
-    wasmtime_wasi::runtime::in_tokio(listen_for(address, Arc::new(what), Arc::new(door), says, path))?;
+    wasmtime_wasi::runtime::in_tokio(listen_for(address, what, Arc::new(door), says, path))?;
     Ok(json!({ "exit_code": 0 }))
 }
 
-async fn listen_for(address: SocketAddr, what: Arc<Published>, door: Arc<Door>, says: &str, path: &str) -> Result<(), String> {
+async fn listen_for(address: SocketAddr, what: Arc<Tools>, door: Arc<Door>, says: &str, path: &str) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(address).await.map_err(|error| format!("cannot listen on {address}: {error}"))?;
     let bound = listener.local_addr().map_err(|error| error.to_string())?;
     eprintln!("nautra: {says} http://{bound}{path}");
@@ -384,22 +349,21 @@ fn reply_with(status: http::StatusCode, kind: &'static str, body: Vec<u8>) -> Re
     response
 }
 
-async fn answer(what: Arc<Published>, door: Arc<Door>, request: hyper::Request<Incoming>) -> Result<Reply, std::convert::Infallible> {
+async fn answer(tools: Arc<Tools>, door: Arc<Door>, request: hyper::Request<Incoming>) -> Result<Reply, std::convert::Infallible> {
     use http_body_util::BodyExt;
     let plain = |status: http::StatusCode, text: &str| reply_with(status, "text/plain; charset=utf-8", format!("{text}\n").into_bytes());
     // Whether this process is up, for whatever started it. It says nothing
-    // about the tools or the workload and runs nothing, so it asks no token.
+    // about the tools and runs nothing, so it asks no token.
     if request.method() == http::Method::GET && request.uri().path() == "/ping" {
         return Ok(reply_with(http::StatusCode::OK, "application/json", br#"{"status":"Healthy"}"#.to_vec()));
     }
     if let Some(why) = door.here_only.then(|| from_elsewhere(request.headers())).flatten() {
         return Ok(plain(http::StatusCode::FORBIDDEN, why));
     }
-    if matches!(*what, Published::Tools(_)) && !matches!(request.uri().path(), "/mcp" | "/") {
+    if !matches!(request.uri().path(), "/mcp" | "/") {
         return Ok(plain(http::StatusCode::NOT_FOUND, "the tools are at /mcp"));
     }
-    let cgi = matches!(*what, Published::Agent(_, _, true));
-    if request.method() != http::Method::POST && !cgi {
+    if request.method() != http::Method::POST {
         let mut response = plain(http::StatusCode::METHOD_NOT_ALLOWED, "requests are POSTed here");
         response.headers_mut().insert(http::header::ALLOW, http::HeaderValue::from_static("POST"));
         return Ok(response);
@@ -411,128 +375,10 @@ async fn answer(what: Arc<Published>, door: Arc<Door>, request: hyper::Request<I
             return Ok(response);
         }
     }
-    let (parts, body) = request.into_parts();
-    let body = match http_body_util::Limited::new(body, super::tools::MAX_BYTES).collect().await {
+    let body = match http_body_util::Limited::new(request.into_body(), super::tools::MAX_BYTES).collect().await {
         Ok(body) => body.to_bytes(),
         Err(_) => return Ok(plain(http::StatusCode::PAYLOAD_TOO_LARGE, "the request is too large")),
     };
-    Ok(match &*what {
-        Published::Tools(tools) => {
-            let answer = tools.answer(&body).await;
-            reply_with(http::StatusCode::from_u16(answer.status).unwrap_or(http::StatusCode::OK), "application/json", answer.body)
-        }
-        Published::Agent(each, prepared, cgi) => {
-            let env = Arc::new(if *cgi { cgi_variables(&parts, body.len()) } else { Vec::new() });
-            let outcome = match prepared {
-                Some(prepared) => invoke(prepared.clone(), each.clone(), body.to_vec(), env).await,
-                None => super::tools::run_tool(with_env(each, &env), body.to_vec()).await,
-            };
-            if outcome.exit_code == 0 && *cgi {
-                cgi_reply(outcome.stdout.into_bytes())
-            } else if outcome.exit_code == 0 {
-                // What the workload wrote is the answer, as it is. It is
-                // called JSON when it is.
-                let kind = if serde_json::from_str::<Value>(&outcome.stdout).is_ok() { "application/json" } else { "text/plain; charset=utf-8" };
-                reply_with(http::StatusCode::OK, kind, outcome.stdout.into_bytes())
-            } else {
-                let said = json!({ "error": super::tools::said(&outcome), "exit_code": outcome.exit_code });
-                reply_with(http::StatusCode::INTERNAL_SERVER_ERROR, "application/json", said.to_string().into_bytes())
-            }
-        }
-    })
-}
-
-/// What a request says about itself, as CGI (RFC 3875) names it: the method,
-/// the path, the query, the body's type and length, and every other header
-/// as `HTTP_` and its name. The `Authorization` header is not passed on (RFC
-/// 3875, 4.1.18): it may carry the service's own token, which is not the
-/// guest's to see.
-fn cgi_variables(parts: &http::request::Parts, length: usize) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("GATEWAY_INTERFACE".to_owned(), "CGI/1.1".to_owned()),
-        ("REQUEST_METHOD".to_owned(), parts.method.as_str().to_owned()),
-        ("PATH_INFO".to_owned(), parts.uri.path().to_owned()),
-        ("QUERY_STRING".to_owned(), parts.uri.query().unwrap_or("").to_owned()),
-        ("SERVER_PROTOCOL".to_owned(), format!("{:?}", parts.version)),
-    ];
-    if length > 0 {
-        env.push(("CONTENT_LENGTH".to_owned(), length.to_string()));
-    }
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for (name, value) in &parts.headers {
-        let Ok(value) = value.to_str() else { continue };
-        if name == http::header::CONTENT_LENGTH || name == http::header::AUTHORIZATION || name == http::header::PROXY_AUTHORIZATION {
-            continue;
-        }
-        let named = if name == http::header::CONTENT_TYPE {
-            "CONTENT_TYPE".to_owned()
-        } else {
-            format!("HTTP_{}", name.as_str().to_ascii_uppercase().replace('-', "_"))
-        };
-        // A header given more than once is one variable, its values joined.
-        match headers.iter_mut().find(|(seen, _)| *seen == named) {
-            Some((_, joined)) => {
-                joined.push_str(", ");
-                joined.push_str(value);
-            }
-            None => headers.push((named, value.to_owned())),
-        }
-    }
-    env.extend(headers);
-    env
-}
-
-/// The answer of a CGI run: header lines up to the first empty line, then
-/// the body. `Status: 404 Not Found` sets the status; `Location` without a
-/// status is a 302; every other header is sent as it is, except those that
-/// belong to the connection, which the server sets. An answer with no header
-/// block, or with a line in it that is not a header, is the workload's
-/// mistake, and the caller gets a 502 that says so.
-fn cgi_reply(out: Vec<u8>) -> Reply {
-    let bad = |why: String| {
-        let said = json!({ "error": format!("the workload's answer is not CGI: {why}") });
-        reply_with(http::StatusCode::BAD_GATEWAY, "application/json", said.to_string().into_bytes())
-    };
-    let ends = [&b"\r\n\r\n"[..], &b"\n\n"[..]]
-        .iter()
-        .filter_map(|end| out.windows(end.len()).position(|window| window == *end).map(|at| (at, at + end.len())))
-        .min();
-    let Some((head_end, body_start)) = ends else {
-        return bad("it has no header block ending in an empty line".into());
-    };
-    let Ok(head) = std::str::from_utf8(&out[..head_end]) else {
-        return bad("its header block is not text".into());
-    };
-    let mut response = hyper::Response::new(http_body_util::Full::new(Bytes::copy_from_slice(&out[body_start..])));
-    let mut status = None;
-    let mut located = false;
-    let mut typed = false;
-    for line in head.lines().map(|line| line.trim_end_matches('\r')).filter(|line| !line.is_empty()) {
-        let Some((name, value)) = line.split_once(':') else {
-            return bad(format!("'{line}' is not a header"));
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("status") {
-            let code = value.split_whitespace().next().and_then(|code| code.parse::<u16>().ok()).and_then(|code| http::StatusCode::from_u16(code).ok());
-            match code {
-                Some(code) => status = Some(code),
-                None => return bad(format!("'{line}' is not a status")),
-            }
-            continue;
-        }
-        let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(name.trim().as_bytes()), http::HeaderValue::from_str(value)) else {
-            return bad(format!("'{line}' is not a header"));
-        };
-        if matches!(name.as_str(), "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "upgrade" | "te" | "trailer" | "proxy-connection") {
-            continue;
-        }
-        located |= name == http::header::LOCATION;
-        typed |= name == http::header::CONTENT_TYPE;
-        response.headers_mut().append(name, value);
-    }
-    if !typed && body_start < out.len() {
-        response.headers_mut().insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain; charset=utf-8"));
-    }
-    *response.status_mut() = status.unwrap_or(if located { http::StatusCode::FOUND } else { http::StatusCode::OK });
-    response
+    let answer = tools.answer(&body).await;
+    Ok(reply_with(http::StatusCode::from_u16(answer.status).unwrap_or(http::StatusCode::OK), "application/json", answer.body))
 }

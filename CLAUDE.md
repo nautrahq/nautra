@@ -42,7 +42,7 @@ word for it.
 | `src/audit.almd` | the `--audit` record as a contract: the version every line carries, and the test that holds lines to `schemas/audit.v1.json` |
 | `schemas/` | the published formats: `audit.v1.json`, the JSON Schema of an `--audit` line |
 | `src/runs.almd` | background runs: the record (with the line a run is started again with), the log, signals, stop and remove |
-| `src/engine.almd` | every `@extern` into the native side, and where a finished request is applied: a Wasm run that ends by `src/host.almd`; a run that serves, a Linux image's run, and a module that imports `nautra_kernel` by the native engine (`host.native_only`) |
+| `src/engine.almd` | every `@extern` into the native side, and where a finished request is applied: a Wasm run that ends by `src/host.almd`; `[invoke]` by `src/serve.almd`; a run that serves another way, a Linux image's run, and a module that imports `nautra_kernel` by the native engine (`host.native_only`) |
 | `src/host.almd` | a Wasm run that ends, on the `wasmhost` package (a dependency, ADR-0006 step 3): the guest's settings read from the request, and what wasmhost asks about each socket, name lookup and outgoing request — grants, published ports, secrets, `--auth`, `--only`, the tools endpoint at `tools.nautra`, call budgets, checks, the audit |
 | `src/reach.almd` | where a run may connect and where a granted name may lead: address ranges, the refused ranges, what a refusal says; the `NAUTRA_TEST_RESOLVE` test hook |
 | `src/journal.almd` | `--record` of a Wasm run that ends: the exchanges, replayed or resumed |
@@ -54,8 +54,8 @@ word for it.
 | `native/engine/journal.rs` | `--record` of a Linux image's run: the exchanges, replayed or resumed |
 | `native/engine/native.rs` | starts nautra once more for a native tool or check and collects its output |
 | `native/engine/tools.rs` | the MCP endpoint at `tools.nautra` of a run the native engine applies; a tool call is a captured run |
-| `native/engine/invoke.rs` | `[invoke]` with a core module or a command component: the guest compiled and linked once at start, a fresh instance from wasmtime's pooling allocator for each request; the threads for runs with no deadline |
-| `native/engine/serve.rs` | an HTTP component served on a published address (`-p`); a composition's tools served as MCP (`[mcp]`); a workload run once per request (`[invoke]`) |
+| `src/serve.almd` | `[invoke]` on Almide's `http.serve_keep_alive` (ADR-0006 step 4): who may call, the token, CGI's variables and reply, every answer's words; the guest prepared once with `wasmhost.prepare`, a fresh instance of it for each request |
+| `native/engine/serve.rs` | an HTTP component served on a published address (`-p`); a composition's tools served as MCP (`[mcp]`) |
 | `native/engine/init.rs` | nautra as process 1 (a virtual machine's kernel starts it): waits for children, passes signals on, mounts what is missing, brings up the network, powers off at the end |
 | `examples/` | guest programs in Almide, built to `target/wasm`: what the integration suite runs |
 | `examples/go/`, `examples/rust/` | examples in those languages, one directory each with a README and a Nautrafile, built by `scripts/build-examples.sh go rust` to `target/wasm/<language>`; `scripts/integration.py` holds each to what its README shows. `examples/rust/sqlite` and `examples/rust/duckdb` compile C and C++ (`wasi-sdk = true` in their `Cargo.toml`): they are built only when `WASI_SDK_PATH` names a wasi-sdk, and their checks are skipped when they were not built |
@@ -183,7 +183,8 @@ about twice as slowly. CI builds the same way.
   saying who may call: a token, or `open = true`. With neither, they are for
   callers on this machine, and a request a web page of another site had a
   browser send, or one to another name for this machine, is refused
-  (`from_elsewhere` in `native/engine/serve.rs`).
+  (`from_elsewhere` in `src/serve.almd` for `[invoke]`, and in
+  `native/engine/serve.rs` for `[mcp]` until ADR-0006 step 5).
 - An exchange a record shows as begun and not ended is never repeated.
 - A secret's real value exists only in the host process: the guest holds a
   placeholder, and no record, log or run file holds the value.

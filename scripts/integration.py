@@ -12,6 +12,7 @@ also check push and pull.
 """
 import base64
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -1005,7 +1006,21 @@ def shared_engine_checks(n, wasm, work):
         status, body = endless["reply"]
         expect("a run past its deadline is stopped", status == 500 and json.loads(body)["exit_code"] == 124 and endless["took"] < 10, f"{status} {body} after {endless['took']:.1f} s")
         expect("another run's deadline does not stop this one", overlapping == (200, f"counted to {overlap}\n"), overlapping)
+        # A connection kept open is answered by the same worker before and after
+        # the file changes, so what the worker read when it began is not what
+        # decides which guest runs.
+        kept = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+        def ask_kept(body):
+            kept.request("POST", "/invocations", body=body.encode())
+            reply = kept.getresponse()
+            return reply.status, reply.read().decode()
+
+        expect("a kept connection is answered by the published guest", ask_kept("5") == (200, "counted to 5\n"), "")
         guest.write_bytes(wasm("motd").read_bytes())
+        changed = ask_kept("")
+        kept.close()
+        expect("a guest whose file changed is compiled anew, on a kept connection too", changed == (200, "the tide is in\n"), changed)
         expect("a guest whose file changed is compiled anew", ask("") == (200, "the tide is in\n"), ask(""))
     finally:
         server.send_signal(signal.SIGTERM)
