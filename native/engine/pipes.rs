@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: D — OS plumbing. Removed at step 6b, with the copies of nautra it writes to.
 //! Writing to a process that may have ended. A native Almide program leaves
 //! SIGPIPE as the system has it, so that `nautra run … | head` ends as other
 //! commands do; a write to a child that is gone would then end nautra too,

@@ -1,6 +1,6 @@
-fn op(mut out: Bytes, c: Int) -> Unit = bytes.push(out, c)
+fn op(mut out: Buf, c: Int) -> Unit = bytes.push(out, c)
 
-fn uleb(mut out: Bytes, v: Int) -> Unit = {
+fn uleb(mut out: Buf, v: Int) -> Unit = {
   let rest = int.bshr_logical(v, 7)
   if rest == 0 then bytes.push(out, int.band(v, 127))
   else {
@@ -9,7 +9,7 @@ fn uleb(mut out: Bytes, v: Int) -> Unit = {
   }
 }
 
-fn sleb(mut out: Bytes, v: Int) -> Unit = {
+fn sleb(mut out: Buf, v: Int) -> Unit = {
   let low = int.band(v, 127)
   let rest = int.bshr(v, 7)
   let sign = int.band(low, 64) != 0
@@ -20,48 +20,48 @@ fn sleb(mut out: Bytes, v: Int) -> Unit = {
   }
 }
 
-fn get(mut out: Bytes, l: Int) -> Unit = {
+fn get(mut out: Buf, l: Int) -> Unit = {
   op(out, 32)
   uleb(out, l)
 }
 
-fn set(mut out: Bytes, l: Int) -> Unit = {
+fn set(mut out: Buf, l: Int) -> Unit = {
   op(out, 33)
   uleb(out, l)
 }
 
-fn tee(mut out: Bytes, l: Int) -> Unit = {
+fn tee(mut out: Buf, l: Int) -> Unit = {
   op(out, 34)
   uleb(out, l)
 }
 
-fn i64c(mut out: Bytes, v: Int) -> Unit = {
+fn i64c(mut out: Buf, v: Int) -> Unit = {
   op(out, 66)
   sleb(out, v)
 }
 
-fn i32c(mut out: Bytes, v: Int) -> Unit = {
+fn i32c(mut out: Buf, v: Int) -> Unit = {
   op(out, 65)
   sleb(out, v)
 }
 
-fn access(mut out: Bytes, code: Int, align: Int, offset: Int) -> Unit = {
+fn access(mut out: Buf, code: Int, align: Int, offset: Int) -> Unit = {
   op(out, code)
   uleb(out, align)
   uleb(out, offset)
 }
 
-fn br(mut out: Bytes, depth: Int) -> Unit = {
+fn br(mut out: Buf, depth: Int) -> Unit = {
   op(out, 12)
   uleb(out, depth)
 }
 
-fn br_if(mut out: Bytes, depth: Int) -> Unit = {
+fn br_if(mut out: Buf, depth: Int) -> Unit = {
   op(out, 13)
   uleb(out, depth)
 }
 
-fn br_table(mut out: Bytes, targets: List[Int], default: Int) -> Unit = {
+fn br_table(mut out: Buf, targets: List[Int], default: Int) -> Unit = {
   op(out, 14)
   uleb(out, list.len(targets))
   for t in targets {
@@ -70,24 +70,38 @@ fn br_table(mut out: Bytes, targets: List[Int], default: Int) -> Unit = {
   uleb(out, default)
 }
 
-fn name(mut out: Bytes, s: String) -> Unit = {
+fn name(mut out: Buf, s: String) -> Unit = {
   let b = bytes.from_string(s)
   uleb(out, bytes.len(b))
   bytes.append_bytes(out, b)
 }
 
-fn section(mut out: Bytes, id: Int, body: Bytes) -> Unit = {
+fn section(mut out: Buf, id: Int, body: Span) -> Unit = {
   op(out, id)
   uleb(out, bytes.len(body))
   bytes.append_bytes(out, body)
 }
 
-fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
+// The same in a memory other than the first: bit 6 of the alignment says its
+// number follows.
+fn access_in(mut out: Buf, code: Int, align: Int, memory: Int, offset: Int) -> Unit = {
+  op(out, code)
+  uleb(out, align + 64)
+  uleb(out, memory)
+  uleb(out, offset)
+}
+
+// The module of translated regions: the imports (with wide one more, the
+// 64-bit memory the guests' frames are in), then helper (type 3, (i32,
+// i64, i64) -> i64, function 2, with one i64 local), then each body as
+// function 3 and on, exported by its number. A body has locals i64s and,
+// after them, one i32.
+fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Bytes = {
   let n = list.len(bodies)
-  var out = bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0])
-  section(out, 1, bytes.from_list([3, 96, 5, 127, 126, 127, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0]))
-  var imports = bytes.new()
-  uleb(imports, 4)
+  var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
+  section(out, 1, bytes.from_list([4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
+  var imports = bytes.new_buf()
+  uleb(imports, if wide then 5 else 4)
   name(imports, "env")
   name(imports, "memory")
   bytes.append_bytes(imports, bytes.from_list([2, 0, 0]))
@@ -100,48 +114,64 @@ fn assemble(locals: Int, bodies: List[Bytes]) -> Bytes = {
   name(imports, "env")
   name(imports, "crypto")
   bytes.append_bytes(imports, bytes.from_list([0, 2]))
+  if wide then {
+    name(imports, "env")
+    name(imports, "frames")
+    bytes.append_bytes(imports, bytes.from_list([2, 4, 0]))
+  }
   section(out, 2, imports)
-  var funcs = bytes.new()
-  uleb(funcs, n)
+  var funcs = bytes.new_buf()
+  uleb(funcs, n + 1)
+  op(funcs, 3)
   for _ in bodies {
     op(funcs, 0)
   }
   section(out, 3, funcs)
-  var exports = bytes.new()
+  var exports = bytes.new_buf()
   uleb(exports, n)
   for (k, _) in list.enumerate(bodies) {
     name(exports, int.to_string(k))
     op(exports, 0)
-    uleb(exports, k + 2)
+    uleb(exports, k + 3)
   }
   section(out, 7, exports)
-  var codes = bytes.new()
-  uleb(codes, n)
+  var codes = bytes.new_buf()
+  uleb(codes, n + 1)
+  var own = bytes.new_buf()
+  uleb(own, 1)
+  uleb(own, 1)
+  op(own, 126)
+  bytes.append_bytes(own, helper)
+  op(own, 11)
+  uleb(codes, bytes.len(own))
+  bytes.append_bytes(codes, own)
   for code in bodies {
-    var body = bytes.new()
-    uleb(body, 1)
+    var body = bytes.new_buf()
+    uleb(body, 2)
     uleb(body, locals)
     op(body, 126)
+    uleb(body, 1)
+    op(body, 127)
     bytes.append_bytes(body, code)
     op(body, 11)
     uleb(codes, bytes.len(body))
     bytes.append_bytes(codes, body)
   }
   section(out, 10, codes)
-  out
+  bytes.freeze(out)
 }
 
 test "leb128" {
-  var a = bytes.new()
+  var a = bytes.new_buf()
   uleb(a, 624485)
   assert_eq(bytes.to_list(a), [229, 142, 38])
-  var b = bytes.new()
+  var b = bytes.new_buf()
   sleb(b, -123456)
   assert_eq(bytes.to_list(b), [192, 187, 120])
-  var c = bytes.new()
+  var c = bytes.new_buf()
   sleb(c, 64)
   assert_eq(bytes.to_list(c), [192, 0])
-  var d = bytes.new()
+  var d = bytes.new_buf()
   sleb(d, -1)
   assert_eq(bytes.to_list(d), [127])
 }

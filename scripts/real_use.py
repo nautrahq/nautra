@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import argparse, json, os, pathlib, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, atexit, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 
 parser = argparse.ArgumentParser()
 parser.add_argument("nautra")
@@ -9,7 +9,11 @@ parser.add_argument("--no-network", action="store_true")
 args = parser.parse_args()
 nautra = str(pathlib.Path(args.nautra).resolve())
 here = pathlib.Path(__file__).resolve().parent.parent
-env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": os.environ.get("NAUTRA_HOME") or tempfile.mkdtemp()}
+home = os.environ.get("NAUTRA_HOME")
+if not home:
+    home = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": home}
 
 debian = "mirror.gcr.io/library/debian:trixie-slim"
 python = "mirror.gcr.io/library/python:3.13-slim"

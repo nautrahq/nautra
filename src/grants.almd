@@ -115,6 +115,9 @@ type Grants = {
   // The program is started before there is a run, and each run goes on with it
   // from where it waits for its input.
   warm: Bool,
+  // `-w`: the directory the workload starts in, as written, or "". Where it
+  // leads is worked out once the mounts are known (`workdir_in`).
+  workdir: String,
 }
 
 // A parsed `nautra run` line: the grants, the image, and the guest's arguments.
@@ -157,6 +160,7 @@ fn nothing() -> Grants = Grants {
   declared_only: false,
   linux: false,
   warm: false,
+  workdir: "",
 }
 
 // `HOST:GUEST[:ro|:rw|:staged]`. The guest path is where the workload sees the
@@ -177,6 +181,46 @@ fn parse_mount(text: String) -> Mount! = {
   guard written_as_path else err("'${text}' names a volume, '${host}', and nautra keeps none: a directory of this machine is written as a path, ./${host}:${guest}")
   guard list.contains(["ro", "rw", "staged"], mode) else err("'${mode}' is not a mount mode: use ro, rw or staged")
   Mount { host: host, guest: guest, readonly: mode == "ro", staged: mode == "staged" }
+}
+
+// A path in the workload, absolute, with no `.` or `..` and no slash at the
+// end; err when it is not absolute or climbs with `..`.
+fn guest_path(text: String) -> String! = {
+  guard string.starts_with(text, "/") else err("it is a path in the workload, so it starts with /")
+  let parts = string.split(text, "/") |> list.filter((p) => p != "" and p != ".")
+  guard not list.contains(parts, "..") else err("write it without ..")
+  "/" + list.join(parts, "/")
+}
+
+// Whether `inner` is `outer` or under it, both written as `guest_path` gives them.
+local fn is_under(inner: String, outer: String) -> Bool =
+  outer == "/" or inner == outer or string.starts_with(inner, outer + "/")
+
+// Where a working directory is: the path in the workload, as `guest_path`
+// writes it, the mount it is under (the innermost, when mounts are nested),
+// and the directory of this machine it is. As `docker run -w`, but a
+// workload sees nothing that is not mounted, so the directory has to be
+// under a mount. err says why it cannot be.
+type Workdir = { guest: String, mount: Mount, host: String }
+
+fn workdir_in(asked: String, mounts: List[Mount]) -> Workdir! = {
+  let at = guest_path(asked)!
+  let held = mounts
+    |> list.filter_map((m) => match guest_path(m.guest) {
+      ok(g) if is_under(at, g) => some((g, m)),
+      _ => none,
+    })
+    |> list.sort_by(((g, _)) => 0 - string.len(g))
+  match list.first(held) {
+    none => {
+      let named = mounts |> list.map((m) => m.guest)
+      err("${at} is not under a directory the run mounts (${if list.is_empty(named) then "it mounts none" else list.join(named, ", ")}), and a workload sees nothing else: mount one there with -v HOST_DIR:${at}, or name a directory under a mount")
+    },
+    some((g, m)) => {
+      let rest = if g == "/" then string.drop(at, 1) else string.drop(at, string.len(g) + 1)
+      Workdir { guest: at, mount: m, host: if rest == "" then m.host else m.host + "/" + rest }
+    },
+  }
 }
 
 // `NAME=VALUE` sets; a bare `NAME` copies the host's value.
@@ -403,6 +447,7 @@ local fn with_value(g: Grants, flag: String, text: String) -> Grants! = match fl
   "--auth" => { ...g, auths: g.auths + [parse_auth(text)!] },
   "--only" => { ...g, only: g.only + [parse_only(text)!] },
   "--audit" => { ...g, audit: text },
+  "-w" | "--workdir" => { ...g, workdir: text },
   "--record" => { ...g, record: text },
   "-m" | "--memory" => { ...g, memory_bytes: parse_size(text)! },
   "--timeout" => { ...g, timeout_ms: parse_duration(text)! },
@@ -456,7 +501,7 @@ fn option_groups(args: List[String]) -> List[List[String]] = {
 }
 
 local fn takes_value(flag: String) -> Bool =
-  list.contains(["-v", "--volume", "-e", "--env", "--allow-net", "-p", "--publish", "--secret", "--auth", "--only", "--audit", "--record", "-m", "--memory", "--timeout", "--fuel"], flag)
+  list.contains(["-v", "--volume", "-e", "--env", "--allow-net", "-p", "--publish", "--secret", "--auth", "--only", "--audit", "--record", "-m", "--memory", "--timeout", "--fuel", "-w", "--workdir"], flag)
 
 // Whether an option of a `run` line takes the word after it: a grant with a
 // value, or one of the options that are read before the grants are (`-f`,
@@ -582,6 +627,33 @@ fn parse_run(args: List[String]) -> RunLine! = {
   guard name == "" or detach or remove else err("--name names a run that stays, and a foreground run leaves nothing behind: add -d to run it in the background, or --rm to say it is to leave nothing")
   guard cidfile == "" or detach else err("--cidfile is where a background run's id is written, and a foreground run has none: add -d")
   RunLine { grants: grants, image: image, args: list.drop(args, i), detach: detach, name: name, remove: remove, run_id: run_id, pull: pull, quiet: quiet, cidfile: cidfile }
+}
+
+local fn refusal(r: Result[Workdir, String]) -> String = match r {
+  ok(_) => "",
+  err(why) => why,
+}
+
+test "-w is a directory under a mount, the innermost one" {
+  let mounts = [
+    Mount { host: "/srv/ws", guest: "/workspace", readonly: false, staged: false },
+    Mount { host: "/srv/tools", guest: "/workspace/tools/", readonly: true, staged: false },
+  ]
+  let line = parse_run(["-v", "/srv/ws:/workspace", "-w", "/workspace/a", "app"])!
+  assert_eq(line.grants.workdir, "/workspace/a")
+  assert_eq(parse_run(["--workdir=/x", "app"])!.grants.workdir, "/x")
+  assert_eq(workdir_in("/workspace", mounts)!.host, "/srv/ws")
+  assert_eq(workdir_in("/workspace", mounts)!.guest, "/workspace")
+  assert_eq(workdir_in("/workspace/./a//b/", mounts)!.host, "/srv/ws/a/b")
+  assert_eq(workdir_in("/workspace/tools/bin", mounts)!.host, "/srv/tools/bin")
+  assert_eq(workdir_in("/workspace/tools/bin", mounts)!.mount.readonly, true)
+  assert_eq(workdir_in("/a", [Mount { host: "./d", guest: "/", readonly: false, staged: false }])!.host, "./d/a")
+  // Not under a mount, not absolute, or climbing out: refused, saying why.
+  assert(string.contains(workdir_in("/tmp", mounts) |> refusal, "not under a directory the run mounts (/workspace, /workspace/tools/)"))
+  assert(string.contains(workdir_in("/workspacex", mounts) |> refusal, "not under"))
+  assert(string.contains(workdir_in("/tmp", []) |> refusal, "it mounts none"))
+  assert(string.contains(workdir_in("workspace", mounts) |> refusal, "starts with /"))
+  assert(string.contains(workdir_in("/workspace/../etc", mounts) |> refusal, "without .."))
 }
 
 test "--only says what the requests to a host may be" {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: B — the Linux kernel guest. Judgment still here: a debugging print and two errors' wording (step 7).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -11,7 +12,8 @@ use wasmtime::{Caller, Error, Extern, Func, Linker, Memory, Module, Ref, RefType
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
 
-type Entry = TypedFunc<(i32, i64, i32, i64, i64), i64>;
+type Carried = (f64, f64, f64, f64, f64, f64, f64, f64);
+type Entry = TypedFunc<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>;
 
 #[derive(Default, Clone, Copy)]
 struct Quick(u64);
@@ -160,7 +162,6 @@ impl Pool {
 
 fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
     let (lock, ready) = shared;
-    let mut used = false;
     loop {
         let (job, whole) = {
             let Ok(mut queue) = lock.lock() else { return };
@@ -172,16 +173,6 @@ fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
                 if queue.closed {
                     return;
                 }
-                if used {
-                    used = false;
-                    drop(queue);
-                    give_back();
-                    queue = match lock.lock() {
-                        Ok(queue) => queue,
-                        Err(_) => return,
-                    };
-                    continue;
-                }
                 queue = match ready.wait(queue) {
                     Ok(queue) => queue,
                     Err(_) => return,
@@ -191,7 +182,9 @@ fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
         let running = Running(shared);
         job(whole);
         drop(running);
-        used = true;
+        // What a unit took to compile goes back before the next one: held until
+        // there was nothing left to do, it was 40 to 60 MiB more at the most.
+        give_back();
     }
 }
 
@@ -254,6 +247,8 @@ pub(super) struct Translated {
     spans: Fast<u64, Vec<(i64, i64)>>,
     cache: Option<(Memory, usize, usize, i64)>,
     unwritten: Fast<i64, String>,
+    frames: Option<i32>,
+    keeps: Keeps,
 }
 
 const WHOLE: i64 = 1 << 40;
@@ -358,10 +353,11 @@ impl Drop for Translated {
 }
 
 impl Translated {
-    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool)) -> Self {
+    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), keeps: Keeps) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join("translated-5"));
+        made.kept = dir.map(|dir| dir.join(keeps.dir()));
         made.flags = flags;
+        made.keeps = keeps;
         made
     }
 
@@ -422,6 +418,87 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
     }
 }
 
+/// Where the block the kernel keeps guests' frames in (kernel/src/frames.almd)
+/// starts in its memory, and how long it is. The kernel says where the block
+/// is each time it is made or grows; until then there is none, and it is empty.
+///
+/// A kernel built to keep them in a memory of their own, with 64-bit
+/// addresses, exports it (`APART`). The handle and the place are then the same
+/// as in the other build, and the length is a global of its own (`APART_LEN`),
+/// since it may not fit the header's 32 bits.
+#[derive(Clone, Copy)]
+pub(super) struct Frames {
+    pub memory: Memory,
+    pub base: usize,
+    pub len: usize,
+}
+
+impl Frames {
+    fn bytes<'a>(&self, store: impl Into<wasmtime::StoreContext<'a, ModuleCtx>>) -> &'a [u8] {
+        self.memory.data(store).get(self.base..self.base + self.len).unwrap_or(&[])
+    }
+}
+
+/// The name of the memory a kernel exports for its frames alone.
+pub(super) const APART: &str = "buf:FRAMES";
+const APART_LEN: &str = "buf:FRAMES.len";
+
+/// How a kernel keeps its frames.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Keeps {
+    /// In its one memory.
+    #[default]
+    Together,
+    /// In a memory of their own with 64-bit addresses.
+    Wide,
+}
+
+impl Keeps {
+    pub(super) fn of(module: &Module) -> Keeps {
+        match module.get_export(APART) {
+            Some(wasmtime::ExternType::Memory(_)) => Keeps::Wide,
+            _ => Keeps::Together,
+        }
+    }
+
+    /// Where what is translated for such a kernel is kept: it is not for another.
+    fn dir(self) -> &'static str {
+        match self {
+            Keeps::Together => "translated-11",
+            Keeps::Wide => "translated-11-wide",
+        }
+    }
+
+    const ALL: [Keeps; 2] = [Keeps::Together, Keeps::Wide];
+
+    fn of_dir(dir: &Path) -> Keeps {
+        Keeps::ALL.into_iter().find(|keeps| dir.ends_with(keeps.dir())).unwrap_or(Keeps::Together)
+    }
+}
+
+pub(super) fn frames_at(caller: &mut Caller<'_, ModuleCtx>, handle: i32) -> Result<Frames, Error> {
+    let first = memory(caller)?;
+    let at = handle as u32 as usize;
+    // Asked each time translated code is entered, so the exports are looked for
+    // only in a kernel that has them.
+    if caller.data().translated.keeps == Keeps::Together {
+        let len = word(first.data(&*caller), at + 4).unwrap_or(0) as usize;
+        return Ok(Frames { memory: first, base: at + PAYLOAD, len });
+    }
+    let (Some(Extern::Memory(memory)), Some(Extern::Global(len))) = (caller.get_export(APART), caller.get_export(APART_LEN)) else {
+        return Err(Error::msg("the kernel does not export its frames"));
+    };
+    let len = len.get(&mut *caller).i64().and_then(|len| usize::try_from(len).ok()).unwrap_or(0);
+    Ok(Frames { memory, base: at + PAYLOAD, len })
+}
+
+fn frames(caller: &mut Caller<'_, ModuleCtx>, memory: Memory) -> Result<Frames, Error> {
+    match caller.data().translated.frames {
+        Some(handle) => frames_at(caller, handle),
+        None => Ok(Frames { memory, base: 0, len: 0 }),
+    }
+}
+
 fn word(data: &[u8], at: usize) -> Option<u32> {
     data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
@@ -442,11 +519,36 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
     (0..len / 8).filter_map(|k| long(data, base + k * 8)).collect()
 }
 
-fn guest_digest(guest: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
+/// Where guest address `at` is among the frames: the kernel's block for the
+/// space holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at
+/// 65536 with one entry for every 4 GiB, each naming a table with one entry
+/// for every page, each naming the page's frame. None for a page with no frame.
+fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
+    if !(4096..1 << 48).contains(&at) {
+        return None;
+    }
+    let entry = |at: usize| guest.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let lower = entry(65536 + (at >> 32) as usize * 8)?;
+    if lower <= 0 {
+        return None;
+    }
+    let frame = entry(usize::try_from(lower).ok()? + ((at >> 16) & 65535) as usize * 8)?;
+    if frame <= 0 {
+        return None;
+    }
+    Some(usize::try_from(frame).ok()? + (at & 65535) as usize)
+}
+
+fn guest_digest(guest: &[u8], frames: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
     let mut hash = Sha256::new();
     for &(lo, hi) in spans {
-        let (lo, hi) = (usize::try_from(lo).ok()?, usize::try_from(hi).ok()?);
-        hash.update(guest.get(lo..hi)?);
+        let (mut at, hi) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
+        while at < hi {
+            let end = hi.min((at | 65535) + 1);
+            let from = guest_at(guest, at)?;
+            hash.update(frames.get(from..from + (end - at) as usize)?);
+            at = end;
+        }
     }
     Some(hash.finalize().into())
 }
@@ -542,12 +644,17 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-const TYPES: [u8; 23] = [3, 96, 5, 127, 126, 127, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0];
-const IMPORTED_FUNCTIONS: usize = 2;
+// The layout of kernel/src/wasm.almd's assemble: four types, the four
+// imports, the lookup of an address in the table of pages as function 2
+// (type 3, the first body), then the regions, exported by number.
+const TYPES: [u8; 46] = [4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
+const FIRST_REGION: usize = 3;
 
-fn imports() -> Vec<u8> {
-    let mut out = vec![4];
-    for (name, kind) in [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..])] {
+fn imports(keeps: Keeps) -> Vec<u8> {
+    let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", &[2, 4, 0][..])];
+    let used = &all[..if keeps == Keeps::Together { 4 } else { 5 }];
+    let mut out = vec![used.len() as u8];
+    for (name, kind) in used {
         out.extend_from_slice(&[3, b'e', b'n', b'v']);
         put_leb(&mut out, name.len());
         out.extend_from_slice(name.as_bytes());
@@ -556,12 +663,42 @@ fn imports() -> Vec<u8> {
     out
 }
 
-fn combine(parts: &[Vec<u8>]) -> Vec<u8> {
+/// The same module, with what its units say of their branches (hints.rs).
+pub(super) fn hinted(wasm: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let said = || {
+        let units: Vec<_> = bodies(wasm)?.iter().enumerate().skip(1).filter_map(|(k, body)| Some((k + FIRST_REGION - 1, super::hints::of(body)?))).filter(|(_, said)| !said.is_empty()).collect();
+        let name = "metadata.code.branch_hint";
+        let mut hints = Vec::new();
+        put_leb(&mut hints, name.len());
+        hints.extend_from_slice(name.as_bytes());
+        put_leb(&mut hints, units.len());
+        for (func, said) in units {
+            put_leb(&mut hints, func);
+            put_leb(&mut hints, said.len());
+            for (at, taken) in said {
+                put_leb(&mut hints, at as usize);
+                hints.extend_from_slice(&[1, u8::from(taken)]);
+            }
+        }
+        let mut out = wasm[..8].to_vec();
+        for (id, body) in sections(wasm)? {
+            if id == 10 {
+                section(&mut out, 0, &hints);
+            }
+            section(&mut out, id, body);
+        }
+        Some(out)
+    };
+    said().map_or(wasm.into(), Into::into)
+}
+
+fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
     let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
     section(&mut out, 1, &TYPES);
-    section(&mut out, 2, &imports());
+    section(&mut out, 2, &imports(keeps));
     let mut funcs = Vec::new();
-    put_leb(&mut funcs, parts.len());
+    put_leb(&mut funcs, parts.len() + 1);
+    funcs.push(3);
     funcs.extend(std::iter::repeat_n(0u8, parts.len()));
     section(&mut out, 3, &funcs);
     let mut exports = Vec::new();
@@ -571,11 +708,13 @@ fn combine(parts: &[Vec<u8>]) -> Vec<u8> {
         put_leb(&mut exports, name.len());
         exports.extend_from_slice(name.as_bytes());
         exports.push(0);
-        put_leb(&mut exports, k + IMPORTED_FUNCTIONS);
+        put_leb(&mut exports, k + FIRST_REGION);
     }
     section(&mut out, 7, &exports);
     let mut code = Vec::new();
-    put_leb(&mut code, parts.len());
+    put_leb(&mut code, parts.len() + 1);
+    put_leb(&mut code, helper.len());
+    code.extend_from_slice(helper);
     for part in parts {
         put_leb(&mut code, part.len());
         code.extend_from_slice(part);
@@ -601,17 +740,22 @@ fn read_bundle(dir: &Path, shard: i64, kind: &str) -> Option<(String, usize, usi
 fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<Known>, considered: usize, base: usize, kind: &'static str) {
     let mut parts = Vec::new();
     let mut listed = Vec::new();
+    let mut helper = None;
     for region in known {
         let Ok(wasm) = std::fs::read(wasm_file(&dir, &compiled::written(&region.wasm))) else { continue };
         let Some(found) = bodies(&wasm) else { continue };
-        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k)) else { continue };
+        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k + 1)) else { continue };
+        if helper.is_none() {
+            helper = found.first().cloned();
+        }
         listed.push(Known { k: parts.len() as i64, ..region });
         parts.push(body.clone());
     }
+    let Some(helper) = helper else { return };
     if parts.is_empty() {
         return;
     }
-    let combined = combine(&parts);
+    let combined = combine(&helper, &parts, Keeps::of_dir(&dir));
     let digest = compiled::mark(&combined);
     if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
         return;
@@ -702,7 +846,7 @@ fn shared(caller: &mut Caller<'_, ModuleCtx>) -> Result<(Table, Func), Error> {
     if let Some(both) = caller.data().translated.shared {
         return Ok(both);
     }
-    let table = Table::new(&mut *caller, TableType::new(RefType::FUNCREF, 0, None), Ref::Func(None))?;
+    let table = Table::new(&mut *caller, TableType::new(RefType::FUNCREF, 0, None)?, Ref::Func(None))?;
     let find = Func::wrap(&mut *caller, |mut caller: Caller<'_, ModuleCtx>, pc: i64| -> i32 {
         let state = &caller.data().translated;
         let Some(slot) = state.slot(state.space, pc) else { return -1 };
@@ -753,6 +897,9 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         }
     });
     linker.define(&mut *caller, "env", "crypto", sealed)?;
+    if let Some(Extern::Memory(apart)) = caller.get_export(APART) {
+        linker.define(&mut *caller, "env", "frames", apart)?;
+    }
     let instance = linker.instantiate_async(&mut *caller, module).await?;
     let count = module.exports().count() as u64;
     for k in 0..count {
@@ -760,7 +907,7 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         if slot >= caller.data().translated.modules.len() as u64 {
             continue;
         }
-        let run = instance.get_typed_func::<(i32, i64, i32, i64, i64), i64>(&mut *caller, &k.to_string())?;
+        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>(&mut *caller, &k.to_string())?;
         table.set(&mut *caller, slot, Ref::Func(Some(*run.func())))?;
         caller.data_mut().translated.modules[slot as usize] = Some(run);
     }
@@ -829,7 +976,13 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    let (from, to) = (from.join("translated-5"), to.join("translated-5"));
+    for kept in Keeps::ALL.map(Keeps::dir).into_iter().filter(|kept| from.join(kept).exists()) {
+        seed_kept(&from.join(kept), &to.join(kept));
+    }
+}
+
+fn seed_kept(from: &Path, to: &Path) {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
     if !to.exists() {
         if let Some(parent) = to.parent() {
             private_dir(parent);
@@ -960,11 +1113,13 @@ async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path,
         caller.data_mut().translated.bundles.insert(sh, Some(loaded));
     }
     let regions = caller.data().translated.bundles.get(&sh).cloned().flatten().unwrap_or_default();
+    let frames = frames(caller, memory)?;
     for (slot, region) in regions {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, &region.spans())) == Some(region.guest)
+            let held = frames.bytes(&*caller);
+            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &region.spans())) == Some(region.guest)
         };
         if matches {
             probe(5);
@@ -1000,11 +1155,13 @@ async fn recall(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, pc: i64, gue
     if candidates.is_empty() {
         probe(1);
     }
+    let frames = frames(caller, memory)?;
     for known in candidates {
         let matches = {
             let data = memory.data(&caller);
             let (base, len) = guest;
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, &known.spans())) == Some(known.guest)
+            let held = frames.bytes(&*caller);
+            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &known.spans())) == Some(known.guest)
         };
         if !matches {
             probe(2);
@@ -1051,8 +1208,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             Box::new(async move {
                 probe(15);
                 let memory = memory(&mut caller)?;
+                let frames = frames(&mut caller, memory)?;
                 let (wasm, starts, learned) = {
                     let data = memory.data(&caller);
+                    let held = frames.bytes(&caller);
                     let Some((base, len)) = block(data, code) else { return Ok(-1i64) };
                     let Some((hbase, hlen)) = block(data, heads) else { return Ok(-1i64) };
                     let Some((sbase, slen)) = block(data, spans) else { return Ok(-1i64) };
@@ -1074,7 +1233,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                     for k in ks {
                         let spans: Vec<(i64, i64)> = triples.chunks(3).filter(|c| c.len() == 3 && c[0] == k).map(|c| (c[1], c[2])).collect();
                         let heads: Vec<i64> = starts.iter().filter(|&&(_, kk)| kk == k).map(|&(pc, _)| pc).collect();
-                        if let (Some(guest), Some(at)) = (guest_digest(guest, &spans), Covered::of(&heads, &spans)) {
+                        if let (Some(guest), Some(at)) = (guest_digest(guest, held, &spans), Covered::of(&heads, &spans)) {
                             learned.push(Known { wasm: digest, guest, k, at: std::sync::Arc::new(at) });
                         }
                     }
@@ -1134,6 +1293,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             })
         },
     )?;
+    linker.func_wrap("nautra_kernel", "placed", |mut caller: Caller<'_, ModuleCtx>, frames: i32| -> i64 {
+        caller.data_mut().translated.frames = Some(frames);
+        if caller.data().translated.keeps == Keeps::Wide { 2 } else { 1 }
+    })?;
     linker.func_wrap_async("nautra_kernel", "enter", |mut caller: Caller<'_, ModuleCtx>, (space, mem, regs, cache, budget): (i64, i32, i32, i32, i64)| {
         Box::new(async move {
             let memory = memory(&mut caller)?;
@@ -1154,11 +1317,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             let (mbase, msize, rbase) = {
                 let data = memory.data(&caller);
                 let (Some((mbase, msize)), Some((rbase, rlen))) = (block(data, mem), block(data, regs)) else { return Ok(0i64) };
-                if rlen < 1024 || mbase > u32::MAX as usize || rbase > u32::MAX as usize {
+                if rlen < 1024 || mbase > u32::MAX as usize || rbase != mbase {
                     return Ok(0);
                 }
                 (mbase, msize, rbase)
             };
+            // Where the frames start: what a region adds to a place among them. The
+            // block does not move while translated code runs, only in the kernel.
+            let fbase = frames(&mut caller, memory)?.base;
             let at = caller.data().translated.cache.map(|(_, base, _, _)| base as u32).unwrap_or(0);
             if let Some(cell) = memory.data_mut(&mut caller).get_mut(rbase + AT_CACHE..rbase + AT_CACHE + 4) {
                 cell.copy_from_slice(&at.to_le_bytes());
@@ -1184,7 +1350,13 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                         run
                     }
                 };
-                let total = run.call_async(&mut caller, (mbase as u32 as i32, msize as i64, rbase as u32 as i32, budget, done)).await?;
+                let c: Carried = {
+                    let data = memory.data(&caller);
+                    let r = |n: usize| f64::from_bits(long(data, rbase + n * 8).unwrap_or(0) as u64);
+                    (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
+                };
+                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
+                let total = budget - (gave.0 >> 1);
                 if total <= done {
                     probe(10);
                     break;

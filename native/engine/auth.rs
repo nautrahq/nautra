@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! Asking how a request is authenticated (ADR-0004), and whether a tool
 //! call's arguments meet the tool's input schema (ADR-0006 §3).
 //!
@@ -9,7 +10,8 @@
 //! pipe: one line of JSON describing a request, one line back saying which
 //! headers to drop and which to put on. The copy is started at the first
 //! request that needs it and kept until nautra ends, when its input closes
-//! and it ends too.
+//! and it ends too. Which executable that is was found in Almide, when the
+//! run was prepared, and is in the request (`answering`).
 //!
 //! Nothing here knows a scheme, and nothing here holds a key: the copy finds
 //! the host's credentials itself.
@@ -36,15 +38,14 @@ pub(super) struct Answer {
     pub(super) set: Vec<(String, String)>,
 }
 
-fn start() -> Result<Copy, String> {
-    let program = std::env::current_exe().map_err(|error| format!("cannot find nautra's own binary to ask: {error}"))?;
-    let mut child = Command::new(&program)
+fn start(program: &str) -> Result<Copy, String> {
+    let mut child = Command::new(program)
         .arg("__auth")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("cannot start {}: {error}", program.display()))?;
+        .map_err(|error| format!("cannot start {program}: {error}"))?;
     match (child.stdin.take().map(super::pipes::opened), child.stdout.take()) {
         (Some(input), Some(output)) => Ok(Copy { child, input, output: BufReader::new(output) }),
         _ => Err("cannot talk to nautra's answering copy".into()),
@@ -64,9 +65,10 @@ fn exchange(copy: &mut Copy, question: &str) -> std::io::Result<String> {
     Ok(answer)
 }
 
-/// The copy's answer to `question`, one JSON document. Blocks while the copy
-/// answers.
-pub(super) fn ask_raw(question: &Value) -> Result<Value, String> {
+/// The copy's answer to `question`, one JSON document. `program` is this
+/// executable, as the request names it; the copy is started from it when
+/// there is none. Blocks while the copy answers.
+pub(super) fn ask_raw(program: &str, question: &Value) -> Result<Value, String> {
     // serde_json writes no newline inside a document, so it is one line.
     let line = question.to_string();
     let mut held = COPY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -74,7 +76,7 @@ pub(super) fn ask_raw(question: &Value) -> Result<Value, String> {
     let mut answer = None;
     for _ in 0..2 {
         if held.is_none() {
-            *held = Some(start()?);
+            *held = Some(start(program)?);
         }
         let Some(copy) = held.as_mut() else { break };
         match exchange(copy, &line) {
@@ -95,8 +97,8 @@ pub(super) fn ask_raw(question: &Value) -> Result<Value, String> {
 
 /// How to authenticate the request `question` describes, or why it cannot
 /// be. Blocks while the copy answers.
-pub(super) fn ask(question: &Value) -> Result<Answer, String> {
-    let answer = ask_raw(question)?;
+pub(super) fn ask(program: &str, question: &Value) -> Result<Answer, String> {
+    let answer = ask_raw(program, question)?;
     if let Some(reason) = answer["error"].as_str() {
         return Err(reason.to_owned());
     }

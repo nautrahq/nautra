@@ -1,7 +1,14 @@
-import self.maps
+import self.aio
+import self.aside
+import self.frames
+import self.mq
 import self.nodes
+import self.pages
 import self.pool
 import self.state
+import self.sysv
+import self.tickers
+import self.trace
 import self.vfs
 
 var OUT: Bytes = bytes.new()
@@ -10,20 +17,22 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-3"
+fn mark() -> String = "nautra-kept-6"
 
 fn put(v: Int) -> Unit = {
-  var b = OUT
+  let out = OUT
   OUT = bytes.new()
-  bytes.append_i64_le(b, v)
-  OUT = b
+  var b = bytes.thaw(out)
+  bytes.append_int(b, v, I64Le)
+  OUT = bytes.freeze(b)
 }
 
-fn put_raw(d: Bytes) -> Unit = {
-  var b = OUT
+fn put_raw(d: Span) -> Unit = {
+  let out = OUT
   OUT = bytes.new()
+  var b = bytes.thaw(out)
   bytes.append_bytes(b, d)
-  OUT = b
+  OUT = bytes.freeze(b)
 }
 
 fn put_data(b: Bytes) -> Unit = {
@@ -43,7 +52,7 @@ fn row(values: List[Int]) -> Unit = {
 fn pairs(all: List[(Int, Int)]) -> Unit = row(all |> list.flat_map(((a, b)) => [a, b]))
 
 fn take() -> Int = {
-  let v = bytes.get_i64_le(DATA, AT) ?? 0
+  let v = bytes.try_get_int(DATA, AT, I64Le) ?? 0
   AT = AT + 8
   v
 }
@@ -67,44 +76,84 @@ fn take_pairs() -> List[(Int, Int)] = {
 fn nth(all: List[Int], k: Int) -> Int = list.get(all, k) ?? 0
 
 fn used(m: Bytes, at: Int, end: Int) -> Bool =
-  if at >= end then false else if (bytes.get_i64_le(m, at) ?? 0) != 0 then true else used(m, at + 8, end)
+  if at >= end then false else if (bytes.try_get_int(m, at, I64Le) ?? 0) != 0 then true else used(m, at + 8, end)
 
-// The pages in use, each after its address, then -1. They are counted first and
-// copied into one block of the size they need, which goes on the output once:
-// adding them one at a time copied the output each time, and a Python that has
-// imported pandas (27,000 pages, 113 MB) took two minutes to keep.
+// The block of the space up to what its table of pages has handed out, in
+// 4096-byte pieces, each non-zero one after its offset, then -1. They are
+// counted first and copied into one block of the size they need, which goes on
+// the output once: adding them one at a time copied the output each time, and a
+// Python that has imported pandas (27,000 pages, 113 MB) took two minutes to keep.
+// Then its frames: for each, where in the block the word that names it is, its
+// non-zero pieces in the same form, and -1; after the last, -1.
 fn put_memory(m: Bytes, s: state.Space) -> Unit = {
-  var pages = 0
-  for (lo, hi) in maps.used(s) {
-    for k in lo / 4096..<(hi + 4095) / 4096 {
-      if used(m, k * 4096, k * 4096 + 4096) then pages = pages + 1
+  let end = int.min(pages.used(m), bytes.len(m))
+  var count = 0
+  for k in 0..<end / 4096 {
+    if used(m, k * 4096, k * 4096 + 4096) then count = count + 1
+  }
+  let slots = pages.slots(m)
+  var pieces = 0
+  for slot in slots {
+    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    for k in 0..<16 {
+      if not frames.blank(f + k * 4096, 4096) then pieces = pieces + 1
     }
   }
-  var block = bytes.zeros(8 + pages * 4104 + 8)
-  bytes.put_i64_le(block, 0, bytes.len(m))
+  var block = bytes.buf(8 + count * 4104 + 8 + list.len(slots) * 16 + pieces * 4104 + 8)
+  bytes.put_int(block, 0, bytes.len(m), I64Le)
   var at = 8
-  for (lo, hi) in maps.used(s) {
-    for k in lo / 4096..<(hi + 4095) / 4096 {
-      if used(m, k * 4096, k * 4096 + 4096) then {
-        bytes.put_i64_le(block, at, k * 4096)
-        bytes.copy_from(block, m, at + 8, k * 4096, 4096)
+  for k in 0..<end / 4096 {
+    if used(m, k * 4096, k * 4096 + 4096) then {
+      bytes.put_int(block, at, k * 4096, I64Le)
+      bytes.copy_from(block, m, at + 8, k * 4096, 4096)
+      at = at + 4104
+    }
+  }
+  bytes.put_int(block, at, -1, I64Le)
+  at = at + 8
+  for slot in slots {
+    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    bytes.put_int(block, at, slot, I64Le)
+    at = at + 8
+    for k in 0..<16 {
+      if not frames.blank(f + k * 4096, 4096) then {
+        bytes.put_int(block, at, k * 4096, I64Le)
+        frames.read(block, at + 8, f + k * 4096, 4096)
         at = at + 4104
       }
     }
+    bytes.put_int(block, at, -1, I64Le)
+    at = at + 8
   }
-  bytes.put_i64_le(block, at, -1)
+  bytes.put_int(block, at, -1, I64Le)
   put_raw(block)
 }
 
+// The block as it was kept, remembering no pages, and each frame it named
+// kept in a frame taken now, which its word names from here on.
 fn take_memory() -> Bytes = {
-  var m = pool.blank(take())
+  var m = bytes.thaw(pool.blank(take()))
   var where = take()
   while where >= 0 {
     bytes.copy_from(m, DATA, where, AT, 4096)
     AT = AT + 4096
     where = take()
   }
-  m
+  bytes.copy_from(m, bytes.zeros(4096), pages.remembered(), 0, 4096)
+  var slot = take()
+  while slot >= 0 {
+    let f = frames.taken()
+    bytes.put_int(m, slot, if f == 0 then -1 else f, I64Le)
+    if f != 0 then pages.noted(m, slot)
+    var piece = take()
+    while piece >= 0 {
+      if f != 0 then frames.write(f + piece, DATA, AT, 4096)
+      AT = AT + 4096
+      piece = take()
+    }
+    slot = take()
+  }
+  bytes.freeze(m)
 }
 
 fn put_files() -> Unit = {
@@ -153,13 +202,16 @@ fn take_files() -> Unit = {
 
 fn cannot() -> String = {
   let kinds = state.all_descs() |> list.map((d) => state.desc(d).kind)
-  if list.any(kinds, (k) => list.contains([state.socket_kind(), state.master_kind(), state.slave_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind()], k)) then "it waits for its input with a socket, a terminal, a timer or a watch open"
+  if list.any(kinds, (k) => list.contains([state.socket_kind(), state.master_kind(), state.slave_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], k)) then "it waits for its input with a socket, a terminal, a timer or a watch open"
   // A shared mapping of a file opened for reading alone, such as glibc's
   // gconv-modules.cache, holds the same bytes after the guest is restored:
   // its pages are kept with the rest of the memory, and nothing can write
   // through it. Such a mapping is private from then on.
   else if list.any(state.all_spaces(), (s) => list.any(state.space(s).regions, (r) => r.writes)) then "it waits for its input with shared memory mapped"
   else if list.any(state.alarms(), (p) => state.alarm(p).next > 0) then "it waits for its input with an alarm set"
+  else if tickers.any() then "it waits for its input with a timer made"
+  else if sysv.any() or mq.any() or aio.any() then "it waits for its input with a System V object, a message queue or an asynchronous read made"
+  else if trace.any() then "it waits for its input while one process watches another"
   else if state.any_locks() then "it waits for its input with a file locked"
   else ""
 }
@@ -210,6 +262,11 @@ fn put_state() -> Unit = {
     put_data(p.data)
   }
   pairs(state.all_counts())
+  put(list.len(aside.all()))
+  for (k, v) in aside.all() {
+    put(k)
+    row(v)
+  }
   row([state.tid(), state.pid(), state.mono()] + state.lasts())
 }
 
@@ -247,6 +304,10 @@ fn take_state() -> Unit = {
   }
   for (id, n) in take_pairs() {
     state.put_count(id, n)
+  }
+  for _ in 0..<take() {
+    let k = take()
+    aside.put_all(k, take_row())
   }
   let v = take_row()
   let since = state.mono() - nth(v, 2)

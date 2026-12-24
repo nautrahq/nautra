@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+// The audit record (`--audit FILE`) as a contract: the version every line
+// carries, and the schema the lines are held to (schemas/audit.vN.json).
+//
+// The engine writes most lines and nautra writes the rest; each line is
+// given the fields of `stamp()`, the engine's because the request tells it
+// to (`audit_fields`, engine.almd). Within a version fields and kinds are
+// only added. A field taken away, or one that comes to mean something else,
+// is the next version, with a schema file of its own.
+import env
+import fs
+import json
+import self.jsonschema
+
+// The version of the audit format. Raised only when a field is taken away or
+// changes its meaning; an added field or kind keeps it.
+let VERSION = 1
+
+// The schema the lines of this version are held to, relative to the
+// repository.
+let SCHEMA = "schemas/audit.v1.json"
+
+// The kinds of line this version has. A reader skips one it does not know,
+// so one may be added; the suite holds nautra's own lines to these.
+let KINDS = ["socket", "lookup", "http", "tool", "declaration", "run", "workdir"]
+
+// What one run of a guest used, as the engine measured it.
+//
+// `cpu_us`: CPU time, in microseconds, of the thread that ran the guest,
+// from when it was instantiated to when it ended: its own code and the host
+// functions it called on that thread. Compiling it is not counted, nor what
+// the host did for it on other threads (file I/O handed to a pool, outbound
+// HTTP). `wall_us`: microseconds from when the engine took the run, before
+// the guest was compiled or loaded, to its end; what --timeout counts.
+// `memory_peak_bytes`: the most linear memory the guest's memories held at
+// once (wasm memory never shrinks while it runs, so this is what they held
+// at the end); not tables, stacks or nautra's own memory. `timeout_hit`:
+// --timeout stopped it. `memory_limit_hit`: -m refused a memory the size it
+// asked for; the guest may have gone on without it.
+type Usage = { cpu_us: Int, wall_us: Int, memory_peak_bytes: Int, timeout_hit: Bool, memory_limit_hit: Bool }
+
+// The line of one run of a guest: how it ended, and what it used when it
+// started at all. Its decision is `allow` when the guest started and `deny`
+// when the engine refused to start it, so that every line has one.
+fn run_line(image_name: String, exit_code: Int, error: String, used: Usage?, time: String) -> Value = {
+  let decision = if used == none then "deny" else "allow"
+  let ended = [("kind", value.string("run")), ("decision", value.string(decision)), ("image", value.string(image_name)), ("exit_code", value.int(exit_code))]
+    + (if error == "" then [] else [("error", value.string(error))])
+  let measured = match used {
+    some(u) => [
+      ("cpu_us", value.int(u.cpu_us)),
+      ("wall_us", value.int(u.wall_us)),
+      ("memory_peak_bytes", value.int(u.memory_peak_bytes)),
+      ("timeout_hit", value.bool(u.timeout_hit)),
+      ("memory_limit_hit", value.bool(u.memory_limit_hit)),
+    ],
+    none => [],
+  }
+  stamped(value.object(ended + measured + [("time", value.string(time))]))
+}
+
+// A working directory refused (`-w`, or the image's): the run does not
+// start. `path` is as it was asked for; `reason` says why and what to write.
+fn workdir_refused(path: String, reason: String, time: String) -> Value =
+  stamped(value.object([
+    ("kind", value.string("workdir")),
+    ("decision", value.string("deny")),
+    ("path", value.string(path)),
+    ("reason", value.string(reason)),
+    ("time", value.string(time)),
+  ]))
+
+// The fields every line carries beside its own: the version.
+fn stamp() -> List[(String, Value)] = [("v", value.int(VERSION))]
+
+// A line nautra writes itself, with the fields every line carries.
+fn stamped(record: Value) -> Value = value.merge(record, value.object(stamp()))
+
+// The schema held more closely than a reader holds it: a field the schema
+// does not name is an error. A reader of version 1 accepts fields added
+// later; nautra's own lines name nothing the schema does not.
+fn strict(schema: Value) -> Value = value.merge(schema, value.object([("unevaluatedProperties", value.bool(false))]))
+
+// What is wrong with one line, measured against `schema` held strictly; []
+// when nothing is.
+fn problems(schema: Value, line: Value) -> List[String] = {
+  let found = match jsonschema.errors(strict(schema), line) {
+    ok(errors) => errors |> list.map((e) => "${if e.path == "" then "the line" else e.path}: ${e.message}"),
+    err(why) => ["the schema cannot be used: ${why}"],
+  }
+  let kind = value.get_string(line, "kind") ?? ""
+  found + (if kind == "" or list.contains(KINDS, kind) then [] else ["kind ${kind} is not one of version ${int.to_string(VERSION)}'s"])
+}
+
+local effect fn schema_file() -> Value = json.parse(fs.read_text(SCHEMA)!)!
+
+local fn parsed(text: String) -> Value = json.parse(text) ?? value.null()
+
+// One line of each kind, as the engine and nautra write them
+// (docs/reference/audit-record.md).
+local fn samples() -> List[String] = [
+  "{\"v\":1,\"address\":\"169.254.169.254\",\"decision\":\"deny\",\"kind\":\"socket\",\"port\":80,\"use\":\"TcpConnect\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"decision\":\"deny\",\"kind\":\"socket\",\"use\":\"TcpConnect\",\"name\":\"example.com\",\"port\":443,\"reason\":\"no grant names example.com\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"address\":\"127.0.0.1\",\"decision\":\"deny\",\"kind\":\"lookup\",\"name\":\"localhost\",\"reason\":\"localhost resolves to 127.0.0.1, in 127.0.0.0/8\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"address\":\"127.0.0.1\",\"addresses\":[\"127.0.0.1\"],\"decision\":\"allow\",\"host\":\"127.0.0.1\",\"kind\":\"http\",\"method\":\"GET\",\"path\":\"/\",\"port\":8080,\"scheme\":\"http\",\"secrets\":[\"API_TOKEN\"],\"auth\":\"sigv4\",\"status\":200,\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"decision\":\"deny\",\"host\":\"a.example\",\"kind\":\"http\",\"method\":\"POST\",\"path\":\"/\",\"port\":443,\"reason\":\"the destination is not granted\",\"scheme\":\"https\",\"secrets\":[],\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"decision\":\"allow\",\"exit_code\":0,\"kind\":\"tool\",\"name\":\"read_file\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"decision\":\"deny\",\"check\":\"finish\",\"exit_code\":1,\"kind\":\"tool\",\"name\":\"tests\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  "{\"v\":1,\"kind\":\"declaration\",\"image\":\"declared.wasm\",\"decision\":\"unused\",\"trusted\":false,\"reason\":\"not JSON\",\"time\":\"2026-12-19T09:40:03Z\"}",
+  json.stringify(run_line("spin.wasm", 124, "stopped: the run passed its 500 ms deadline", some(Usage { cpu_us: 498211, wall_us: 503460, memory_peak_bytes: 1114112, timeout_hit: true, memory_limit_hit: false }), "2026-12-19T09:40:03Z")),
+  json.stringify(run_line("app.wasm", 125, "cannot read app.wasm", none, "2026-12-19T09:40:03Z")),
+  json.stringify(workdir_refused("/tmp", "-w /tmp: /tmp is not under a directory the run mounts (it mounts none)", "2026-12-19T09:40:03Z")),
+]
+
+test "the schema is one nautra's validator uses, for this version" {
+  let schema = schema_file()!
+  assert(jsonschema.check(schema) == ok(()))
+  assert(jsonschema.check(strict(schema)) == ok(()))
+  let v = value.get(value.get(schema, "properties") ?? value.null(), "v") ?? value.null()
+  assert_eq(value.get_int(v, "const"), some(VERSION))
+  assert(string.contains(SCHEMA, "audit.v${int.to_string(VERSION)}.json"))
+}
+
+test "a line of each kind meets the schema" {
+  let schema = schema_file()!
+  for text in samples() {
+    assert_eq(problems(schema, parsed(text)), [])
+  }
+}
+
+test "a line without the version, of another version, or with a field the schema does not name, does not" {
+  let schema = schema_file()!
+  let line = parsed("{\"address\":\"10.0.0.1\",\"decision\":\"deny\",\"kind\":\"socket\",\"port\":80,\"use\":\"TcpConnect\",\"time\":\"2026-12-19T09:40:03Z\"}")
+  assert(problems(schema, line) != [])
+  assert_eq(problems(schema, stamped(line)), [])
+  assert(problems(schema, value.merge(line, value.object([("v", value.int(2))]))) != [])
+  assert(problems(schema, value.merge(stamped(line), value.object([("extra", value.bool(true))]))) != [])
+  // Held as a reader holds it, the field added later is passed over.
+  assert_eq(jsonschema.errors(schema, value.merge(stamped(line), value.object([("extra", value.bool(true))]))), ok([]))
+  assert(problems(schema, value.merge(stamped(line), value.object([("kind", value.string("invented"))]))) != [])
+  assert(problems(schema, value.merge(stamped(line), value.object([("time", value.string("yesterday"))]))) != [])
+}
+
+test "a run's line has what it used, and only when the guest started" {
+  let used = Usage { cpu_us: 1, wall_us: 2, memory_peak_bytes: 65536, timeout_hit: false, memory_limit_hit: true }
+  let line = run_line("files.wasm", 0, "", some(used), "2026-12-19T09:40:03Z")
+  assert_eq(value.get_int(line, "v"), some(VERSION))
+  assert_eq(value.get_int(line, "memory_peak_bytes"), some(65536))
+  assert_eq(value.get_bool(line, "memory_limit_hit"), some(true))
+  assert_eq(value.get(line, "error"), none)
+  assert_eq(value.get_string(line, "decision"), some("allow"))
+  let refused = run_line("app.wasm", 125, "cannot read app.wasm", none, "2026-12-19T09:40:03Z")
+  assert_eq(value.get(refused, "cpu_us"), none)
+  assert_eq(value.get_string(refused, "decision"), some("deny"))
+  assert_eq(value.get_string(refused, "error"), some("cannot read app.wasm"))
+}
+
+test "nautra's own time stamp is the schema's" {
+  let line = parsed("{\"v\":1,\"decision\":\"allow\",\"kind\":\"tool\",\"name\":\"t\"}")
+  assert_eq(problems(schema_file()!, value.merge(line, value.object([("time", value.string(datetime.to_iso(1797654003)))]))), [])
+}
+
+// Every line of the file NAUTRA_AUDIT_LINES names, held to the schema:
+// scripts/integration.py sets it to the lines its runs wrote, so that what
+// is checked is what nautra writes and not what it is said to write.
+test "every line nautra wrote in the integration suite meets the schema" {
+  let schema = schema_file()!
+  match env.get("NAUTRA_AUDIT_LINES") {
+    none => (),
+    some(file) => {
+      let lines = string.lines(fs.read_text(file)!) |> list.filter((l) => string.trim(l) != "")
+      var wrong: List[String] = []
+      for text in lines {
+        let found = problems(schema, parsed(text))
+        if found != [] then {
+          wrong = wrong + ["${text}\n  ${list.join(found, "\n  ")}"]
+        }
+      }
+      if wrong != [] then println(list.join(wrong, "\n"))
+      assert_eq(list.len(wrong), 0)
+      assert(lines != [])
+    },
+  }
+}

@@ -20,9 +20,9 @@ Docker is a trademark of Docker, Inc. Nautra is not affiliated with it.
 
 | | |
 |---|---|
-| Works as in Docker | `-d`, `-i`, `-t`, `-it`, `--rm`, `--name`, `-e`, `--env-file`, `-v HOST_DIR:DIR[:ro]`, `--mount type=bind,…`, `-p [ADDRESS:]PORT:PORT`, `-m`, `--pull`, `-q`, `--cidfile` |
+| Works as in Docker | `-d`, `-i`, `-t`, `-it`, `--rm`, `--name`, `-e`, `--env-file`, `-v HOST_DIR:DIR[:ro]`, `--mount type=bind,…`, `-p [ADDRESS:]PORT:PORT`, `-m`, `--pull`, `-q`, `--cidfile`, `-w` (a directory under a mount: [run](cli/run.md#description)) |
 | Accepted; every run already is what they ask for | `--read-only`, `--cap-drop`, `--security-opt no-new-privileges`, `--network none`, `--init`, `--user`, `--hostname`, `--pids-limit`, `--expose`, `--platform wasi/wasm`, `--runtime io.containerd.wasmtime.v1`, `--restart no` |
-| Refused, with the reason | `--privileged`, `--cap-add`, `--device`, `--gpus`, `--network host`, `--cpus`, `--memory-swap`, `--ulimit`, `-w`, `--entrypoint`, `--tmpfs`, `-v NAME:DIR` (a named volume) |
+| Refused, with the reason | `--privileged`, `--cap-add`, `--device`, `--gpus`, `--network host`, `--cpus`, `--memory-swap`, `--ulimit`, `--entrypoint`, `--tmpfs`, `-v NAME:DIR` (a named volume) |
 | Not yet | `--restart always`, `-l`, `--health-cmd`, `--log-driver` |
 
 ## Listings and formats

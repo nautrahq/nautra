@@ -41,6 +41,8 @@ let GRANTS = list.join([
   "  -m, --memory SIZE              a memory ceiling (64m, 1g)",
   "      --timeout DURATION         a deadline (500ms, 30s, 2m)",
   "      --fuel N                   a ceiling on executed instructions",
+  "  -w, --workdir DIR              the directory it starts in, under a -v mount (with",
+  "                                 --linux, any directory of the image)",
 ], "\n")
 
 // What an Almide artifact declares, and the option that holds a run to it

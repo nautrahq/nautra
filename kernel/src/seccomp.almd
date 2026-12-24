@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+// The filters a thread puts on its own system calls: small programs, run on
+// each call's number and arguments, whose answer says what becomes of it.
+import self.aside
+import self.state
+import self.user
+
+// One filter after another: how many instructions, then each as one number.
+fn field(i: Int, what: Int) -> Int = match what {
+  0 => int.band(i, 65535),
+  1 => int.band(int.bshr(i, 16), 255),
+  2 => int.band(int.bshr(i, 24), 255),
+  _ => int.band(int.bshr(i, 32), 4294967295),
+}
+
+fn known() -> List[Int] = [32, 128, 129, 0, 1, 96, 97, 2, 3, 4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 132, 164, 172, 5, 21, 29, 37, 45, 53, 61, 69, 77, 6, 22, 7, 135]
+
+fn sound(prog: List[Int]) -> Bool = {
+  let n = list.len(prog)
+  let last = field(list.last(prog) ?? 0, 0)
+  (last == 6 or last == 22) and list.all(list.enumerate(prog), ((at, i)) => {
+    let code = field(i, 0)
+    let k = field(i, 3)
+    if not list.contains(known(), code) then false
+    else if code == 32 then k < 64 and k % 4 == 0
+    else if list.contains([96, 97, 2, 3], code) then k < 16
+    else if code == 52 then k != 0
+    else if code == 100 or code == 116 then k < 32
+    else if code == 5 then at + 1 + k < n
+    else if int.band(code, 7) == 5 then at + 1 + field(i, 1) < n and at + 1 + field(i, 2) < n
+    else true
+  })
+}
+
+fn low(v: Int) -> Int = int.band(v, 4294967295)
+
+fn run(all: List[Int], from: Int, about: Span) -> Int = {
+  var a = 0
+  var x = 0
+  var cells: Map[Int, Int] = map.new()
+  var at = from
+  var said = -1
+  while said < 0 {
+    let i = list.get(all, at) ?? 6
+    let code = field(i, 0)
+    let k = field(i, 3)
+    let by = if int.band(code, 8) != 0 then x else k
+    at = at + 1
+    match int.band(code, 7) {
+      0 => {
+        a = if code == 32 then bytes.try_get_int(about, k, U32Le) ?? 0 else if code == 128 then 64 else if code == 96 then map.get(cells, k) ?? 0 else k
+      },
+      1 => {
+        x = if code == 129 then 64 else if code == 97 then map.get(cells, k) ?? 0 else k
+      },
+      2 => {
+        cells[k] = a
+      },
+      3 => {
+        cells[k] = x
+      },
+      4 => match int.band(code, 240) {
+        0 => {
+          a = low(a + by)
+        },
+        16 => {
+          a = low(a - by)
+        },
+        32 => {
+          a = low(a * by)
+        },
+        48 => if by == 0 then said = 0 else a = a / by,
+        64 => {
+          a = int.bor(a, by)
+        },
+        80 => {
+          a = int.band(a, by)
+        },
+        96 => {
+          a = if by > 31 then 0 else low(int.bshl(a, by))
+        },
+        112 => {
+          a = if by > 31 then 0 else int.bshr(a, by)
+        },
+        128 => {
+          a = low(0 - a)
+        },
+        _ => {
+          a = int.bxor(a, by)
+        },
+      },
+      5 => {
+        let yes = match int.band(code, 240) {
+          16 => a == by,
+          32 => a > by,
+          48 => a >= by,
+          _ => int.band(a, by) != 0,
+        }
+        at = at + (if code == 5 then k else if yes then field(i, 1) else field(i, 2))
+      },
+      6 => {
+        said = if code == 22 then a else k
+      },
+      _ => if code == 7 then x = a else a = x,
+    }
+  }
+  said
+}
+
+fn strict() -> List[Int] = [-1]
+
+// What the filters together say: of all their answers the most severe, and of
+// those the newest filter's.
+fn verdict(who: Int, about: Span, nr: Int) -> Int = {
+  let all = aside.row(aside.filters(), who)
+  if all == [] then allow()
+  else if all == strict() then (if list.contains([63, 64, 93, 139], nr) then allow() else 0)
+  else {
+    var best = allow()
+    var at = 0
+    while at < list.len(all) {
+      let said = run(all, at + 1, about)
+      if user.signed(int.band(said, 4294901760)) <= user.signed(int.band(best, 4294901760)) then best = said
+      at = at + 1 + (list.get(all, at) ?? 0)
+    }
+    best
+  }
+}
+
+fn allow() -> Int = 2147418112
+
+fn mode(who: Int) -> Int = {
+  let all = aside.row(aside.filters(), who)
+  if all == [] then 0 else if all == strict() then 1 else 2
+}
+
+fn installed(m: Span, at: Int, flags: Int) -> Int = {
+  let n = user.at_u16(m, at)
+  let prog_at = user.long(m, at + 8)
+  let who = state.tid()
+  if int.band(flags, int.bnot(23)) != 0 then -22
+  // One that asks another process what to answer has none to ask.
+  else if not user.fits(m, at, 16) then -14
+  else if n == 0 or n > 4096 then -22
+  else if aside.first(aside.no_new_rights(), who) == 0 then -13
+  else if not user.fits(m, prog_at, n * 8) then -14
+  else {
+    let prog = list.range(0, n) |> list.map((k) => user.long(m, prog_at + k * 8))
+    if not sound(prog) or mode(who) == 1 then -22
+    else {
+      let group = if int.band(flags, 1) != 0 then state.threads_of(state.pid()) else [who]
+      for t in group {
+        aside.put(aside.filters(), t, aside.row(aside.filters(), t) + [n] + prog)
+        aside.put(aside.no_new_rights(), t, [1])
+      }
+      0
+    }
+  }
+}
+
+fn asked(mut m: Buf, op: Int, flags: Int, at: Int) -> Int = match op {
+  0 => if flags != 0 or at != 0 or mode(state.tid()) == 2 then -22 else {
+    aside.put(aside.filters(), state.tid(), strict())
+    0
+  },
+  1 => installed(m, at, flags),
+  2 => if flags != 0 then -22 else if not user.fits(m, at, 4) then -14 else if list.contains([2147483648, 0, 196608, 327680, 2146435072, 2147221504, 2147418112], user.word(m, at)) then 0 else -95,
+  3 => if flags != 0 then -22 else if user.give(m, at, bytes.from_list([80, 0, 24, 0, 64, 0])) then 0 else -14,
+  _ => -22,
+}
+
+fn told(nr: Int, pc: Int, args: List[Int]) -> Bytes = user.words([nr, 3221225655]) + user.longs([pc] + args)
+
+fn op(code: Int, yes: Int, no: Int, k: Int) -> Int = int.bor(code, int.bor(int.bshl(yes, 16), int.bor(int.bshl(no, 24), int.bshl(k, 32))))
+
+test "a filter names the call it refuses, and the most severe answer stands" {
+  aside.start()
+  let refuse = [op(32, 0, 0, 0), op(21, 0, 1, 172), op(6, 0, 0, 327681), op(6, 0, 0, 2147418112)]
+  let kill = [op(32, 0, 0, 16), op(37, 0, 1, 100), op(6, 0, 0, 2147483648), op(6, 0, 0, 2147418112)]
+  assert(sound(refuse))
+  assert(not sound([op(32, 0, 0, 0)]))
+  assert(not sound([op(21, 5, 0, 1), op(6, 0, 0, 0)]))
+  assert(not sound([op(32, 0, 0, 2), op(6, 0, 0, 0)]))
+  aside.put(aside.filters(), 9, [4] + refuse + [4] + kill)
+  assert_eq(verdict(9, told(172, 0, [0, 0, 0, 0, 0, 0]), 172), 327681)
+  assert_eq(verdict(9, told(63, 0, [0, 0, 0, 0, 0, 0]), 63), allow())
+  assert_eq(verdict(9, told(172, 0, [101, 0, 0, 0, 0, 0]), 172), 2147483648)
+  assert_eq(verdict(8, told(172, 0, [101, 0, 0, 0, 0, 0]), 172), allow())
+}
+
+test "a filter computes with its accumulator and its cells" {
+  let prog = [op(32, 0, 0, 0), op(4, 0, 0, 5), op(2, 0, 0, 3), op(0, 0, 0, 2), op(7, 0, 0, 0), op(96, 0, 0, 3), op(44, 0, 0, 0), op(132, 0, 0, 0), op(22, 0, 0, 0)]
+  assert_eq(run(prog, 0, told(10, 0, [])), 4294967266)
+}

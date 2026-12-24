@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+// The guests' frames: 64 KiB each, every space's together in one block of
+// bytes, FRAMES. A frame is named by where it starts there. The first 64 KiB
+// are never handed out, so 0 names no frame.
+//
+// Translated code reads and writes the same bytes itself (translate.almd): the
+// host is told where the block is each time it is made or grows (placed), and
+// hands that to translated code when it enters it. The block grows only here,
+// in taken(), and never while translated code runs.
+//
+// Every read and write the kernel makes of a frame goes through this module.
+
+@extern(rs, "host", "nk_placed")
+@extern(wasm, "nautra_kernel", "placed")
+fn host_placed(frames: Bytes) -> Int
+
+// The bytes of the frames from from up to to are given back to the host. It is not
+// pool.host_vacate, since the frames may be in a memory of their own.
+@extern(rs, "host", "nk_vacate")
+@extern(wasm, "nautra_kernel", "vacate_frames")
+fn host_vacate(frames: Bytes, from: Int, to: Int) -> Int
+
+var FRAMES: Buf = bytes.buf(0)
+
+// The frames are in a memory of their own with 64-bit addresses, so they can
+// pass 4 GiB, as the host says when it is told where they are. Translated code
+// then names that memory in every access, which costs a few percent.
+var WIDE: Bool = false
+
+fn wide() -> Bool = WIDE
+
+var ALLOWED: Int = 0
+
+// 4 bytes past the first 64 KiB: the bytes of a block start 12 past a multiple
+// of 16, so every frame starts at a multiple of 16 in the memory. Without it an
+// 8-byte word of the guest's lay across two lines of the processor's cache one
+// time in 8, and a 16-byte one one time in 4.
+var NEXT: Int = 65540
+
+// The spare frames, as runs of frames that lie one after another. There are
+// two kinds: a run that still holds what was in it, and a run that was given
+// to the host, which made it zeros that hold no memory. The n-th run of a
+// kind is two words of RUNS (where it starts, where it ends) at
+// (n * 2 + kind) * 16; HOLDS_N and GIVEN_N are how many there are of each.
+//
+// A run given back keeps its memory while the spare frames hold less than KEEP
+// bytes (KEPT is how many they hold), and those are taken first, written with
+// zeros as they are: a program that ends and one that starts after it then
+// cost no call of the host, and no fault for each page touched again.
+var RUNS: Buf = bytes.buf(0)
+
+var HOLDS_N: Int = 0
+
+var GIVEN_N: Int = 0
+
+var KEPT: Int = 0
+
+var KEEP: Int = 268435456
+
+var ZEROS: Bytes = bytes.zeros(65536)
+
+var HELD: Int = 0
+
+var FREE: Int = 0
+
+var GENTLE: Bool = true
+
+fn size() -> Int = 65536
+
+// The most bytes the frames of all spaces may take together. In the kernel's
+// one memory that is 64 KiB short of 2 GiB, the longest a block of bytes can be
+// there. In a memory of their own it is 1 GiB more than a space is allowed.
+fn most() -> Int = if WIDE then int.max(4278190080, ALLOWED + 1073741824) else 2147418112
+
+// What a space is allowed says how the block should grow (widened), and how
+// much the spare frames may hold: a quarter of it, and 256 MiB at most.
+fn expect(allowed: Int) -> Unit = {
+  GENTLE = allowed <= 536870912
+  ALLOWED = allowed
+  // The first of the block, which has the host say where it is.
+  if bytes.len(FRAMES) == 0 then {
+    let _ = widened()
+  }
+  KEEP = int.min(268435456, allowed / 4)
+}
+
+// How many frames are in use.
+fn held() -> Int = HELD
+
+// n more frames can be handed out.
+fn can(n: Int) -> Bool = FREE + (most() - NEXT) / size() >= n
+
+// A longer block: 16 MiB first. Where a space is allowed 512 MiB or less, as
+// in a browser, it is then doubled each time. Where more, all of most() is
+// taken the second time. Bytes never touched hold no memory. The block grows
+// where it is when it can, and else moves; the host is told where it is now.
+fn widened() -> Bool = {
+  let have = bytes.len(FRAMES)
+  let next = if have == 0 then 16777216 else if GENTLE then have * 2 else most()
+  let wide_to = int.min(next, most())
+  if wide_to < have + size() then false
+  else if bytes.try_grow(FRAMES, wide_to - have) then {
+    WIDE = host_placed(FRAMES) == 2
+    true
+  }
+  else false
+}
+
+// The frames from lo up to hi become zeros: given back to the host when it
+// can take them, and written with zeros when it cannot (the native kernel).
+fn emptied(lo: Int, hi: Int) -> Unit =
+  if lo < hi and host_vacate(FRAMES, lo, hi) != 1 then {
+    var k = lo
+    while k < hi {
+      let piece = int.min(size(), hi - k)
+      bytes.copy_from(FRAMES, ZEROS, k, 0, piece)
+      k = k + piece
+    }
+  }
+
+fn run_word(at: Int) -> Int = bytes.get_int(RUNS, at, I64Le)
+
+fn set_run(at: Int, v: Int) -> Unit = bytes.put_int(RUNS, at, v, I64Le)
+
+// Where the last run of a kind is kept, or -1 when there is none.
+fn last_run(holds: Bool) -> Int = {
+  let n = if holds then HOLDS_N else GIVEN_N
+  if n == 0 then -1 else ((n - 1) * 2 + (if holds then 1 else 0)) * 16
+}
+
+fn counted(holds: Bool, by: Int) -> Unit =
+  if holds then HOLDS_N = HOLDS_N + by else GIVEN_N = GIVEN_N + by
+
+// A frame, or 0 when there is room for no more: a spare one while there is
+// any, one that still holds its memory first, the lowest of the run given
+// back last. It is zeros, unless whoever takes it writes all of it (filled),
+// who gets a spare frame as it is.
+fn found(filled: Bool) -> Int = {
+  let holds = HOLDS_N > 0
+  let at = last_run(holds)
+  if at >= 0 then {
+    let f = run_word(at)
+    if f + size() == run_word(at + 8) then counted(holds, -1) else set_run(at, f + size())
+    if holds then {
+      KEPT = KEPT - size()
+      if not filled then bytes.copy_from(FRAMES, ZEROS, f, 0, size())
+    }
+    FREE = FREE - 1
+    HELD = HELD + 1
+    f
+  } else if NEXT + size() <= bytes.len(FRAMES) or widened() then {
+    let f = NEXT
+    NEXT = NEXT + size()
+    HELD = HELD + 1
+    f
+  } else 0
+}
+
+// A frame of zeros, or 0 when there is room for no more.
+fn taken() -> Int = found(false)
+
+// A frame for whoever writes all of it, or 0: what it holds is anything.
+fn taken_to_fill() -> Int = found(true)
+
+// The frames from lo up to hi are spare from now on, still holding what was in
+// them (holds) or zeros already: part of the run of that kind given back last
+// when they touch it, a run of their own when not.
+fn spare(lo: Int, hi: Int, holds: Bool) -> Unit = {
+  let last = last_run(holds)
+  let last_lo = if last >= 0 then run_word(last) else -1
+  let last_hi = if last >= 0 then run_word(last + 8) else -1
+  if last_hi == lo then set_run(last + 8, hi)
+  else if last_lo == hi then set_run(last, lo)
+  else {
+    counted(holds, 1)
+    let at = last_run(holds)
+    if at + 16 > bytes.len(RUNS) then {
+      let _ = bytes.try_grow(RUNS, int.max(4096, at + 16))
+    }
+    set_run(at, lo)
+    set_run(at + 8, hi)
+  }
+  let n = (hi - lo) / size()
+  FREE = FREE + n
+  HELD = HELD - n
+  if holds then KEPT = KEPT + (hi - lo)
+}
+
+// Frames that lie one after another, from lo up to hi, are given back
+// together. They keep their memory while the spare frames hold less than KEEP;
+// past that the host is asked once for all of them, and makes them zeros that
+// hold no memory.
+fn given_run(lo: Int, hi: Int) -> Unit =
+  if KEPT + (hi - lo) <= KEEP then spare(lo, hi, true)
+  else {
+    emptied(lo, hi)
+    spare(lo, hi, false)
+  }
+
+// A frame is given back.
+fn given(f: Int) -> Unit = given_run(f, f + size())
+
+// The n bytes of frames from to become a copy of the n at from.
+fn copy_run(from: Int, to: Int, n: Int) -> Unit = bytes.copy_within(FRAMES, from, from + n, to)
+
+fn u8(at: Int) -> Int = bytes.try_get_int(FRAMES, at, U8) ?? 0
+
+fn u16(at: Int) -> Int = bytes.try_get_int(FRAMES, at, U16Le) ?? 0
+
+fn u32(at: Int) -> Int = bytes.try_get_int(FRAMES, at, U32Le) ?? 0
+
+fn i64(at: Int) -> Int = bytes.try_get_int(FRAMES, at, I64Le) ?? 0
+
+fn set_u8(at: Int, v: Int) -> Unit = bytes.put_int(FRAMES, at, int.band(v, 255), U8)
+
+fn set_u16(at: Int, v: Int) -> Unit = bytes.put_int(FRAMES, at, int.band(v, 65535), U16Le)
+
+fn set_u32(at: Int, v: Int) -> Unit = bytes.put_int(FRAMES, at, int.band(v, 4294967295), U32Le)
+
+fn set_i64(at: Int, v: Int) -> Unit = bytes.put_int(FRAMES, at, v, I64Le)
+
+// n bytes of src from from, written at at.
+fn write(at: Int, src: Span, from: Int, n: Int) -> Unit = bytes.copy_from(FRAMES, src, at, from, n)
+
+// n bytes at at, written to dst at to.
+fn read(mut dst: Buf, to: Int, at: Int, n: Int) -> Unit = bytes.copy_from(dst, FRAMES, to, at, n)
+
+// n bytes at at into the registers of regs at r, and back.
+fn to_registers(mut regs: Buf, at: Int, n: Int, r: Int) -> Unit = bytes.copy_from(regs, FRAMES, r, at, n)
+
+fn from_registers(regs: Span, r: Int, n: Int, at: Int) -> Unit = bytes.copy_from(FRAMES, regs, at, r, n)
+
+// The n bytes at at read as zeros. They are written: n is less than a frame, and
+// having the host empty them costs a call of the host for each, and on Linux a
+// change to every thread's view of memory.
+fn zero(at: Int, n: Int) -> Unit = bytes.copy_from(FRAMES, bytes.zeros(n), at, 0, n)
+
+// No byte of the n at at is set; n is a multiple of 8.
+fn blank(at: Int, n: Int) -> Bool = {
+  var k = 0
+  while k < n and i64(at + k) == 0 {
+    k = k + 8
+  }
+  k >= n
+}
+
+test "frames given back as a run are zeros again and are taken lowest first" {
+  let a = taken()
+  let b = taken()
+  let c = taken()
+  assert(a > 0 and b == a + size() and c == b + size())
+  set_i64(a + 8, 7)
+  set_i64(b + 4096, 8)
+  set_i64(c + size() - 8, 9)
+  let free = FREE
+  let held = HELD
+  given_run(a, c + size())
+  assert_eq(FREE, free + 3)
+  assert_eq(HELD, held - 3)
+  assert_eq(taken(), a)
+  assert(blank(a, size()))
+  assert_eq(taken(), b)
+  assert(blank(b, size()))
+  assert_eq(taken(), c)
+  assert(blank(c, size()))
+  given(c)
+  given(b)
+  given(a)
+}
+
+test "spare frames that touch are one run, and the run given back last is taken first" {
+  let a = taken()
+  let b = taken()
+  let c = taken()
+  let d = taken()
+  assert(a > 0 and b == a + size() and c == b + size() and d == c + size())
+  set_i64(c, 7)
+  let runs = HOLDS_N
+  given(a)
+  given(c)
+  assert_eq(HOLDS_N, runs + 2)
+  given(d)
+  given(b)
+  assert_eq(HOLDS_N, runs + 2)
+  assert_eq(taken(), b)
+  assert_eq(taken(), c)
+  assert(blank(c, size()))
+  assert_eq(taken(), d)
+  assert_eq(HOLDS_N, runs + 1)
+  assert_eq(taken(), a)
+  assert_eq(HOLDS_N, runs)
+  given_run(a, d + size())
+}
+
+
+test "past what the spare frames may hold, a frame given back goes to the host, and is zeros when it is taken" {
+  let a = taken()
+  let b = taken()
+  assert(a > 0 and b == a + size())
+  set_i64(a + 16, 7)
+  set_i64(b + 16, 8)
+  let keep = KEEP
+  let kept = KEPT
+  KEEP = kept + size()
+  given(b)
+  assert_eq(KEPT, kept + size())
+  given(a)
+  assert_eq(KEPT, kept + size())
+  // The one that holds its memory is taken first, though it was given back first.
+  assert_eq(taken_to_fill(), b)
+  assert_eq(i64(b + 16), 8)
+  assert_eq(KEPT, kept)
+  assert_eq(taken(), a)
+  assert(blank(a, size()))
+  KEEP = keep
+  given_run(a, b + size())
+}

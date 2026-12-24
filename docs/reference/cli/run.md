@@ -49,6 +49,8 @@ with nothing, and each grant opens one thing:
   -m, --memory SIZE              a memory ceiling (64m, 1g)
       --timeout DURATION         a deadline (500ms, 30s, 2m)
       --fuel N                   a ceiling on executed instructions
+  -w, --workdir DIR              the directory it starts in, under a -v mount (with
+                                 --linux, any directory of the image)
 
 An Almide artifact declares the permissions its compiler checked; the run
 says which grants are wider and which declared places it leaves closed.
@@ -95,6 +97,22 @@ described in [Grants](../../manuals/grants.md),
 [Networking](../../manuals/networking.md), [Storage](../../manuals/storage.md)
 and [Secrets](../../manuals/secrets.md).
 
+`-w DIR` is the directory the workload starts in, as in Docker: a relative
+path it opens is found there. A workload sees nothing that is not mounted,
+so `DIR` has to be a directory under a `-v` mount; one that is not, that
+does not exist (nautra does not make it, as Docker would), or that leads out
+of its mount by a link refuses the run, and the refusal is a `workdir` line
+in the [audit record](../audit-record.md#workdir). Without `-w`, an image's
+own working directory is used (a Nautrafile's `[run] workdir`), held to the
+same. With `--linux` the image is the whole of the program's files, and `-w`
+may name any directory of it.
+
+A working directory is the convention a guest's own runtime reads, since
+WebAssembly has no process to hold one: nautra tells it as `wasi:cli`'s
+`initial-cwd` (a component) and as `PWD` in the environment. Go and Almide
+programs read `PWD`; a C, C++ or Rust program built on wasi-libc reads
+neither yet and starts at `/` whatever `-w` says, so give it absolute paths.
+
 Options come before the image. Everything after the image is the workload's
 own, `--help` included. A long option takes its value after a space or an
 `=`.
@@ -138,6 +156,14 @@ A program that exists only for Linux ([Linux images](../../manuals/linux-images.
 
 ```bash
 nautra run --linux docker.io/library/python:3.13-alpine python3 -c 'print(6 * 7)'
+```
+
+A per-thread workspace, where relative paths start, with tools read-only,
+no network, no environment and a deadline:
+
+```bash
+nautra run -v ./threads/T1:/workspace -v ./tools:/tools:ro -w /workspace \
+  --timeout 30s --audit audit.jsonl job.wasm
 ```
 
 Bounded in memory, time and instructions:

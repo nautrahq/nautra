@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* The brand's colours (docs/assets/brand/README.md): Deep #3C1AA7, Violet
-   #6447F0, Orchid #C679FC, Ink #1E1638, Paper #F5F3FC. */
+/* The brand's colours (docs/assets/brand/README.md): Indigo #3C1AA6, Violet
+   #654FF0, Lilac #C578FC. The greys are the site's own. */
 
 :root {
 	/* On dark: Violet as the accent, a pale violet where it has to be read. */
 	--sl-color-accent-low: #241457;
-	--sl-color-accent: #6447f0;
+	--sl-color-accent: #654ff0;
 	--sl-color-accent-high: #d6ccff;
 
 	/* Grounds tinted toward Ink, text toward Paper. */
@@ -22,7 +22,7 @@
 :root[data-theme='light'] {
 	/* On light: Deep for what is read, Ink for what is read closely. */
 	--sl-color-accent-low: #e9e3fe;
-	--sl-color-accent: #3c1aa7;
+	--sl-color-accent: #3c1aa6;
 	--sl-color-accent-high: #1e1638;
 
 	--sl-color-white: #130d26;

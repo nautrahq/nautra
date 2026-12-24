@@ -63,7 +63,7 @@ type Composition = {
   invoke_cgi: Bool,
 }
 
-local let GRANT_KEYS = ["mounts", "net", "env", "secrets", "auth", "only", "timeout", "memory", "fuel", "linux", "warm"]
+local let GRANT_KEYS = ["mounts", "net", "env", "secrets", "auth", "only", "timeout", "memory", "fuel", "linux", "warm", "workdir"]
 
 local fn only_keys(table: Value, allowed: List[String], where: String) -> Unit! = {
   let keys = (value.as_object(table) |> result.map_err((_) => "${where} must be a table")!) |> list.map(((k, _)) => k)
@@ -133,8 +133,9 @@ local fn grant_options(table: Value, base: String, where: String) -> List[String
   let only = strings(table, "only", where)! |> list.flat_map((o) => ["--only", o])
   let linux = if flag(table, "linux", where)! then ["--linux"] else []
   let warm = if flag(table, "warm", where)! then ["--warm"] else []
+  let workdir = option.to_list(text(table, "workdir", where)!) |> list.flat_map((w) => ["-w", w])
   guard list.is_empty(warm) or not list.is_empty(linux) else err("${where} warm is for a Linux image: write linux = true with it")
-  linux + warm + mounts + net + env + secrets + auths + only + timeout + memory + (if fuel > 0 then ["--fuel", int.to_string(fuel)] else [])
+  linux + warm + mounts + net + env + secrets + auths + only + timeout + memory + workdir + (if fuel > 0 then ["--fuel", int.to_string(fuel)] else [])
 }
 
 local fn is_tool_name(name: String) -> Bool =

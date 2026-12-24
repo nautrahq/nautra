@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! A secret's value does not come back to the guest in an answer.
 //!
 //! The guest holds a placeholder, and nautra puts the real value on a

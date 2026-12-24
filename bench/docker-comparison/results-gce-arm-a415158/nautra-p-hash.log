@@ -1,0 +1,2 @@
+nautra: the image declares what this run does not grant: --allow-net *  -i  Proc (no run can give it)
+nautra: serving on http://127.0.0.1:8081

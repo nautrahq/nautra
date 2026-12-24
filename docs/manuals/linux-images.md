@@ -64,7 +64,8 @@ nautra run --linux \
   directory and environment are used.
 - **Memory.** A guest starts small and is given more as it asks, up to 1 GiB
   in all, or what `-m` says. A program that asks for more than that is told
-  there is none, as Linux tells it.
+  there is none, as Linux tells it. Memory a program reserves and never
+  touches costs nothing, and memory it gives back is used again.
 - **Signals.** Control-C and `nautra stop` reach the program's first process
   as they would under any container engine.
 
@@ -143,6 +144,11 @@ Python server under load for an hour each, and they have to answer every
 request rightly without growing. Those runs have been started by hand: a daily
 schedule is set, but GitHub has not started a run from it yet.
 
+`scripts/rails.py` installs Rails in `ruby:3.4-alpine`, building its C
+extensions, makes an application with a scaffold, migrates its database and
+asks the server to list, make and show a record, on nautra and on Linux. It
+takes about an hour, so it runs each week and when it changes.
+
 ## Measured
 
 From start to end on GitHub's four-core arm64 machine, 2026-12-14, with nautra
@@ -181,9 +187,12 @@ hour.
 - A program that pins a certificate, or has a trust store built into it and
   reads none of the variables above, cannot connect.
 - One processor. Threads take turns on it, so work spread over threads is
-  right but no faster. A guest has no more than 4 GiB.
+  right but no faster.
+- Memory shared between processes (`MAP_SHARED`) is at most 2 GiB for each
+  mapping. A guest otherwise has what `-m` says, 1 GiB when it is not given;
+  past 2 GiB it runs a few percent slower.
 - Work that starts many large programs at once can need more than 1 GiB:
-  `go run`, which starts a compiler and a linker, does. Give it `-m 3g`.
+  `go run`, which starts a compiler and a linker, does. Give it `-m 2g`.
 - x86-64 images, systemd, and anything that mounts, loads a module or makes a
   namespace.
 - A Java virtual machine has not been made to work.

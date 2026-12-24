@@ -6,11 +6,12 @@
 
 Needs openssl and mirror.gcr.io, for python:3.13-alpine. The servers are local and the key is
 random."""
-import base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+import atexit, base64, gzip, hashlib, http.server, io, json, os, pathlib, re, secrets, shutil, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
+atexit.register(shutil.rmtree, work, ignore_errors=True)
 kept = pathlib.Path(os.environ.get("LINUX_GUEST_CACHE", work)); kept.mkdir(parents=True, exist_ok=True)
 failed = []
 peak = 0
@@ -300,7 +301,11 @@ early = ask("POST", "/early", b"u" * 1000); time.sleep(1); print("an answer to a
 """
 code, out, err, took = run("--allow-net", f"evil.test:{evil}", "--allow-net", f"127.0.0.0/8:{evil}", "-e", f"EVIL=evil.test:{evil}", image, "python3", "-c", use)
 expect("a slow connection holds up no other, and none fills memory", out.split("\n")[:4] == ["during a stalled upload 401 quick", "the upload then ends 401", "a download nobody reads is whole once read 96", "an answer to a body nobody read is whole 8"], (code, out, err, took))
-expect(f"nautra held {peak} MiB at most meanwhile", 0 < peak < 256 + 200, held_by)
+# 40 MiB more than before page tables (ADR-0013 §3): each access carries its
+# look into the remembered pages, so translated code is about a fifth larger,
+# and Cranelift holds more while it compiles it (the largest anonymous run in
+# held_by: 116 to 150 MiB before, 163 to 173 after).
+expect(f"nautra held {peak} MiB at most meanwhile", 0 < peak < 256 + 240, held_by)
 big = "0123456789abcdef" * (12 << 16)
 code, out, err, _ = run("-i", image, "sh", "-c", "sleep 2; wc -c", stdin=big)
 expect("standard input larger than a window arrives whole", out.strip() == str(len(big)), (code, out, err))
@@ -466,6 +471,17 @@ for label, extra in (("with a grant", ["--allow-net", f"evil.test:{evil}"]), ("w
            and (has(kind="socket", name="evil.test", port=9443) if extra else has(kind="lookup", name="evil.test")),
            (code, out, err, lines))
 
-index = home / "cache/compiled/translated-5/index"
+# More than a 32-bit memory can hold, written and read back, on the kernel nautra
+# picks for it by -m alone.
+if os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") > 12 << 30:
+    big = ("b = [bytearray(64 << 20) for _ in range(72)]\n"
+           "for k, x in enumerate(b):\n    for i in range(0, len(x), 65536): x[i] = (k * 7 + (i >> 16)) & 255\n"
+           "print(sum(x[i] != (k * 7 + (i >> 16)) & 255 for k, x in enumerate(b) for i in range(0, len(x), 65536)))")
+    code, out, err, _ = run("-m", "6g", image, "python3", "-c", big, timeout=900)
+    expect("a guest holds 4.5 GiB with -m 6g, and reads back what it wrote", code == 0 and out == "0\n", (code, out, err))
+else:
+    print("skip a guest of 4.5 GiB: this machine has too little memory")
+
+index = home / "cache/compiled/translated-11/index"
 print(f"     the index of translated code: {sum(len(f.read_bytes().splitlines()) for f in index.iterdir() if f.is_file())} lines, {sum(f.stat().st_size for f in index.iterdir()) >> 20} MiB" if index.is_dir() else "     no index of translated code")
 sys.exit(f"{len(failed)} failed: {failed}" if failed else 0)

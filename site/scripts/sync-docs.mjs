@@ -127,13 +127,15 @@ const assets = path.join(site, 'src', 'assets', 'brand');
 const pub = path.join(site, 'public');
 fs.mkdirSync(assets, { recursive: true });
 fs.mkdirSync(pub, { recursive: true });
-for (const name of ['nautra-symbol', 'nautra-logo-horizontal']) {
-	for (const tone of ['', '-dark']) {
-		// A third of the artwork's size is more than any screen shows it at.
-		await sharp(path.join(brand, `${name}${tone}.png`)).resize({ height: 340 }).toFile(path.join(assets, `${name}${tone}.png`));
-	}
+for (const tone of ['', '-dark']) {
+	// The top page shows the symbol some 400 px wide, twice or three times that
+	// in a phone's or a laptop's own pixels: as vectors it is sharp on each.
+	fs.copyFileSync(path.join(brand, `nautra-symbol${tone}.svg`), path.join(assets, `nautra-symbol${tone}.svg`));
+	// The header shows the logo 32 px high.
+	await sharp(path.join(brand, `nautra-logo-horizontal${tone}.png`)).resize({ height: 340 }).toFile(path.join(assets, `nautra-logo-horizontal${tone}.png`));
 }
-await sharp(path.join(brand, 'nautra-symbol.png')).resize(64, 64).toFile(path.join(pub, 'favicon.png'));
+// Shown under 40 px, where the brand asks for the simplified form.
+await sharp(path.join(brand, 'nautra-symbol-small.png')).resize(64, 64).toFile(path.join(pub, 'favicon.png'));
 await sharp(path.join(brand, 'nautra-symbol.png')).resize(180, 180).flatten({ background: '#ffffff' }).toFile(path.join(pub, 'apple-touch-icon.png'));
 fs.copyFileSync(path.join(brand, 'nautra-ogp.png'), path.join(pub, 'og.png'));
 // The playground is dark: its logo is the symbol's dark variant, at twice the 96 px it is shown at.

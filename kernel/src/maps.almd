@@ -1,6 +1,6 @@
 import self.jit
 import self.nodes
-import self.pool
+import self.pages
 import self.room
 import self.state
 import self.user
@@ -11,66 +11,149 @@ fn file_object(ino: Int) -> Int = 4398046511104 + ino
 
 fn inode_of(object: Int) -> Int = if object >= 4398046511104 then object - 4398046511104 else 0
 
-fn reach() -> Int = 3221225472
+// The highest address a mapping may end at: the 47 bits a Linux program's own half of the space has.
+fn reach() -> Int = 140737488355328
 
 fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
 
-fn held_of(s: state.Space) -> Int =
-  list.fold(room.rest(s.gaps + s.clean, base_of(s), s.top), 0, (acc, (lo, hi)) => acc + hi - lo)
+// How many bytes of the space's mappings are the guest's to use: what lies
+// from its base up to its top in no gap and in no range kept clean.
+fn held_of(s: state.Space) -> Int = {
+  let from = base_of(s)
+  if s.top <= from then 0 else s.top - from - room.covered(s.gaps, s.clean, from, s.top)
+}
 
-fn grow(mut m: Bytes, want: Int) -> Int = {
+fn grow(mut m: Buf, want: Int) -> Int = {
   let at = state.us().space
   let s = state.space(at)
   if want < s.floor or want > s.stack - 65536 or not allowed(s, want - s.brk) then s.brk
   else {
-    if want > s.brk then user.clear(m, s.brk, int.min(want, s.peak))
+    if want > s.brk then {
+      pages.mark(m, s.brk, want)
+      user.clear(m, s.brk, int.min(want, s.peak))
+    }
     state.put_space(at, { ...s, brk: want, peak: int.max(s.peak, want) })
     want
   }
 }
 
-fn stored(m: Bytes, r: state.Region) -> Unit =
+// One file, or one block of the kernel's, mapped at more than one place in the
+// same space: what was written through each is gathered against what the object
+// held before, and every place is given the whole.
+fn twice(s: Int, object: Int) -> Bool =
+  list.len(state.space(s).regions |> list.filter((r) => r.object == object)) > 1
+
+type Change = { off: Int, was: Bytes, now: Bytes }
+
+fn changes(m: Span, r: state.Region) -> List[Change] =
+  if not r.writes then []
+  else {
+    let ino = inode_of(r.object)
+    let held = if ino == 0 then state.shared(r.object) else bytes.new()
+    let size = if ino == 0 then bytes.len(held) else if nodes.has(ino) then nodes.get(ino).size else 0
+    let n = int.min(r.size, size - r.off)
+    list.range(0, (int.max(n, 0) + 4095) / 4096) |> list.flat_map((k) => {
+      let off = r.off + k * 4096
+      let run = int.min(4096, n - k * 4096)
+      let now = user.span(m, r.at + k * 4096, r.at + k * 4096 + run)
+      let was = if ino == 0 then bytes.slice(held, off, off + run) else nodes.read(ino, off, run)
+      if now == was then [] else [{ off: off, was: was, now: now }]
+    })
+  }
+
+fn patched(had: Bytes, c: Change) -> Bytes = {
+  var b = bytes.thaw(had)
+  for k in 0..<bytes.len(c.now) {
+    let v = bytes.try_get_int(c.now, k, U8) ?? 0
+    if v != (bytes.try_get_int(c.was, k, U8) ?? 0) then bytes.put_int(b, k, v, U8)
+  }
+  bytes.freeze(b)
+}
+
+fn gathered(mut m: Buf, s: Int, object: Int) -> Unit = {
+  let ino = inode_of(object)
+  let all = state.space(s).regions |> list.filter((r) => r.object == object)
+  var wrote: List[Change] = []
+  for r in all {
+    wrote = wrote + changes(m, r)
+  }
+  for c in wrote {
+    let n = bytes.len(c.now)
+    if ino == 0 then {
+      let piece = patched(bytes.slice(state.shared(object), c.off, c.off + n), c)
+      var b = bytes.thaw(state.take_shared(object))
+      bytes.copy_from(b, piece, c.off, 0, n)
+      state.put_shared(object, bytes.freeze(b))
+    }
+    else nodes.write(ino, c.off, patched(nodes.read(ino, c.off, n), c), 0, n, state.now())
+  }
+  if wrote != [] then {
+    if ino != 0 then nodes.settled(ino)
+    for r in all {
+      loaded(m, r)
+    }
+  }
+}
+
+fn gathered_all(mut m: Buf, s: Int) -> Unit = {
+  let objects = state.space(s).regions |> list.map((r) => r.object)
+  let each = list.unique(objects)
+  if list.len(each) != list.len(objects) then for o in each {
+    if twice(s, o) then gathered(m, s, o)
+  }
+}
+
+fn stored(m: Span, r: state.Region) -> Unit =
   if r.writes then {
     let ino = inode_of(r.object)
     if ino == 0 then {
-      var b = state.take_shared(r.object)
+      var b = bytes.thaw(state.take_shared(r.object))
       let n = int.min(r.size, bytes.len(b) - r.off)
       if n > 0 then user.copy_out(b, r.off, m, r.at, n)
-      state.put_shared(r.object, b)
+      state.put_shared(r.object, bytes.freeze(b))
     }
     else if nodes.has(ino) then {
       let n = int.min(r.size, nodes.get(ino).size - r.off)
       var k = 0
       while k < n {
         let run = int.min(4096, n - k)
-        if nodes.read(ino, r.off + k, run) != user.span(m, r.at + k, r.at + k + run) then nodes.write(ino, r.off + k, m, r.at + k, run, state.now())
+        let mine = user.span(m, r.at + k, r.at + k + run)
+        if nodes.read(ino, r.off + k, run) != mine then nodes.write(ino, r.off + k, mine, 0, run, state.now())
         k = k + run
       }
       nodes.settled(ino)
     }
   }
 
-fn loaded(mut m: Bytes, r: state.Region) -> Unit = {
+fn loaded(mut m: Buf, r: state.Region) -> Unit = {
   let ino = inode_of(r.object)
   if ino == 0 then {
     let b = state.shared(r.object)
     let n = int.min(r.size, bytes.len(b) - r.off)
     if n > 0 then user.copy_in(m, r.at, b, r.off, n)
   }
-  else if nodes.has(ino) then {
-    let _ = nodes.fill(m, ino, r.off, r.at, r.size)
-  }
+  else if nodes.has(ino) then filled(m, ino, r.off, r.at, r.size)
 }
 
-fn left(m: Bytes, s: Int) -> Unit =
+// The file's bytes from off, up to size of them, written to the guest at at; past its end, zeros.
+fn filled(mut m: Buf, ino: Int, off: Int, at: Int, size: Int) -> Unit = {
+  let want = int.max(0, int.min(size, nodes.get(ino).size - off))
+  var got = bytes.buf(want)
+  let n = nodes.fill(got, ino, off, 0, want)
+  user.copy_in(m, at, got, 0, n)
+}
+
+fn left(mut m: Buf, s: Int) -> Unit = {
+  if state.space(s).regions != [] then gathered_all(m, s)
   for r in state.space(s).regions {
     if state.users(r.object) > 1 then {
       stored(m, r)
       if r.writes then state.latest(r.object, s)
     }
   }
+}
 
-fn entered(mut m: Bytes, s: Int) -> Unit =
+fn entered(mut m: Buf, s: Int) -> Unit =
   for r in state.space(s).regions {
     if state.newer(r.object, s) then {
       loaded(m, r)
@@ -78,19 +161,22 @@ fn entered(mut m: Bytes, s: Int) -> Unit =
     }
   }
 
-fn flushed(m: Bytes, s: Int, ino: Int) -> Unit =
+fn flushed(mut m: Buf, s: Int, ino: Int) -> Unit = {
+  gathered_all(m, s)
   for r in state.space(s).regions {
     if r.object == file_object(ino) then stored(m, r)
   }
+}
 
-fn flushed_all(m: Bytes) -> Unit = {
+fn flushed_all(mut m: Buf) -> Unit = {
+  gathered_all(m, state.us().space)
   for r in state.ours().regions {
     if inode_of(r.object) != 0 then stored(m, r)
   }
   let _ = nodes.take_turned()
 }
 
-fn refreshed(mut m: Bytes) -> Unit = {
+fn refreshed(mut m: Buf) -> Unit = {
   let s = state.us().space
   for ino in nodes.take_turned() {
     for r in state.space(s).regions {
@@ -109,12 +195,17 @@ fn dropped(r: state.Region) -> Unit = {
   }
 }
 
-fn cut(m: Bytes, s: Int, from: Int, to: Int) -> Unit = {
+fn cut(mut m: Buf, s: Int, from: Int, to: Int) -> Unit = {
   let had = state.space(s).regions
   if list.any(had, (r) => r.at < to and from < r.at + r.size) then {
+    gathered_all(m, s)
+    for r in had {
+      if r.at < to and from < r.at + r.size then {
+        stored(m, r)
+        if r.writes then state.latest(r.object, s)
+      }
+    }
     let kept = had |> list.flat_map((r) => if r.at >= to or from >= r.at + r.size then [r] else {
-      stored(m, r)
-      if r.writes then state.latest(r.object, s)
       let below = if r.at < from then [{ ...r, size: from - r.at }] else []
       let above = if r.at + r.size > to then [{ ...r, at: to, size: r.at + r.size - to, off: r.off + to - r.at }] else []
       let pieces = below + above
@@ -129,7 +220,7 @@ fn cut(m: Bytes, s: Int, from: Int, to: Int) -> Unit = {
   }
 }
 
-fn emptied(m: Bytes, s: Int) -> Unit = cut(m, s, 0, 1099511627776)
+fn emptied(mut m: Buf, s: Int) -> Unit = cut(m, s, 0, 1099511627776)
 
 fn copied(to: Int) -> Unit =
   for r in state.space(to).regions {
@@ -143,32 +234,10 @@ fn used(s: state.Space) -> List[(Int, Int)] = {
   [(4096, user.page(s.brk))] + (list.zip(begins, ends) |> list.flat_map(((lo, hi)) => room.rest(s.clean, lo, hi)))
 }
 
-fn wiped(mut m: Bytes, s: state.Space) -> Unit = {
-  user.clear(m, 4096, user.page(s.peak))
-  for (lo, hi) in room.rest(s.clean, s.stack, s.high) {
-    user.clear(m, lo, hi)
-  }
-}
+fn widened(mut m: Buf, s: state.Space, need: Int) -> Bool = need <= reach()
 
-fn copied_into(mut to: Bytes, m: Bytes, s: state.Space) -> Unit =
-  for (lo, hi) in used(s) {
-    user.copy_out(to, lo, m, lo, hi - lo)
-  }
-
-fn widened(mut m: Bytes, s: state.Space, need: Int) -> Bool =
-  if need <= bytes.len(m) then true
-  else if need > reach() or not pool.can(pool.rounded(need)) then false
-  else {
-    var wide = pool.blank(pool.enough(bytes.len(m), need, reach()))
-    copied_into(wide, m, s)
-    var old = m
-    m = wide
-    wiped(old, s)
-    pool.spare(old)
-    true
-  }
-
-fn emptied_at(mut m: Bytes, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
+fn emptied_at(mut m: Buf, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
+  if reserved then pages.unmark(m, at, at + size) else pages.mark(m, at, at + size)
   let s = state.space(space)
   if at >= base_of(s) then {
     for (lo, hi) in room.rest(s.clean, at, int.min(at + size, s.high)) {
@@ -183,13 +252,14 @@ fn emptied_at(mut m: Bytes, space: Int, at: Int, size: Int, reserved: Bool) -> U
   }
 }
 
-fn opened(mut m: Bytes, at: Int, len: Int) -> Int = {
+fn opened(mut m: Buf, at: Int, len: Int) -> Int = {
   let space = state.us().space
   let s = state.space(space)
   let left = room.without(s.clean, at, at + user.page(len))
   if left == s.clean then 0
   else if not allowed(s, held_of({ ...s, clean: left }) - held_of(s)) or not widened(m, s, at + user.page(len)) then -12
   else {
+    pages.mark(m, at, at + user.page(len))
     state.put_space(space, { ...s, clean: left })
     0
   }
@@ -210,7 +280,7 @@ fn runs(from: Int, to: Int) -> Unit = {
   if shared then state.put_code(s, jit.fresh(state.new_code(), c.hot))
 }
 
-fn unmap(m: Bytes, at: Int, len: Int) -> Int =
+fn unmap(mut m: Buf, at: Int, len: Int) -> Int =
   if at < 0 or int.band(at, 4095) != 0 or len <= 0 then -22
   else {
     let s = state.us().space
@@ -223,18 +293,15 @@ fn unmap(m: Bytes, at: Int, len: Int) -> Int =
     0
   }
 
-fn given_up(m: Bytes, space: Int, at: Int, to: Int) -> Unit = {
+// What was unmapped stops being the guest's and gives its frames back.
+fn given_up(mut m: Buf, space: Int, at: Int, to: Int) -> Unit = {
+  pages.unmark(m, at, to)
   let s = state.space(space)
-  var clean = s.clean
-  for (lo, hi) in room.rest(s.clean, int.max(at, base_of(s)), int.min(to, int.min(s.high, bytes.len(m)))) {
-    if user.vacated(m, lo, hi) then {
-      clean = room.with(clean, lo, hi)
-    }
-  }
-  if clean != s.clean then state.put_space(space, { ...state.space(space), clean: clean })
+  let from = int.max(at, base_of(s))
+  if to > from then state.put_space(space, { ...s, clean: room.with(s.clean, from, int.min(to, s.high)) })
 }
 
-fn carried(mut m: Bytes, from: Int, to: Int, size: Int) -> Unit = {
+fn carried(mut m: Buf, from: Int, to: Int, size: Int) -> Unit = {
   var at = 0
   while at < size {
     let n = int.min(65536, size - at)
@@ -249,7 +316,7 @@ fn placed(s: state.Space, want: Int, size: Int, fixed: Bool) -> Option[(Int, roo
   else if want < base_of(s) then some((want, state.room_of(s)))
   else some((want, room.claim(state.room_of(s), want, want + size)))
 
-fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: Int, off: Int) -> Int = {
+fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int, off: Int) -> Int = {
   let size = user.page(len)
   let fixed = int.band(flags, 1048592) != 0
   let anonymous = int.band(flags, 32) != 0
@@ -262,8 +329,11 @@ fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: In
   else if not anonymous and v.kind < 0 then -9
   else if not anonymous and v.kind != state.file_kind() and v.kind != state.zero_kind() then -19
   else if not anonymous and v.kind == state.file_kind() and int.band(v.flags, 3) == 1 then -13
+  // What processes share is kept in the kernel's own memory, as one block of bytes.
+  else if shared and len > 2147418112 then -12
   else if not anonymous and shared and int.band(rights, 2) != 0 and v.kind == state.file_kind() and int.band(v.flags, 3) != 2 then -13
-  else if fixed and (want < 4096 or want + size > reach()) then -12
+  else if fixed and want < 65536 then -1
+  else if fixed and want + size > reach() then -12
   else if rights != 0 and not allowed(s, size) then -12
   else if int.band(flags, 1048576) != 0 and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then -17
   else match placed(s, want, size, fixed) {
@@ -272,9 +342,7 @@ fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: In
       if fixed then cut(m, at, addr, addr + size)
       state.put_room(at, left)
       emptied_at(m, at, addr, size, rights == 0 and anonymous and not shared)
-      if v.kind == state.file_kind() then {
-        let _ = nodes.fill(m, v.ino, off, addr, size)
-      }
+      if v.kind == state.file_kind() then filled(m, v.ino, off, addr, size)
       if shared then {
         let object = if v.kind == state.file_kind() then file_object(v.ino) else state.new_id()
         if v.kind == state.file_kind() then {
@@ -292,14 +360,65 @@ fn map_memory(mut m: Bytes, want: Int, len: Int, rights: Int, flags: Int, fd: In
   }
 }
 
-fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int) -> Int = {
+// What a System V segment or another block of the kernel's holds, mapped at
+// want, or where there is room for it when that is 0.
+fn attached(mut m: Buf, object: Int, size: Int, want: Int, over: Bool, writes: Bool) -> Int = {
+  let at = state.us().space
+  let s = state.space(at)
+  if want != 0 and (want < 4096 or want + size > reach()) then -22
+  else if want != 0 and not over and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then -22
+  else if not allowed(s, size) then -12
+  else match placed(s, want, size, want != 0) {
+    none => -12,
+    some((addr, left)) => {
+      for r in s.regions {
+        if r.object == object then stored(m, r)
+      }
+      if want != 0 then cut(m, at, addr, addr + size)
+      state.put_room(at, left)
+      emptied_at(m, at, addr, size, false)
+      let r = { at: addr, size: size, object: object, off: 0, writes: writes }
+      loaded(m, r)
+      let _ = state.use_shared(object, 1)
+      let now = state.space(at)
+      state.put_space(at, { ...now, regions: now.regions + [r] })
+      touched(addr, addr + size)
+      addr
+    },
+  }
+}
+
+// REMAP_FILE_PAGES: a stretch of a shared mapping shows another part of the
+// same file, from page on.
+fn turned(mut m: Buf, start: Int, len: Int, rights: Int, page: Int) -> Int = {
+  let size = user.page(len)
+  let space = state.us().space
+  let at = start - int.band(start, 4095)
+  match list.find(state.space(space).regions, (r) => r.at <= at and at + size <= r.at + r.size) {
+    none => -22,
+    some(r) => if rights != 0 or size <= 0 or page < 0 then -22 else {
+      let _ = state.use_shared(r.object, 1)
+      if inode_of(r.object) != 0 then nodes.hold(inode_of(r.object))
+      cut(m, space, at, at + size)
+      let new = { ...r, at: at, size: size, off: page * 4096 }
+      user.clear(m, at, at + size)
+      loaded(m, new)
+      let now = state.space(space)
+      state.put_space(space, { ...now, regions: now.regions + [new] })
+      touched(at, at + size)
+      0
+    },
+  }
+}
+
+fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int) -> Int = {
   let want = user.page(new_size)
   let had = user.page(old_size)
   let at = state.us().space
   let s = state.space(at)
   let r = state.room_of(s)
   let region = list.find(s.regions, (x) => x.at <= old and old < x.at + x.size)
-  if old < 4096 or int.band(old, 4095) != 0 or old + had > bytes.len(m) or want <= 0 then -22
+  if old < 4096 or int.band(old, 4095) != 0 or not pages.all_mapped(m, old, old + had) or want <= 0 then -22
   else if int.band(flags, 2) == 0 and want <= had then {
     if want < had then {
       let _ = unmap(m, old + want, had - want)
@@ -341,11 +460,20 @@ fn remap(mut m: Bytes, old: Int, old_size: Int, new_size: Int, flags: Int, to: I
   }
 }
 
-fn advised(mut m: Bytes, at: Int, len: Int, advice: Int) -> Int =
-  if int.band(at, 4095) != 0 or len < 0 then -22
-  else if advice == 4 and len > 0 and at >= 4096 and at + len <= bytes.len(m) then {
+// Whether something is mapped all the way from from up to to, a range set
+// aside with no rights included.
+fn there(m: Span, from: Int, to: Int) -> Bool = {
+  let s = state.ours()
+  from >= to or (from >= 4096 and pages.all_mapped(m, from, to)) or (from >= base_of(s) and to <= s.top and room.covered(s.gaps, [], from, to) == 0)
+}
+
+fn advised(mut m: Buf, at: Int, len: Int, advice: Int) -> Int =
+  if int.band(at, 4095) != 0 or len < 0 or not (advice >= 0 and advice <= 25 and not list.contains([5, 6, 7], advice)) then -22
+  else if not there(m, at, at + user.page(len)) then -12
+  else if advice == 4 and len > 0 then {
     let s = state.us().space
     let size = user.page(len)
+    gathered_all(m, s)
     let mine = list.filter(state.space(s).regions, (r) => r.at < at + size and at < r.at + r.size)
     for r in mine {
       stored(m, r)
@@ -359,11 +487,12 @@ fn advised(mut m: Bytes, at: Int, len: Int, advice: Int) -> Int =
   }
   else 0
 
-fn synced(m: Bytes, at: Int, len: Int) -> Int = {
+fn synced(mut m: Buf, at: Int, len: Int) -> Int = {
+  gathered_all(m, state.us().space)
   for r in state.space(state.us().space).regions {
     if r.at < at + user.page(len) and at < r.at + r.size then stored(m, r)
   }
-  0
+  if there(m, at, at + user.page(len)) then 0 else -12
 }
 
 fn place_of(a: Int) -> Int = {

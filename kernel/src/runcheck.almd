@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Short programs, each on a line: how many words it has, the words, then x0 to
+// x30 and the flags (kernel/check/programs.py makes them). Each is run to its
+// last word, one instruction at a time and translated, and what is left in the
+// registers and the memory is compared. jitcheck does one instruction at a time,
+// which cannot see what a block, or one block after another, leaves out.
+import self.cpu
+import self.frames
+import self.jit
+import self.pages
+import self.translate
+import io
+
+fn start(k: Int) -> Int = 65536 + k * 1024
+
+fn data() -> Int = 131072
+
+fn stepped(mut m: Buf, mut regs: Buf, end: Int, left: Int) -> Int =
+  if left == 0 or cpu.pc(regs) == end or cpu.stop(regs) != cpu.running() then left
+  else {
+    cpu.step(m, regs)
+    stepped(m, regs, end, left - 1)
+  }
+
+fn entered(mut m: Buf, mut regs: Buf, space: Int, cache: Bytes, end: Int, left: Int, ran: Int) -> Int =
+  if left <= 0 or cpu.pc(regs) == end or cpu.stop(regs) != cpu.running() then ran
+  else {
+    bytes.copy_from(m, regs, 0, 0, cpu.size())
+    let n = jit.enter(space, m, m, cache, 100000)
+    bytes.copy_from(regs, m, 0, 0, cpu.size())
+    if n <= 0 then cpu.step(m, regs)
+    entered(m, regs, space, cache, end, left - int.max(n, 1), ran + int.max(n, 0))
+  }
+
+fn held(m: Span) -> Bytes = {
+  var out = bytes.buf(4096)
+  frames.read(out, 0, pages.at(m, data()), 4096)
+  bytes.freeze(out)
+}
+
+fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
+  var m = bytes.thaw(pages.fresh(0))
+  pages.mark(m, 4096, 262144)
+  for k in 0..<512 {
+    cpu.store(m, data() + k * 8, 8, int.wrap_mul(k + space, 7046029254386353131))
+  }
+  for (k, nums) in list.enumerate(lines) {
+    for (j, w) in list.enumerate(list.take(list.drop(nums, 1), list.get(nums, 0) ?? 0)) {
+      cpu.store(m, start(k) + j * 4, 4, w)
+    }
+  }
+  var theirs = bytes.thaw(pages.copied(m))
+  let cache = bytes.zeros(1048576)
+  var done: Map[Int, Int] = map.new()
+  var built: List[translate.Built] = []
+  for (k, _) in list.enumerate(lines) {
+    var heads = [start(k)]
+    // Every place a unit leaves for that is not in one yet, as the kernel comes to them.
+    for j in 0..<(list.get(list.get(lines, k) ?? [], 0) ?? 0) {
+      let at = start(k) + j * 4
+      if not map.contains(done, at) and (j == 0 or (at / 4 + space) % 5 == 0) then match translate.region(m, at, space, map.new(), done) {
+        some(r) => {
+          built = built + [r]
+          for h in r.starts {
+            done[h] = 1
+          }
+        },
+        none => (),
+      }
+    }
+  }
+  let (code, heads, spans) = translate.bundle(built)
+  let first = jit.load(space, m, code, heads, spans)
+  var waiting = first >= 0
+  while waiting {
+    waiting = jit.ready(first) == 0
+  }
+  var (ran, long) = (0, 0)
+  var differ: List[String] = []
+  for (k, nums) in list.enumerate(lines) {
+    let size = list.get(nums, 0) ?? 0
+    let end = start(k) + (size - 1) * 4
+    var a = bytes.thaw(cpu.fresh())
+    for r in 0..<31 {
+      cpu.set_x(a, r, list.get(nums, 1 + size + r) ?? 0)
+    }
+    cpu.set_flags(a, list.get(nums, 32 + size) ?? 0)
+    cpu.set_x(a, 26, 3)
+    cpu.set_x(a, 27, 3)
+    cpu.set_x(a, 28, data())
+    cpu.set_xs(a, 31, data() + 2048)
+    cpu.set_pc(a, start(k))
+    var b = bytes.thaw(bytes.to_bytes(a))
+    let left = stepped(m, a, end, 20000)
+    if left > 0 then ran = ran + entered(theirs, b, space, cache, end, 20000, 0)
+    let wrong = (list.range(0, 32) |> list.filter((r) => cpu.xs(a, r) != cpu.xs(b, r)) |> list.map((r) => "x${r} ${int.to_hex(cpu.xs(a, r))} != ${int.to_hex(cpu.xs(b, r))}"))
+      + (if cpu.flags(a) != cpu.flags(b) then ["nzcv ${cpu.flags(a)} != ${cpu.flags(b)}"] else [])
+      + (if cpu.pc(a) != cpu.pc(b) then ["pc ${int.to_hex(cpu.pc(a) - start(k))} != ${int.to_hex(cpu.pc(b) - start(k))}"] else [])
+      + (if held(m) != held(theirs) then ["memory"] else [])
+    // One that branched into a loop past its count may go on too long to compare.
+    if left == 0 then long = long + 1
+    else if wrong != [] then differ = differ + [(list.take(wrong, 4) |> list.join(", ")) + " in " + (list.take(list.drop(nums, 1), size) |> list.map((w) => int.to_hex(w)) |> list.join(" "))]
+    if held(m) != held(theirs) then for j in 0..<512 {
+      cpu.store(theirs, data() + j * 8, 8, cpu.peek(m, data() + j * 8, 8))
+    }
+  }
+  (ran, long, differ)
+}
+
+effect fn main() -> Unit = {
+  var group: List[List[Int]] = []
+  var (checked, ran, long, space, going) = (0, 0, 0, 2000000, true)
+  var differ: List[String] = []
+  while going {
+    match io.read_line() {
+      none => {
+        going = false
+      },
+      some(text) => {
+        group = group + [string.split(string.trim(text), " ") |> list.map((t) => int.parse(t) ?? 0)]
+      },
+    }
+    if list.len(group) >= 32 or (not going and group != []) then {
+      let (r, l, d) = chunk(group, space)
+      long = long + l
+      checked = checked + list.len(group)
+      ran = ran + r
+      differ = differ + d
+      space = space + 1
+      group = []
+    }
+  }
+  for d in list.take(differ, 20) {
+    println(d)
+  }
+  println("checked ${checked}, instructions translated ${ran}, too long ${long}, differ ${list.len(differ)}")
+}

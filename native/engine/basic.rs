@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! A placeholder inside `Authorization: Basic`, where base64 hides it.
 
 use std::sync::Mutex;

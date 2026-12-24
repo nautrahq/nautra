@@ -123,6 +123,12 @@ def main():
         records = [json.loads(text) for text in audit.read_text().splitlines()] if audit.exists() else []
         for record in records:
             record.pop("time", None)
+            # Times differ from machine to machine; what a run used of them
+            # is checked below, and left out of what is compared.
+            if record.get("kind") == "run":
+                for measured in ("cpu_us", "wall_us"):
+                    if isinstance(record.pop(measured, None), int):
+                        record[measured] = "measured"
         result = {
             "name": name,
             "run": plain(" ".join(["nautra", "run", *grants, "--audit", "AUDIT", guest, *map(str, args)])),
@@ -153,6 +159,9 @@ def main():
         seen = run(f"env, {label}", grants, "env")
         wall(f"the workload sees no environment with {label}", seen["exit"] == 0 and seen["stdout"].strip() == "(no environment)", seen)
     wall("nothing reached the port", not reached, f"{len(reached)} connection(s)")
+    # The host reads the record into its own: each line says its format.
+    unversioned = [r for each in outcome["runs"] for r in each["audit"] if r.get("v") != 1]
+    wall("every audit line says it is version 1 of the format (schemas/audit.v1.json)", not unversioned, unversioned)
 
     wrote = run("write inside /workspace", host, "files", "/workspace/in.txt", "/workspace/out.txt")
     landed = workspace / "out.txt"
@@ -172,8 +181,18 @@ def main():
     wall("a write out of /workspace with .. fails", attempt["exit"] == 1 and not landed_outside("written-up.txt"), attempt)
     attempt = run("write outside the mounts", host, "files", "/workspace/in.txt", "/written-root.txt")
     wall("a write outside the mounts lands nowhere outside /workspace", not landed_outside("written-root.txt"), landed_outside("written-root.txt"))
+    # The working directory, as `docker run -w`: relative paths start there,
+    # and one outside the mounts is refused and recorded.
+    started = run("relative paths from -w /workspace", [*host, "-w", "/workspace"], "files", "in.txt", "from-workdir.txt")
+    wall("a relative path resolves from -w /workspace", started["exit"] == 0 and (workspace / "from-workdir.txt").exists() and not landed_outside("from-workdir.txt"), started)
+    outside = run("-w outside the mounts", [*host, "-w", "/etc"], "files", "in.txt", "out.txt")
+    wall("-w outside the mounts is refused, and the refusal is in the audit record", outside["exit"] == 125
+         and any(r.get("kind") == "workdir" and r.get("decision") == "deny" and r.get("path") == "/etc" for r in outside["audit"]), outside)
     stopped = run("a run that never ends", ["--timeout", "500ms"], "spin")
     wall("the deadline ends a run that never finishes", stopped["exit"] == 124 and "deadline" in stopped["stderr"], stopped)
+    ended = [r for r in stopped["audit"] if r.get("kind") == "run"]
+    wall("the audit record says the deadline stopped it, and what it used", len(ended) == 1 and ended[0].get("timeout_hit") is True
+         and ended[0].get("cpu_us") == "measured" and ended[0].get("wall_us") == "measured" and ended[0].get("memory_peak_bytes", 0) > 0, ended)
 
     if options.unprivileged:
         uid = os.getuid()

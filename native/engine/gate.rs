@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: C — network, TLS and HTTP plumbing. Judgment still here: the Host check, the refusals and their wording, the certificate's name, the request handed to Outbound (step 6b).
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};

@@ -1,16 +1,17 @@
 [package]
 name = "nautra"
 version = "0.8.0"
-almide = "0.72.0-rc3"
+almide = "0.72.0-rc6"
 description = "Build, ship and run WebAssembly workloads"
 license = "Apache-2.0"
 repository = "https://github.com/nautrahq/nautra"
 
 # Exactly what nautra reaches: Almide refuses a kind nothing uses. Every place
 # is "*", because the files, hosts and environment variables nautra reaches
-# are the ones a command line or a file names when it runs.
+# are the ones a command line or a file names when it runs. `Wasm` is running
+# a guest (src/host.almd); what the guest reaches is what its run grants.
 [permissions]
-allow = ["FS.read", "FS.write", "IO.stdin", "IO.stdout", "IO.stderr", "Env.read", "Time", "Net.fetch", "Net.listen", "Proc", "Rand", "Abort"]
+allow = ["FS.read", "FS.write", "IO.stdin", "IO.stdout", "IO.stderr", "Env.read", "Time", "Net.fetch", "Net.listen", "Proc", "Rand", "Abort", "Wasm", "KV"]
 fs = { read = ["*"], write = ["*"] }
 net = ["*"]
 env = ["*"]
@@ -18,10 +19,15 @@ env = ["*"]
 # a background run from another process that later got its pid), signal a
 # background run to stop it, and start itself again for `run -d` (`.`).
 proc = ["ps", "kill", "."]
+# Stores that last as long as the process (src/reach.almd, src/host.almd):
+# what this process has already said once on stderr, how often the test
+# hook has answered for each name, and how many requests each `--only` rule
+# has let out.
+kv = ["nautra-asked", "nautra-only-spent", "nautra-told", "nautra-told-listen", "nautra-told-udp"]
 # Porta's native sandbox, built in: what confines a tool or a check that is a
 # native command. Its native code is the kernel-facing half of nautra's
 # sister project. "." is nautra's own native code, the engine.
-native = ["porta_sandbox", "."]
+native = ["porta_sandbox", "wasmhost", "."]
 
 # Porta's sandbox says on stderr where its proxy listens, and reads from the
 # host's environment the credentials a native tool is handed, by the names
@@ -31,6 +37,9 @@ allow = ["IO.stderr", "Env.read"]
 env = ["*"]
 
 [dependencies]
+# Almide's wasm host, on wasmtime: a Wasm run that ends (ADR-0006 step 3,
+# src/host.almd).
+wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.2.0" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
 porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", subdir = "sandbox" }
@@ -38,24 +47,41 @@ porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", s
 # scheme of --auth (ADR-0004, src/auth_sigv4.almd).
 sigv4 = { git = "https://github.com/O6lvl4/sigv4", tag = "v0.1.0" }
 # Zstandard in pure Almide, for an image's layers compressed with it
-# (ADR-0010, src/linux.almd).
-zstd = { git = "https://github.com/almide/zstd", tag = "v0.1.0" }
+# (ADR-0010, src/linux.almd). Its main branch, pinned to a commit by
+# almide.lock: v0.1.0 does not build on Almide 0.72, and the
+# version that does (almide/zstd#3) has no tag yet.
+zstd = { git = "https://github.com/almide/zstd", branch = "main" }
+
+# Almide's wasm host runs a guest, and calls the policy src/host.almd hands
+# it for each of the guest's sockets, lookups and requests; what that policy
+# does is reached through wasmhost, so it is granted here as well: the
+# audit, the record and the guest's directories (FS), the requests it sends
+# on (Net.fetch), the test hook and the stderr notices, a native tool
+# (Proc), the time of an audit line, and the counts kept in `kv`.
+[permissions.of.wasmhost]
+allow = ["IO.stdout", "IO.stderr", "Wasm", "FS.read", "FS.write", "Net.fetch", "Env.read", "Proc", "Time", "KV"]
+fs = { read = ["*"], write = ["*"] }
+net = ["*"]
+env = ["*"]
+proc = []
+kv = []
 
 # Almide builds a dependency from outside github.com/almide only when its
 # owner is named here.
 [trust]
 owners = ["github.com/o6lvl4", "github.com/aid-on"]
 
-# The only native code is the engine: wasmtime, and the parser it needs
+# The only native code besides wasmhost's is the engine of a run that serves
+# and of a Linux image's run: wasmtime, and the parser it needs
 # (the wasm binary format, for `inspect`). mimalloc is the allocator of a
 # statically linked build and of no other (native/engine.rs).
 # rustls, tokio-rustls and webpki-roots are the TLS wasmtime-wasi-http already
 # carries, named here because outbound HTTP connects to the address it
 # checked rather than to a name (native/engine/resolve.rs).
 [native-deps]
-wasmtime = "49.0.4"
-wasmtime-wasi = "49.0.4"
-wasmtime-wasi-http = { version = "49.0.4", features = ["component-model-async"] }
+wasmtime = "51.0.1"
+wasmtime-wasi = "51.0.1"
+wasmtime-wasi-http = { version = "51.0.1", features = ["component-model-async"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
@@ -68,9 +94,13 @@ mimalloc = { version = "0.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
-# SHA-256 with the processor's own instructions, for files that are hashed at
-# each run (native/engine.rs). rustls carries it already.
+# SHA-256 with the processor's own instructions, for the kernel carried in
+# the binary and for kept code (native/engine.rs, native/engine/compiled.rs).
+# rustls carries it already.
 ring = "0.17"
+# The operators of a translated unit, to say which of its branches are rare
+# (native/engine/hints.rs). wasmtime carries it already.
+wasmparser = "0.263"
 # The certificates a Linux guest is answered with, made for one run
 # (native/engine/gate.rs).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

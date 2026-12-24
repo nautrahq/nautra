@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! The record of a run: every exchange at the guest's boundary, in order, so
 //! that the run can be replayed without the world, or picked up where it
 //! stopped.

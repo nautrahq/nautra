@@ -20,12 +20,14 @@ type EnvVar: Codec = { name: String, value: String }
 // published with a `-p`. An image made before `ports` was written has none.
 type Wants: Codec = { mounts: List[String], net: List[String], env: List[String], ports: List[String]? }
 
-type Config: Codec = { args: List[String], env: List[EnvVar], wants: Wants }
+// `workdir` is the directory the workload starts in when the run line names
+// none (`-w`); an image made before it was written has none.
+type Config: Codec = { args: List[String], env: List[EnvVar], wants: Wants, workdir: String? }
 
 // A Nautrafile, read: which binary to package and the config to attach.
 type Recipe = { wasm: String, description: String, config: Config }
 
-fn empty() -> Config = Config { args: [], env: [], wants: Wants { mounts: [], net: [], env: [], ports: none } }
+fn empty() -> Config = Config { args: [], env: [], wants: Wants { mounts: [], net: [], env: [], ports: none }, workdir: none }
 
 local fn string_list(table: Value, key: String, where: String) -> List[String]! = match value.get(table, key) {
   none => [],
@@ -83,11 +85,18 @@ fn recipe(doc: Value) -> Recipe! = {
   only_keys(doc, ["wasm", "description", "run", "wants"], "the Nautrafile")!
   let wasm = value.get_string(doc, "wasm") |> option.to_result("the Nautrafile needs `wasm = \"path/to/app.wasm\"`")!
   let run = value.get(doc, "run") ?? value.object([])
-  only_keys(run, ["args", "env"], "[run]")!
+  only_keys(run, ["args", "env", "workdir"], "[run]")!
+  let workdir = match value.get(run, "workdir") {
+    none => none,
+    some(v) => {
+      let written = value.as_string(v) |> result.map_err((_) => "[run] workdir must be a string")!
+      some(grants.guest_path(written) |> result.map_err((e) => "[run] workdir '${written}': ${e}")!)
+    },
+  }
   Recipe {
     wasm: wasm,
     description: value.get_string(doc, "description") ?? "",
-    config: Config { args: string_list(run, "args", "[run] ")!, env: env_table(run)!, wants: wants_from(doc)! },
+    config: Config { args: string_list(run, "args", "[run] ")!, env: env_table(run)!, wants: wants_from(doc)!, workdir: workdir },
   }
 }
 
@@ -188,6 +197,10 @@ test "a Nautrafile becomes a recipe" {
   assert_eq(r.config.env, [EnvVar { name: "LOG", value: "info" }])
   assert_eq(r.config.wants.mounts, ["/data"])
   assert_eq(r.config.wants.env, [])
+  assert_eq(r.config.workdir, none)
+  let started = recipe(value.object([("wasm", value.string("a.wasm")), ("run", value.object([("workdir", value.string("/data/./in/"))]))]))!
+  assert_eq(started.config.workdir, some("/data/in"))
+  assert(result.is_err(recipe(value.object([("wasm", value.string("a.wasm")), ("run", value.object([("workdir", value.string("data"))]))]))))
 }
 
 test "a Nautrafile typo is an error" {
@@ -197,7 +210,7 @@ test "a Nautrafile typo is an error" {
 }
 
 test "the config roundtrips through a manifest annotation" {
-  let c = Config { args: ["x"], env: [EnvVar { name: "A", value: "1" }], wants: Wants { mounts: ["/d"], net: [], env: ["T"], ports: some(["6379"]) } }
+  let c = Config { args: ["x"], env: [EnvVar { name: "A", value: "1" }], wants: Wants { mounts: ["/d"], net: [], env: ["T"], ports: some(["6379"]) }, workdir: some("/d") }
   let layer = oci.Descriptor { mediaType: oci.WASM_LAYER, digest: "sha256:aa", size: 1 }
   let m = oci.Manifest {
     schemaVersion: 2,
@@ -226,6 +239,7 @@ test "an image made before `ports` was written is still read" {
   let c = Config.decode(old)!
   assert_eq(c.wants.mounts, ["/data"])
   assert_eq(c.wants.ports, none)
+  assert_eq(c.workdir, none)
   assert_eq(ungranted(c, grants.nothing()), ["-v <dir>:/data"])
 }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! What leaves a guest over `wasi:http`: which destinations it may reach,
 //! which secrets are put on which requests, which requests are authenticated
 //! as the host, and the record of all three.
@@ -28,18 +29,23 @@ use super::tools::{self, Tools};
 
 /// The record of what a run did at its boundary: one JSON object per line,
 /// appended. A line that cannot be written is dropped rather than failing
-/// the run it describes.
-pub(super) struct Audit(Mutex<File>);
+/// the run it describes. Each line is given the fields the request's
+/// `audit_fields` holds (the format's version, src/audit.almd).
+pub(super) struct Audit(Mutex<File>, serde_json::Map<String, Value>);
 
 impl Audit {
     /// Opens the file the request names, or `None` when it names none.
     pub(super) fn of(request: &Value) -> Result<Option<Arc<Audit>>, String> {
         let Some(path) = request["audit"].as_str().filter(|path| !path.is_empty()) else { return Ok(None) };
         let file = super::files::append(path, false).map_err(|error| format!("cannot open {path}: {error}"))?;
-        Ok(Some(Arc::new(Audit(Mutex::new(file)))))
+        let fields = request["audit_fields"].as_object().cloned().unwrap_or_default();
+        Ok(Some(Arc::new(Audit(Mutex::new(file), fields))))
     }
 
     pub(super) fn record(&self, mut record: Value) {
+        for (name, value) in &self.1 {
+            record[name] = value.clone();
+        }
         record["time"] = json!(now_utc());
         if let Ok(mut file) = self.0.lock() {
             let _ = writeln!(file, "{record}");
@@ -152,7 +158,8 @@ impl Secret {
 /// How is not known here. `scheme` and `params` are handed back, as they
 /// came, to nautra's answering copy, which knows the scheme; `body` is the
 /// one thing this side is told about it: whether each request's body is to
-/// be read whole and hashed.
+/// be read whole and hashed. `answering` is the executable the copy is
+/// started from, found in Almide when the run was prepared.
 #[derive(Clone)]
 struct AuthGrant {
     scheme: String,
@@ -160,16 +167,18 @@ struct AuthGrant {
     host: String,
     port: u16,
     body: bool,
+    answering: String,
 }
 
 impl AuthGrant {
-    fn of(entry: &Value) -> Option<AuthGrant> {
+    fn of(entry: &Value, answering: &str) -> Option<AuthGrant> {
         Some(AuthGrant {
             scheme: entry["scheme"].as_str()?.to_owned(),
             params: entry["params"].clone(),
             host: entry["host"].as_str()?.to_owned(),
             port: u16::try_from(entry["port"].as_u64()?).ok()?,
             body: entry["body"].as_bool().unwrap_or(false),
+            answering: answering.to_owned(),
         })
     }
 
@@ -216,7 +225,8 @@ async fn authenticate(request: http::Request<WasiBody>, grant: &AuthGrant) -> Re
         "headers": headers,
         "body_sha256": digest,
     });
-    let answer = tokio::task::spawn_blocking(move || auth::ask(&question)).await.map_err(|error| error.to_string())??;
+    let answering = grant.answering.clone();
+    let answer = tokio::task::spawn_blocking(move || auth::ask(&answering, &question)).await.map_err(|error| error.to_string())??;
     for name in &answer.remove {
         parts.headers.remove(name.as_str());
     }
@@ -278,7 +288,8 @@ impl Outbound {
         }
         // Naming a host to authenticate to is the same grant, for the same
         // reason.
-        let auths: Vec<AuthGrant> = request["auth"].as_array().into_iter().flatten().filter_map(AuthGrant::of).collect();
+        let answering = request["answering"].as_str().unwrap_or_default();
+        let auths: Vec<AuthGrant> = request["auth"].as_array().into_iter().flatten().filter_map(|entry| AuthGrant::of(entry, answering)).collect();
         rules.extend(auths.iter().map(|grant| (grant.host.clone(), Some(grant.port))));
         // Where those hosts may lead is held to the same ranges as any other
         // grant, whether or not `--allow-net` was given beside them.

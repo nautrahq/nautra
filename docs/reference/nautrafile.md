@@ -85,6 +85,23 @@ TZ = "UTC"
 These are in the image for anyone who pulls it to read. Do not put a key
 here.
 
+### `workdir`
+
+The directory the workload starts in when the `run` line has no `-w`, an
+absolute path in the workload. It opens nothing: the run still has to mount
+a directory it is under, and is refused if it does not. `-w` on the `run`
+line is used before it.
+
+```toml
+[run]
+workdir = "/workspace"
+```
+
+```bash
+nautra run -v ./ws:/workspace app:v1                # starts in /workspace
+nautra run -v ./ws:/workspace -w /workspace/sub app:v1
+```
+
 ## `[wants]`
 
 What the image's author says a run needs to be granted. It is a statement,

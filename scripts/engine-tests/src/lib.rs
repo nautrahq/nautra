@@ -2,8 +2,6 @@
 #![cfg(test)]
 #[path = "../../../native/engine/basic.rs"]
 mod basic;
-#[path = "../../../native/engine/window.rs"]
-mod window;
 #[path = "../../../native/engine/only.rs"]
 mod only;
 #[path = "../../../native/engine/pipes.rs"]

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Every call into the native engine (native/engine.rs). Policy is decided on
-// this side; the engine receives one finished request and applies it.
+// Every call into the native engine (native/engine.rs), and where a finished
+// request is applied. Policy is decided on this side. A run that ends is
+// applied in Almide, on Almide's wasm host (src/host.almd); the native
+// engine applies a run that serves on an address (ADR-0006, step 4) and a
+// Linux image's run (`kernel`), receiving the same finished request.
 
 import fs
 import json
 import process
 import secret
 import wasm
+import self.audit
 import self.authenticator
 import self.grants
+import self.host
 
 @extern(rs, "engine", "nt_run")
 fn nt_run(request_json: String) -> String
@@ -30,6 +35,9 @@ fn nt_seed(request: String) -> String
 
 @extern(rs, "engine", "nt_kernel")
 fn nt_kernel(dir: String) -> String
+
+@extern(rs, "engine", "nt_kernel_wide")
+fn nt_kernel_wide(dir: String) -> String
 
 @extern(rs, "engine", "nt_kernel_code")
 fn nt_kernel_code(out: String) -> String
@@ -62,7 +70,9 @@ effect fn write_private(path: String, text: String) -> Unit = {
 // The system and processor nautra was built for, such as `linux-x86_64`.
 fn machine() -> String = nt_machine("")
 
-effect fn kernel(dir: String) -> String = nt_kernel(dir)
+// The kernel as a file under dir: the one for a guest that may have more than
+// 2 GiB when wide.
+effect fn kernel(dir: String, wide: Bool) -> String = if wide then nt_kernel_wide(dir) else nt_kernel(dir)
 
 // Lets a file be started as a program, by the user alone.
 effect fn make_program(path: String) -> Unit = {
@@ -124,8 +134,20 @@ effect fn tree_apply(from: String, to: String, steps: List[List[Value]]) -> Unit
 type Surface = { kind: String, imports: List[String], exports: List[String], declarations: List[String?], size: Int }
 
 // How a run ended. `error` is empty when the guest chose its own exit;
-// `replayed` counts the exchanges that were answered from a record.
-type Outcome = { exit_code: Int, error: String, replayed: Int }
+// `replayed` counts the exchanges that were answered from a record; `used`
+// is what the guest used, when it started (audit.Usage).
+type Outcome = { exit_code: Int, error: String, replayed: Int, used: audit.Usage? }
+
+local fn usage_in(doc: Value) -> audit.Usage? = match value.get(doc, "usage") {
+  none => none,
+  some(u) => some(audit.Usage {
+    cpu_us: value.get_int(u, "cpu_us") ?? 0,
+    wall_us: value.get_int(u, "wall_us") ?? 0,
+    memory_peak_bytes: value.get_int(u, "memory_peak_bytes") ?? 0,
+    timeout_hit: value.get_bool(u, "timeout_hit") ?? false,
+    memory_limit_hit: value.get_bool(u, "memory_limit_hit") ?? false,
+  }),
+}
 
 effect fn inspect(path: String) -> Surface = {
   let b = fs.read_bytes(path) |> result.map_err((e) => "cannot read ${path}: ${e}")!
@@ -293,6 +315,7 @@ fn request(path: String, argv: List[String], env: List[(String, String)], g: gra
       ("max", value.int(rule.max)),
     ])))),
     ("audit", value.string(g.audit)),
+    ("audit_fields", value.object(audit.stamp())),
     ("path", value.string(path)),
     ("args", value.array(argv |> list.map(value.string))),
     ("env", value.array(env |> list.map(((name, v)) => value.array([value.string(name), value.string(v)])))),
@@ -303,6 +326,7 @@ fn request(path: String, argv: List[String], env: List[(String, String)], g: gra
     ("fuel", value.int(g.fuel)),
     ("stdin", value.bool(g.stdin)),
     ("listen", value.string(g.publish)),
+    ("workdir", value.string(g.workdir)),
   ])
 
 local effect fn with_pool_fit(req: Value) -> Value = {
@@ -317,11 +341,21 @@ local effect fn with_pool_fit(req: Value) -> Value = {
 // names an address to listen on is served there until interrupted.
 effect fn run(req: Value) -> Outcome = {
   let serving = (value.get_string(req, "listen") ?? "") != ""
+  guard serving or host.native_only(req) else {
+    // The directory compiled code is kept in is the user's alone (ADR-0009).
+    let kept = value.get_string(req, "compiled") ?? ""
+    if kept != "" and not fs.is_dir(kept) then {
+      let _ = make_private_dir(kept)
+    }
+    let r = host.run(req)!
+    Outcome { exit_code: r.exit_code, error: r.error, replayed: r.replayed, used: r.used }
+  }
   let doc = json.parse(if serving then nt_serve(json.stringify(with_pool_fit(req)!)) else nt_run(json.stringify(req)))!
   Outcome {
     exit_code: value.get_int(doc, "exit_code") ?? 125,
     error: value.get_string(doc, "error") ?? "",
     replayed: value.get_int(doc, "replayed") ?? 0,
+    used: usage_in(doc),
   }
 }
 

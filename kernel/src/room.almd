@@ -22,35 +22,105 @@ fn give_back(r: Room, from: Int, to: Int) -> Room = {
 
 fn claim(r: Room, from: Int, to: Int) -> Room = {
   let opened = if to > r.end then { end: to, gaps: if from > r.end then r.gaps + [(r.end, from)] else r.gaps } else r
-  { ...opened, gaps: opened.gaps |> list.flat_map(((lo, hi)) =>
-    if hi <= from or lo >= to then [(lo, hi)]
-    else (if lo < from then [(lo, from)] else []) + (if hi > to then [(to, hi)] else [])) }
+  { ...opened, gaps: without(opened.gaps, from, to) }
 }
 
 fn free(r: Room, from: Int, to: Int) -> Bool = from >= r.end or list.any(r.gaps, ((lo, hi)) => lo <= from and to <= hi)
 
-fn without(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] = all |> list.flat_map(((lo, hi)) =>
-  if hi <= from or lo >= to then [(lo, hi)]
-  else (if lo < from then [(lo, from)] else []) + (if hi > to then [(to, hi)] else []))
+// The ranges of all, which are in order and apart, with from up to to cut
+// out of them. Only the first and the last range it meets can leave a piece,
+// so the others are passed on as they are and none is made anew.
+fn without(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] =
+  if to <= from then all
+  else {
+    let met = all |> list.filter(((lo, hi)) => hi > from and lo < to)
+    match (list.first(met), list.last(met)) {
+      (some((first, _)), some((_, last))) =>
+        (all |> list.filter(((_, hi)) => hi <= from))
+          + (if first < from then [(first, from)] else [])
+          + (if last > to then [(to, last)] else [])
+          + (all |> list.filter(((lo, _)) => lo >= to)),
+      _ => all,
+    }
+  }
 
+// The ranges of all, which are in order and apart, with from up to to among
+// them, joined to those it meets or touches; they stay in order and apart.
 fn with(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] =
   if to <= from then all
   else {
     let near = all |> list.filter(((lo, hi)) => hi >= from and lo <= to)
     let (start, end) = near |> list.fold((from, to), ((x, y), (a, b)) => (int.min(x, a), int.max(y, b)))
-    (all |> list.filter(((lo, hi)) => hi < from or lo > to)) + [(start, end)] |> list.sort
+    (all |> list.filter(((_, hi)) => hi < from)) + [(start, end)] + (all |> list.filter(((lo, _)) => lo > to))
   }
 
-fn rest(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] =
-  list.fold(all, if to > from then [(from, to)] else [], (acc, (lo, hi)) => without(acc, lo, hi))
+// What of from up to to lies in no range of all, whose ranges are in order
+// and apart: each is looked at once.
+fn rest(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  var at = from
+  for (lo, hi) in all {
+    if hi > at and lo < to then {
+      if lo > at then out = out + [(at, lo)]
+      at = hi
+    }
+  }
+  if at < to then out = out + [(at, to)]
+  out
+}
+
+// How many bytes of from up to to lie in a range of a or of b; each list is
+// in order with its ranges apart, and the two are gone through together, once.
+fn covered(a: List[(Int, Int)], b: List[(Int, Int)], from: Int, to: Int) -> Int = {
+  var i = 0
+  var j = 0
+  var edge = from
+  var sum = 0
+  let end_a = list.len(a)
+  let end_b = list.len(b)
+  while i < end_a or j < end_b {
+    let (alo, ahi) = list.get(a, i) ?? (to, to)
+    let (blo, bhi) = list.get(b, j) ?? (to, to)
+    let from_a = j >= end_b or (i < end_a and alo <= blo)
+    let lo = if from_a then alo else blo
+    let hi = if from_a then ahi else bhi
+    if from_a then i = i + 1 else j = j + 1
+    let start = int.max(lo, edge)
+    let end = int.min(hi, to)
+    if end > start then {
+      sum = sum + end - start
+      edge = end
+    }
+  }
+  sum
+}
 
 test "ranges are joined, cut and left out" {
   let a = with(with([], 10, 20), 30, 40)
   assert_eq(a, [(10, 20), (30, 40)])
   assert_eq(with(a, 20, 30), [(10, 40)])
   assert_eq(without(a, 15, 35), [(10, 15), (35, 40)])
+  assert_eq(without(a, 12, 14), [(10, 12), (14, 20), (30, 40)])
+  assert_eq(without(a, 0, 50), [])
+  assert_eq(without(a, 20, 30), a)
+  assert_eq(without(a, 15, 15), a)
+  assert_eq(without([(10, 20), (30, 40), (50, 60)], 15, 55), [(10, 15), (55, 60)])
   assert_eq(rest(a, 0, 50), [(0, 10), (20, 30), (40, 50)])
   assert_eq(rest(a, 12, 18), [])
+  assert_eq(rest(a, 15, 35), [(20, 30)])
+  assert_eq(rest(a, 40, 40), [])
+  assert_eq(with(with(with([], 30, 40), 10, 20), 50, 60), [(10, 20), (30, 40), (50, 60)])
+}
+
+test "the bytes two lists of ranges cover are counted once" {
+  let a = [(10, 20), (30, 40)]
+  assert_eq(covered(a, [(15, 35)], 0, 50), 30)
+  assert_eq(covered(a, a, 0, 50), 20)
+  assert_eq(covered([], [(5, 100)], 10, 50), 40)
+  assert_eq(covered([(0, 5)], [(60, 70)], 10, 50), 0)
+  assert_eq(covered(a, [], 15, 32), 7)
+  assert_eq(covered([(10, 20), (20, 30)], [(25, 26)], 0, 50), 20)
+  assert_eq(covered([], [], 0, 50), 0)
 }
 
 fn take(r: Room, size: Int, limit: Int) -> Option[(Int, Room)] =

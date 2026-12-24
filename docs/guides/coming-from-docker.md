@@ -96,6 +96,7 @@ The line is Docker's. Each of Docker's options is one of three things here
 | `-p 8080:80`, `-p 0.0.0.0:8080:80` | a port of this machine, then the workload's own: see [Publishing a port](../manuals/services.md#publishing-a-port) |
 | `-i`, `-d`, `--rm`, `--name NAME` | a foreground run is named only with `--rm`: it leaves nothing behind for a name to find |
 | `-m 64m` | a ceiling on the workload's linear memory |
+| `-w /workspace` | the directory the workload starts in, which has to be under a mount: a workload sees nothing else. See [run](../reference/cli/run.md#description) for which programs read it |
 | `--pull always\|missing\|never`, `-q`, `--cidfile FILE` | |
 | `-it`, `-dit`, `-eNAME=VALUE`, `--rm=true` | one-letter options go together, and a switch may say true or false |
 
@@ -120,7 +121,7 @@ would not hold, so it is refused with the reason.**
 | `--privileged`, `--cap-add`, `--device`, `--gpus` | a workload has only what the run grants |
 | `--network host`, `bridge`, `--add-host`, `--dns` | name each destination with `--allow-net HOST:PORT`; `*` is the public internet |
 | `--cpus`, `--memory-swap`, `--ulimit` | `--fuel N` is a ceiling on instructions, `--timeout` a deadline, `-m` the memory ceiling |
-| `-w DIR`, `--entrypoint` | a workload sees its mounts where they are mounted, and an image is one binary |
+| `--entrypoint` | an image is one binary, which is its own entry point |
 | `--tmpfs`, `--mount type=volume`, `-v NAME:/data` | nautra keeps no volumes: a directory of this machine is mounted |
 | `--restart always` | not yet: `nautra restart RUN`, or the host's supervisor, see [Running an HTTP service](http-service.md) |
 | `-l`, `--health-cmd`, `--log-driver` | not yet |

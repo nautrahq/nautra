@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! Where a granted name leads, and the connection made to it.
 //!
 //! A destination granted by name is reached at whatever the name resolves

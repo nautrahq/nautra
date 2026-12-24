@@ -59,6 +59,7 @@ These keys are the same in `[agent]`, in a tool and in a check that names an
 | `fuel` | whole number above zero | `--fuel` |
 | `linux` | `true` or `false` | `--linux`: `image` is a [Linux image](../manuals/linux-images.md) |
 | `warm` | `true` or `false` | `--warm`, with `linux`: the program is [started beforehand](../manuals/linux-images.md#a-program-that-is-started-beforehand) |
+| `workdir` | string, such as `"/workspace"` | `-w`: the directory it starts in, under one of its `mounts` |
 
 An entry has only its own grants. A tool gets nothing of the agent's, and
 the agent nothing of a tool's.

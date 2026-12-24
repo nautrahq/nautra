@@ -262,8 +262,139 @@ def scalar_rest():
             yield (1 << 30) | (u << 29) | (0b11110 << 24) | (size << 22) | (0b10000 << 17) | (opcode << 12) | (2 << 10) | (n << 5) | d, f"smisc u{u} opcode{opcode} size{size}"
 
 
+def lanes_moved():
+    pick = random.Random(20261224)
+    gpr = [r for r in range(32) if r != 18]
+    for size in range(4):
+        for index in range(16 >> size):
+            imm5 = (index << (size + 1)) | (1 << size)
+            for _ in range(2):
+                yield 0x4E001C00 | (imm5 << 16) | (pick.choice(gpr) << 5) | pick.randrange(32), f"insert x size{size} lane{index}"
+                yield 0x5E000400 | (imm5 << 16) | (pick.randrange(32) << 5) | pick.randrange(32), f"take size{size} lane{index}"
+            for source in range(16 >> size):
+                yield 0x6E000400 | (imm5 << 16) | (source << size << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"insert lane size{size} lane{index} from{source}"
+            same = pick.randrange(32)
+            yield 0x6E000400 | (imm5 << 16) | (pick.randrange(16 >> size) << size << 11) | (same << 5) | same, f"insert lane size{size} lane{index} same"
+    for q in (0, 1):
+        for size in range(3):
+            for same in (False, True):
+                n = pick.randrange(32)
+                d = n if same else pick.randrange(32)
+                if size < 2 or q == 1:
+                    yield (q << 30) | 0x0E31B800 | (size << 22) | (n << 5) | d, f"add across size{size} q{q}"
+                yield (q << 30) | 0x0E212800 | (size << 22) | (n << 5) | d, f"narrow size{size} q{q}"
+                yield (q << 30) | 0x2E201C00 | (size + 1 << 22) | (pick.randrange(32) << 16) | (n << 5) | d, f"choose size{size + 1} q{q}"
+                yield (q << 30) | 0x2E201C00 | (size + 1 << 22) | (d << 16) | (n << 5) | d, f"choose size{size + 1} q{q} same"
+    for _ in range(6):
+        yield 0x5EF1B800 | (pick.randrange(32) << 5) | pick.randrange(32), "pair add"
+    for amount in (0, 1, 7, 8, 31, 32, 33, 63):
+        yield 0x5F400400 | (amount << 16) | (10 << 11) | (pick.randrange(32) << 5) | pick.randrange(32), f"left {amount}"
+        yield 0x7F400400 | (amount << 16) | (pick.randrange(32) << 5) | pick.randrange(32), f"right {64 - amount}"
+    for word in (0x5EF1BBFE, 0x7EE08BFF, 0x7EE08BDE, 0x2EA0BBFF, 0x2EA0BBFD, 0x6E202BFF, 0x4E181C1F, 0x4E181CBE, 0x4E181CBF, 0x4E0C1D3C, 0x4E0C1D5F, 0x4E0C1C3F,
+                 0x0E205BFF, 0x0E205BFE, 0x0E205BDF, 0x6E0307DF, 0x5E1807DD, 0x0EBEBFDF, 0x6EE347E3, 0x0F2157FE, 0x2F3F07FF, 0x2F3F07FE, 0x4E71BBFF, 0x0E31BBFF, 0x0E31BBDE, 0x6EBD1FDF, 0x0EA12821):
+        yield word, "in Ruby on Rails"
+
+
+def later():
+    pick = random.Random(20261224)
+    gpr = [r for r in range(32) if r != 18]
+    def word(base, *free, whole=False):
+        w = base
+        for low, bits in free:
+            w |= pick.randrange(1 << bits) << low
+        d, n, m = (pick.choice(gpr) if whole else pick.randrange(32) for _ in range(3))
+        return w | (n << 5) | d, m << 16
+    def some(name, base, *free, m=True, whole=False, times=4):
+        for _ in range(times):
+            w, second = word(base, *free, whole=whole)
+            yield w | (second if m else 0), f"later {name}"
+    for size, x in ((0, 0), (1, 0), (2, 0), (3, 1)):
+        for c in (0, 1):
+            yield from some("crc32", 0x1AC04000 | (x << 31) | (size << 10) | (c << 12), whole=True)
+    for name, base in (("sha1c", 0x5E000000), ("sha1p", 0x5E001000), ("sha1m", 0x5E002000), ("sha1su0", 0x5E003000), ("sha512h", 0xCE608000), ("sha512h2", 0xCE608400), ("sha512su1", 0xCE608800), ("rax1", 0xCE608C00)):
+        yield from some(name, base)
+    for name, base in (("sha1h", 0x5E280800), ("sha1su1", 0x5E281800), ("sha512su0", 0xCEC08000), ("fjcvtzs", 0x1E7E0000), ("bfcvt", 0x1E634000), ("bfcvtn", 0x0EA16800), ("bfcvtn2", 0x4EA16800)):
+        yield from some(name, base, m=False, whole=name == "fjcvtzs", times=8)
+    yield from some("xar", 0xCE800000, (10, 6))
+    yield from some("eor3", 0xCE000000, (10, 5))
+    yield from some("bcax", 0xCE200000, (10, 5))
+    for size in (1, 2):
+        for minus in (0, 1):
+            yield from some("sqrdmlah", 0x2E008400 | (size << 22) | (minus << 11), (30, 1))
+            yield from some("sqrdmlah alone", 0x7E008400 | (size << 22) | (minus << 11))
+    for name, base in (("sdot", 0x0E809400), ("udot", 0x2E809400), ("usdot", 0x0E809C00), ("bfdot", 0x2E40FC00), ("bfmlal", 0x2EC0FC00)):
+        yield from some(name, base, (30, 1), times=8)
+    for name, base in (("usdot lane", 0x0F80F000), ("sudot lane", 0x0F00F000), ("bfdot lane", 0x0F40F000), ("bfmlal lane", 0x0FC0F000)):
+        yield from some(name, base, (30, 1), (21, 1), (11, 1), times=8)
+    for name, base in (("smmla", 0x4E80A400), ("ummla", 0x6E80A400), ("usmmla", 0x4E80AC00), ("bfmmla", 0x6E40EC00)):
+        yield from some(name, base, times=8)
+    for name, base in (("fmlal", 0x0E20EC00), ("fmlsl", 0x0EA0EC00), ("fmlal2", 0x2E20CC00), ("fmlsl2", 0x2EA0CC00)):
+        yield from some(name, base, (30, 1))
+    for name, base in (("fmlal lane", 0x0F800000), ("fmlsl lane", 0x0F804000), ("fmlal2 lane", 0x2F808000), ("fmlsl2 lane", 0x2F80C000)):
+        yield from some(name, base, (30, 1), (20, 2), (11, 1))
+    for q, size in ((0, 1), (1, 1), (0, 2), (1, 2), (1, 3)):
+        yield from some("fcadd", 0x2E00E400 | (q << 30) | (size << 22), (12, 1), times=8)
+        yield from some("fcmla", 0x2E00C400 | (q << 30) | (size << 22), (11, 2), times=12)
+    yield from some("fcmla lane", 0x2F401000, (13, 2), (21, 1), times=12)
+    yield from some("fcmla lane", 0x6F401000, (13, 2), (21, 1), (11, 1), times=12)
+    yield from some("fcmla lane", 0x6F801000, (13, 2), (11, 1), times=12)
+    for t in (0, 1):
+        yield from some("frint32 frint64", 0x1E284000 | (t << 22), (15, 2), m=False, times=16)
+        for q in (0, 1):
+            if q or not t:
+                yield from some("frint32 frint64 lanes", 0x0E21E800 | (q << 30) | (t << 22), (29, 1), (12, 1), m=False, times=16)
+    yield from ((0x3A00080D | (pick.choice(gpr) << 5), "later setf8") for _ in range(4))
+    yield from ((0x3A00480D | (pick.choice(gpr) << 5), "later setf16") for _ in range(4))
+    yield from ((0xBA000400 | (pick.randrange(64) << 15) | (pick.choice(gpr) << 5) | pick.randrange(16), "later rmif") for _ in range(16))
+    yield from ((word, "later flags") for word in (0xD500401F, 0xD500403F, 0xD500405F))
+    # Halves: the scalar instructions, the lanes, the elements, the fixed places.
+    for opcode in (0, 1, 2, 3, 8, 9, 10, 11, 12, 14, 15):
+        yield from some("half one", 0x1EE04000 | (opcode << 15), m=False)
+    for opcode in range(9):
+        yield from some("half two", 0x1EE00800 | (opcode << 12))
+    for opcode in range(4):
+        yield from some("half fused", 0x1FC00000 | ((opcode >> 1) << 21) | ((opcode & 1) << 15), (10, 5), times=12)
+    yield from some("half fcsel", 0x1EE00C00, (12, 4), times=12)
+    yield from ((0x1EE02000 | (pick.randrange(32) << 16) | (pick.randrange(32) << 5) | (pick.randrange(4) << 3), "later half fcmp") for _ in range(16))
+    yield from ((0x1EE00400 | (pick.randrange(32) << 16) | (pick.randrange(16) << 12) | (pick.randrange(32) << 5) | pick.randrange(32), "later half fccmp") for _ in range(16))
+    yield from ((0x1EE01000 | (pick.randrange(256) << 13) | pick.randrange(32), "later half fmov") for _ in range(8))
+    yield from ((0x0F00FC00 | (pick.randrange(2) << 30) | (pick.randrange(8) << 16) | (pick.randrange(32) << 5) | pick.randrange(32), "later halves fmov") for _ in range(8))
+    for sf in (0, 1):
+        for rmode, opcode in [(0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7)] + [(r, o) for r in range(4) for o in (0, 1)]:
+            yield from some("half convert", 0x1EE00000 | (sf << 31) | (rmode << 19) | (opcode << 16), m=False, whole=True)
+        for rmode, opcode in ((3, 0), (3, 1), (0, 2), (0, 3)):
+            for scale in (0, 1, 31, 32, 47, 63) if sf else (32, 47, 63):
+                yield from some("half fixed", 0x1EC00000 | (sf << 31) | (rmode << 19) | (opcode << 16) | (scale << 10), m=False, whole=True)
+    lanes = {(0, 0): (0, 1, 2, 3, 4, 6, 7), (0, 1): (0, 1, 2, 6, 7), (1, 0): (0, 2, 3, 4, 5, 6, 7), (1, 1): (0, 2, 4, 5, 6)}
+    alone = {(0, 0): (3, 4, 7), (0, 1): (7,), (1, 0): (4, 5), (1, 1): (2, 4, 5)}
+    for (u, a), opcodes in lanes.items():
+        for opcode in opcodes:
+            yield from some("halves same", 0x0E400400 | (u << 29) | (a << 23) | (opcode << 11), (30, 1))
+            if opcode in alone[(u, a)]:
+                yield from some("half same", 0x5E400400 | (u << 29) | (a << 23) | (opcode << 11))
+    misc = [(u, 1, o) for u, o in ((0, 12), (0, 13), (0, 14), (0, 15), (1, 12), (1, 13), (1, 15), (0, 24), (0, 25), (1, 25), (0, 26), (0, 27), (1, 26), (1, 27), (0, 29), (1, 29), (1, 31))]
+    misc += [(u, 0, o) for u in (0, 1) for o in (24, 25, 26, 27, 28, 29)]
+    for u, a, opcode in misc:
+        yield from some("halves misc", 0x0E780800 | (u << 29) | (a << 23) | (opcode << 12), (30, 1), m=False)
+        if opcode not in (15, 24, 25, 31):
+            yield from some("half misc", 0x5E780800 | (u << 29) | (a << 23) | (opcode << 12), m=False)
+    yield from some("half frecpx", 0x5EF9F800, m=False)
+    for a in (0, 1):
+        for opcode in (12, 15):
+            yield from some("halves across", 0x0E300800 | (a << 23) | (opcode << 12), (30, 1), m=False, times=8)
+        for opcode in (12, 13, 15) if a == 0 else (12, 15):
+            yield from some("half pair", 0x5E300800 | (a << 23) | (opcode << 12), m=False)
+    for u, opcode in ((0, 1), (0, 5), (0, 9), (1, 9)):
+        yield from some("halves lane", 0x0F000000 | (u << 29) | (opcode << 12), (30, 1), (20, 2), (11, 1), times=8)
+        yield from some("half lane", 0x5F000000 | (u << 29) | (opcode << 12), (20, 2), (11, 1))
+    for u in (0, 1):
+        for opcode in (28, 31):
+            yield from some("halves places", 0x0F100400 | (u << 29) | (opcode << 11), (30, 1), (16, 4), m=False, times=8)
+            yield from some("half places", 0x5F100400 | (u << 29) | (opcode << 11), (16, 4), m=False)
+
+
 generated = set()
-for word, text in list(vector_floating()) + list(scalar_rest()) + list(scalar_floating()) + list(halves()):
+for word, text in list(vector_floating()) + list(scalar_rest()) + list(scalar_floating()) + list(halves()) + list(lanes_moved()) + list(later()):
     generated.add(word)
     words.setdefault(word, text)
 for word, text in list(three_different()) + list(three_same()) + list(shift_immediate()) + list(by_element()) + list(two_register_misc()) + list(across_lanes()):
@@ -286,6 +417,15 @@ def value(kind):
 doubles = [0, 1 << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 0xFFF8000000000123, 0x7FF0000000000001, 0xFFF4000000000000, 1, 0x000FFFFFFFFFFFFF, 0x8010000000000000, 0x7FEFFFFFFFFFFFFF, 0x4008000000000000]
 singles = [0, 1 << 31, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00123, 0x7F800001, 0xFFA00000, 1, 0x007FFFFF, 0x80800000, 0x7F7FFFFF, 0x40400000]
 
+halves_seen = [0, 0x8000, 0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E01, 0x7C01, 0xFD23, 1, 0x3FF, 0x83FF, 0x400, 0x7BFF, 0x3800, 0x7F80, 0x7FC1, 0x3F80]
+
+def half_value():
+    if rng.random() < 0.4:
+        return sum(rng.choice(halves_seen) << s for s in range(0, 64, 16))
+    if rng.random() < 0.6:
+        return sum(((rng.getrandbits(1) << 15) | (rng.randrange(8, 23) << 10) | rng.getrandbits(10)) << s for s in range(0, 64, 16))
+    return floating_value()
+
 def floating_value():
     r = rng.random()
     if r < 0.25:
@@ -303,7 +443,7 @@ for word in sorted(words):
     rng.seed(word * 2654435761 + 20261212)
     fused = words[word].split()[0] in ("fmadd", "fmsub", "fnmadd", "fnmsub")
     for turn in range(200 if fused else 40 if word in generated else 3):
-        state = [value("x") for _ in range(31)] + [rng.getrandbits(4)] + [floating_value() if fused and turn % 2 or word in generated else value("v") for _ in range(64)]
+        state = [value("x") for _ in range(31)] + [rng.getrandbits(4)] + [half_value() if words[word].startswith("later") else floating_value() if fused and turn % 2 or word in generated else value("v") for _ in range(64)]
         lines.append(" ".join(str(n - (1 << 64) if n >= (1 << 63) else n) for n in [word] + state))
 text = "\n".join(lines) + "\n"
 if only_lines:
@@ -319,8 +459,12 @@ def norm(line):
     return [str(int(n) % (1 << 64)) for n in p]
 
 bad = collections.OrderedDict()
+lacking = set()
 names = ["x%d" % k for k in range(31)] + ["nzcv"] + ["v%d.%s" % (k // 2, "lo" if k % 2 == 0 else "hi") for k in range(64)]
 for given, a, b in zip(lines, hw, mine):
+    if a.endswith("illegal"):
+        lacking.add(words[int(given.split()[0])])
+        continue
     a, b = norm(a), norm(b)
     if a == b:
         continue
@@ -346,6 +490,8 @@ by_name = collections.Counter(text.split()[0] for text, _ in bad.values())
 for word, (asm, diff) in list(bad.items())[:80]:
     print(f"{word:08x} {asm:40} {diff}")
 print(f"{len(words) - len(bad)} of {len(words)} instruction words agree with the processor, or are known")
+if lacking:
+    print("not compared, this processor has no:", ", ".join(sorted(lacking)))
 print("disagreeing by name:", ", ".join(f"{n} {c}" for n, c in by_name.most_common(40)))
 print(f"{len([w for w in known if w in words])} known differences, listed in known.txt")
 sys.exit(1 if bad or stale else 0)

@@ -168,6 +168,6 @@ test "conditions" {
   assert_eq(holds(0, 14), true)
 }
 
-fn byte(b: Bytes, pos: Int) -> Int =
-  if pos >= 0 and pos + 2 <= bytes.len(b) then int.band(bytes.get_u16_le(b, pos) ?? 0, 255)
-  else bytes.get_u8(b, pos) ?? 0
+fn byte(b: Span, pos: Int) -> Int =
+  if pos >= 0 and pos + 2 <= bytes.len(b) then int.band(bytes.try_get_int(b, pos, U16Le) ?? 0, 255)
+  else bytes.try_get_int(b, pos, U8) ?? 0

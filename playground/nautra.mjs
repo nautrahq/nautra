@@ -3,6 +3,8 @@ import { run as sealed } from "./sealed.mjs";
 const SUCCESS = 0, BADF = 8, NOENT = 44, INVAL = 28, NOTDIR = 54, ROFS = 69;
 const PAYLOAD = 12;
 const AT_PC = 256, AT_STOP = 280, AT_CACHE = 400, CACHE_SLOTS = 65536;
+// The guest registers a translated region takes and passes on as arguments (kernel/src/translate.almd).
+const CARRIED = [0, 1, 2, 3, 19, 20, 21, 31];
 const enc = new TextEncoder();
 
 class Exit extends Error {
@@ -76,11 +78,14 @@ function pipe() {
 const agent = globalThis.navigator?.userAgent ?? "";
 const tailCalls = !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent));
 
-// The loop, in Wasm: going back to JavaScript after every region is several times slower.
-//   none(pc) = -1                    what a region is given for find
+// The loop, in Wasm: going back to JavaScript after every region is several times slower, and a
+// carried register is an f64 that a JavaScript engine may change when its bits are a NaN's.
+//   none(pc) = -1                    what a region is given for find where it may not go on
 //   go(mem, size, regs, budget, done, cache, slot):
 //     loop
-//       total = code[slot](mem, size, regs, budget, done)
+//       twice what was left, one more when the kernel goes on, and the carried registers =
+//         code[slot](mem, size, budget - done, regs.pc, 0, the carried registers)
+//       total = budget - what was left
 //       if total <= done, return done;  done = total
 //       if done >= budget or regs.stop, return done
 //       slot = the cache's answer for regs.pc, or find(regs.pc);  if slot < 0, return done
@@ -88,13 +93,14 @@ const uleb = (n) => (n < 128 ? [n] : [(n & 127) | 128, ...uleb(n >> 7)]);
 const section = (id, body) => [id, ...uleb(body.length), ...body];
 const named = (s) => [s.length, ...enc.encode(s)];
 const func = (locals, body) => [...uleb(locals.length + body.length + 1), ...locals, ...body, 0x0b];
-const I32 = 0x7f, I64 = 0x7e;
+const I32 = 0x7f, I64 = 0x7e, F64 = 0x7c;
+const EIGHT = CARRIED.map(() => F64);
 const get = (n) => [0x20, n], set = (n) => [0x21, n], tee = (n) => [0x22, n];
 const load = (offset) => [0x29, 3, ...uleb(offset)];
 const leave = [0x04, 0x40, ...get(4), 0x0f, 0x0b]; // if: return done
 const LOOP = new Uint8Array([
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-  ...section(1, [3, 0x60, 5, I32, I64, I32, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
+  ...section(1, [3, 0x60, 13, I32, I64, I64, I64, I64, ...EIGHT, 9, I64, ...EIGHT, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
   ...section(2, [3, ...named("env"), ...named("memory"), 2, 0, 0, ...named("env"), ...named("code"), 1, 0x70, 0, 0, ...named("env"), ...named("find"), 0, 1]),
   ...section(3, [2, 1, 2]),
   ...section(7, [2, ...named("none"), 0, 1, ...named("go"), 0, 2]),
@@ -102,7 +108,10 @@ const LOOP = new Uint8Array([
     ...func([0], [0x41, 0x7f]),
     ...func([3, 1, I64, 1, I64, 1, I32], [
       0x03, 0x40,
-      ...get(0), ...get(1), ...get(2), ...get(3), ...get(4), ...get(6), 0x11, 0, 0, ...set(7),
+      ...get(2), ...load(AT_PC), ...set(8),
+      ...get(3),
+      ...get(0), ...get(1), ...get(3), ...get(4), 0x7d, ...get(8), 0x42, 0, ...CARRIED.flatMap((n) => [...get(2), 0x2b, 3, ...uleb(n * 8)]), ...get(6), 0x11, 0, 0,
+      ...CARRIED.map(() => 0x1a), 0x42, 1, 0x87, 0x7d, ...set(7),
       ...get(7), ...get(4), 0x57, ...leave,
       ...get(7), ...set(4),
       ...get(4), ...get(3), 0x59, ...leave,
@@ -128,6 +137,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
   const conns = new Map();
   let nextConn = 1;
   let memory = null;
+  let framesAt = 0;
   const u8 = () => new Uint8Array(memory.buffer);
   const dv = () => new DataView(memory.buffer);
   const unsigned = (f) => (...given) => f(...given.map((x) => (typeof x === "number" ? x >>> 0 : x)));
@@ -248,7 +258,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
   };
 
   let translating = translate;
-  let between = null; // the loop's none and go, where regions do not chain
+  let between = null; // the loop's none and go
   const jit = {
     pages: new Set(),
     table: new WebAssembly.Table({ element: "anyfunc", initial: 0 }),
@@ -289,7 +299,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       let count = 0;
       for (let k = 1; k < pairs.length; k += 2) count = Math.max(count, Number(pairs[k]) + 1);
       try {
-        const { instance } = await WebAssembly.instantiate(wasm, { env: { memory, code: jit.table, find: between ? between.none : jit.find, crypto: unsigned((op, rb, d, n, m) => sealed(op, u8().subarray(rb + 512, rb + 1024), d, n, m)) } });
+        const { instance } = await WebAssembly.instantiate(wasm, { env: { memory, code: jit.table, find: chain ? jit.find : between.none, crypto: unsigned((op, rb, d, n, m) => sealed(op, u8().subarray(rb + 512, rb + 1024), d, n, m)) } });
         const first = jit.table.grow(count);
         for (let k = 0; k < count; k++) {
           const run = instance.exports[String(k)];
@@ -328,14 +338,17 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       const g = block(mem);
       const r = block(regs);
       if (r.len < 1024) return 0n;
-      dv().setUint32(r.base + AT_CACHE, between ? 0 : jit.cache, true);
+      // Where the frames start: what a region adds to a place among them.
+      const frames = BigInt(framesAt ? block(framesAt).base : 0);
+      dv().setUint32(r.base + AT_CACHE, chain ? jit.cache : 0, true);
       let done = 0n;
       while (done < budget) {
         if (dv().getBigInt64(r.base + AT_STOP, true) !== 0n) break;
-        const slot = jit.entries.get(`${space}:${dv().getBigInt64(r.base + AT_PC, true)}`);
+        const pc = dv().getBigInt64(r.base + AT_PC, true);
+        const slot = jit.entries.get(`${space}:${pc}`);
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
-        const total = between ? between.go(g.base, BigInt(g.len), r.base, budget, done, jit.cache, slot) : run(g.base, BigInt(g.len), r.base, budget, done);
+        const total = between.go(g.base, frames, r.base, budget, done, jit.cache, slot);
         if (total <= done) break;
         done = total;
       }
@@ -372,6 +385,12 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       jit.wipe();
       return 0n;
     },
+    // The kernel says where its block of frames is, each time it is made or grows.
+    placed: (frames) => {
+      framesAt = frames;
+      return 1n;
+    },
+    vacate_frames: (m, from, to) => nautra_kernel.vacate(m, from, to),
     vacate: (m, from, to) => {
       const { base, len } = block(m);
       if (from < 0n || to > BigInt(len) || from > to) return 0n;
@@ -450,7 +469,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
 
   const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: all(wasi), nautra_kernel: all(nautra_kernel) });
   memory = instance.exports.memory;
-  if (!chain) between = (await WebAssembly.instantiate(LOOP, { env: { memory, code: jit.table, find: jit.find } })).instance.exports;
+  between = (await WebAssembly.instantiate(LOOP, { env: { memory, code: jit.table, find: jit.find } })).instance.exports;
   let line = "";
   let ended = false;
   const done = WebAssembly.promising(instance.exports._start)()

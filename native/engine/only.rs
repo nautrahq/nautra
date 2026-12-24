@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 6b of ADR-0006.
 //! What a run's requests to a host may be (`--only`, ADR-0011): the methods,
 //! the path and how many. A host with such a rule gets no other HTTP request.
 //!

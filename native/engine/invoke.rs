@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: A — wasmtime/WASI host plumbing. Judgment still here: a tool's run, the finish checks, refusal wording (step 4).
 //! `[invoke]`: the same run for every request, so what does not change from
 //! one request to the next is done once, when the service starts. The guest,
 //! a core module (WASI 0.1) or a command component (WASI 0.2 or 0.3), is

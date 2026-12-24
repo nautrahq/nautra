@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/nautrahq/nautra/main/schemas/audit.v1.json",
+  "title": "One line of a nautra audit record, version 1",
+  "description": "nautra run --audit FILE appends one JSON object per line to FILE. Every line carries v, the version of this format. Within a version fields and kinds are only added: a reader ignores a field or a kind it does not know. A field taken away, or given another meaning, is a new version and a new schema file. See docs/reference/audit-record.md.",
+  "type": "object",
+  "required": ["v", "kind", "time"],
+  "properties": {
+    "v": {
+      "description": "The version of the audit format this line is written in.",
+      "const": 1
+    },
+    "kind": {
+      "description": "What the line is about. A reader skips a kind it does not know.",
+      "type": "string"
+    },
+    "time": {
+      "description": "When, in UTC.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "decision": {
+      "description": "allow or deny; for a declaration, match, differs or unused. A refusal is decision deny, whatever its kind.",
+      "type": "string"
+    }
+  },
+  "allOf": [
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "socket" } } }, "then": { "$ref": "#/$defs/socket" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "lookup" } } }, "then": { "$ref": "#/$defs/lookup" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "http" } } }, "then": { "$ref": "#/$defs/http" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "tool" } } }, "then": { "$ref": "#/$defs/tool" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "declaration" } } }, "then": { "$ref": "#/$defs/declaration" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "run" } } }, "then": { "$ref": "#/$defs/run" } },
+    { "if": { "required": ["kind"], "properties": { "kind": { "const": "workdir" } } }, "then": { "$ref": "#/$defs/workdir" } }
+  ],
+  "$defs": {
+    "allowOrDeny": { "enum": ["allow", "deny"] },
+    "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+    "socket": {
+      "description": "A socket operation the workload attempted, and how it was decided.",
+      "type": "object",
+      "required": ["decision", "use", "port"],
+      "anyOf": [{ "required": ["address"] }, { "required": ["name"] }],
+      "properties": {
+        "decision": { "$ref": "#/$defs/allowOrDeny" },
+        "use": {
+          "description": "TcpConnect, UdpSend, UdpReceive, TcpBind, UdpBind, TcpListen, TcpAccept, UdpConnect.",
+          "type": "string"
+        },
+        "address": { "description": "The address; for TcpAccept, where the connection came from.", "type": "string" },
+        "name": { "description": "In place of address: a name a --linux program connected to, refused before a connection was made.", "type": "string", "maxLength": 255 },
+        "port": { "$ref": "#/$defs/port" },
+        "reason": { "description": "On a refusal a grant written out would turn around, or under --linux, why it was refused.", "type": "string" }
+      }
+    },
+    "lookup": {
+      "description": "A name the workload asked to have looked up, or an address a granted name resolved to that was left out.",
+      "type": "object",
+      "required": ["decision", "name"],
+      "properties": {
+        "decision": { "$ref": "#/$defs/allowOrDeny" },
+        "name": { "type": "string", "maxLength": 255 },
+        "address": { "description": "On a line about one address that was left out.", "type": "string" },
+        "reason": { "type": "string" }
+      }
+    },
+    "http": {
+      "description": "One outbound HTTP request. Never a header value, a query string or a body.",
+      "type": "object",
+      "required": ["decision", "method", "scheme", "host", "port", "path", "secrets"],
+      "properties": {
+        "decision": { "$ref": "#/$defs/allowOrDeny" },
+        "method": { "type": "string" },
+        "scheme": { "enum": ["http", "https"] },
+        "host": { "type": "string" },
+        "port": { "$ref": "#/$defs/port" },
+        "path": { "description": "The path, without the query string.", "type": "string" },
+        "secrets": { "description": "The names of the secrets the request carried.", "type": "array", "items": { "type": "string" } },
+        "auth": { "description": "The --auth scheme the request was authenticated with.", "type": "string" },
+        "addresses": { "description": "What the host resolved to and was admitted; on a refusal, what was left out.", "type": "array", "items": { "type": "string" } },
+        "address": { "description": "The address connected to.", "type": "string" },
+        "status": { "description": "The response's status, when one came.", "type": "integer" },
+        "reason": { "description": "On a refusal, why.", "type": "string" },
+        "error": { "description": "The request was admitted and failed.", "type": "string" }
+      }
+    },
+    "tool": {
+      "description": "One call to a tool, or one finish check.",
+      "type": "object",
+      "required": ["decision", "name"],
+      "properties": {
+        "decision": { "$ref": "#/$defs/allowOrDeny" },
+        "name": { "type": "string" },
+        "exit_code": { "description": "How the tool's or the check's run ended, when it was run.", "type": "integer" },
+        "reason": { "description": "On a refusal, why.", "type": "string" },
+        "check": { "description": "finish, on the line of a finish check.", "type": "string" }
+      }
+    },
+    "declaration": {
+      "description": "How a run's grants compare with the permissions its image declares.",
+      "type": "object",
+      "required": ["decision", "image", "trusted"],
+      "properties": {
+        "decision": { "enum": ["match", "differs", "unused"] },
+        "image": { "type": "string" },
+        "trusted": { "type": "boolean" },
+        "almide": { "type": "string" },
+        "manifest": { "type": "string" },
+        "wider": { "type": "array", "items": { "type": "string" } },
+        "ungranted": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string" }
+      }
+    },
+    "run": {
+      "description": "One run of a guest by nautra run, written when it ends: how it ended and, when the guest started, what it used.",
+      "type": "object",
+      "required": ["decision", "image", "exit_code"],
+      "dependentRequired": {
+        "cpu_us": ["wall_us", "memory_peak_bytes", "timeout_hit", "memory_limit_hit"]
+      },
+      "properties": {
+        "decision": { "description": "allow when the guest started, deny when the engine refused to start it.", "$ref": "#/$defs/allowOrDeny" },
+        "image": { "description": "The image or file, as the run line names it.", "type": "string" },
+        "exit_code": { "description": "The exit code nautra run ends with: the guest's own, or 124 (deadline), 125 (refused), 134 (trapped), 137 (fuel).", "type": "integer" },
+        "error": { "description": "Why the run ended, when the guest did not choose it.", "type": "string" },
+        "cpu_us": { "description": "CPU time of the thread that ran the guest, in microseconds, from instantiation to the end: the guest's code and the host functions it called on that thread. Not compiling it, and not work done for it on other threads.", "type": "integer", "minimum": 0 },
+        "wall_us": { "description": "Microseconds from when the engine took the run, before compiling or loading the guest, to its end: what --timeout counts.", "type": "integer", "minimum": 0 },
+        "memory_peak_bytes": { "description": "The most linear memory the guest's memories held at once, in bytes. Not tables, stacks or nautra's own memory.", "type": "integer", "minimum": 0 },
+        "timeout_hit": { "description": "--timeout stopped the run.", "type": "boolean" },
+        "memory_limit_hit": { "description": "-m refused a memory the size the guest asked for. The guest may have gone on without it.", "type": "boolean" }
+      }
+    },
+    "workdir": {
+      "description": "A working directory refused (-w, or the image's): it is not under a mount, not a directory, or leads out of its mount. The run does not start.",
+      "type": "object",
+      "required": ["decision", "path", "reason"],
+      "properties": {
+        "decision": { "const": "deny" },
+        "path": { "description": "The working directory, as it was asked for.", "type": "string" },
+        "reason": { "description": "Why, and what to write instead.", "type": "string" }
+      }
+    }
+  }
+}

@@ -36,7 +36,6 @@ let DECIDED = ["--network", "--net", "--platform", "--runtime", "--security-opt"
 // will type. A refusal that only said "unknown" would leave them to guess
 // whether it was misspelled.
 let REFUSED = [
-  (["-w", "--workdir"], "a workload has no directory of its own to start in; it sees the directories it is given with -v, where they are mounted"),
   (["--entrypoint"], "an image is one Wasm binary, which is its own entry point; its arguments go after the image"),
   (["--privileged", "--cap-add", "--device", "--device-cgroup-rule", "--gpus"], "a workload has only what the run grants, and there is nothing of the machine to add to it"),
   (

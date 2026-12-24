@@ -72,6 +72,8 @@ jobs:
         run: |
           node scripts/playground_starts.mjs site/dist/playground
           node scripts/playground_starts.mjs site/dist/playground unchained
+          node scripts/playground_starts.mjs site/dist/playground ruby
+          node scripts/playground_starts.mjs site/dist/playground unchained ruby
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:

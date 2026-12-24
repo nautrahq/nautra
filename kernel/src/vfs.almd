@@ -1,3 +1,4 @@
+import self.aside
 import self.bits
 import self.mirror
 import self.nodes
@@ -60,6 +61,12 @@ fn up(dir: Int) -> Int = {
   if procfs.is(d) then procfs.parent(d) else nodes.get(d).up
 }
 
+// Where the caller's paths begin: the root, or where chroot put it.
+fn home() -> Int = if not aside.any_root() then nodes.root() else {
+  let own = aside.first(aside.rooted(), state.pid())
+  if own == 0 then nodes.root() else own
+}
+
 fn is_dir(ino: Int) -> Bool = node(ino).kind == nodes.directory()
 
 fn in_group(p: state.Proc, gid: Int) -> Bool = p.egid == gid or list.contains(p.groups, gid)
@@ -95,7 +102,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
     else if not may(n, 1) then wrong = 13
     else if string.len(name) > 255 then wrong = 36
     else if name == ".." then {
-      cur = up(cur)
+      cur = if cur == home() then cur else up(cur)
       ahead = rest
     } else {
       let next = child(cur, name)
@@ -110,7 +117,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
         else {
           let link = node(next).link
           left = left - 1
-          if string.starts_with(link, "/") then cur = nodes.root()
+          if string.starts_with(link, "/") then cur = home()
           ahead = parts_of(link) + rest
         }
       } else {
@@ -125,7 +132,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
 fn resolve(base: Int, path: String, follow: Bool) -> Result[Int, Int] =
   if path == "" then err(2)
   else if string.len(path) >= 4096 then err(36)
-  else match walk(if string.starts_with(path, "/") then nodes.root() else base, parts_of(path), follow or string.ends_with(path, "/"), 0) {
+  else match walk(if string.starts_with(path, "/") then home() else base, parts_of(path), follow or string.ends_with(path, "/"), 0) {
     err(e) => err(e),
     ok(ino) => if string.ends_with(path, "/") and not is_dir(ino) then err(20) else ok(real(ino)),
   }
@@ -134,7 +141,7 @@ fn place(base: Int, path: String) -> Result[Place, Int] =
   if path == "" then err(2)
   else {
     let words = string.split(path, "/") |> list.filter((p) => p != "")
-    let from = if string.starts_with(path, "/") then nodes.root() else base
+    let from = if string.starts_with(path, "/") then home() else base
     let name = list.last(words) ?? "."
     if name == "." or name == ".." then match resolve(base, path, true) {
       err(e) => err(e),
@@ -147,6 +154,66 @@ fn place(base: Int, path: String) -> Result[Place, Int] =
     }
   }
 
+// The place a path names for openat2, which may ask that the walk cross no mount
+// (1), follow no magic link (2) or no link at all (4), and stay beneath where it
+// begins (8) or take that for the root (16).
+fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, Int] = {
+  let asks = (bit: Int) => int.band(how, bit) != 0
+  let inside = asks(24)
+  let slash = string.ends_with(path, "/")
+  var cur = if string.starts_with(path, "/") and not asks(16) then home() else base
+  var ahead = parts_of(path)
+  var last: Place = { dir: up(cur), name: "", ino: cur, slash: true }
+  var left = 40
+  var wrong = if path == "" then 2 else if string.starts_with(path, "/") and asks(8) then 18 else 0
+  while wrong == 0 and ahead != [] {
+    let name = list.get(ahead, 0) ?? ""
+    let rest = list.drop(ahead, 1)
+    let n = node(cur)
+    if n.kind != nodes.directory() then wrong = 20
+    else if not may(n, 1) then wrong = 13
+    else if string.len(name) > 255 then wrong = 36
+    else if name == ".." then {
+      if inside and cur == base then wrong = if asks(8) then 18 else 0
+      else if cur != home() then cur = up(cur)
+      ahead = rest
+      last = { dir: up(cur), name: "", ino: cur, slash: true }
+    } else {
+      let next = child(cur, name)
+      if next == 0 and rest != [] then wrong = 2
+      else if next != 0 and asks(1) and (procfs.is(next) != procfs.is(cur) or next == PROC or list.any(MOUNTS, (x) => x.ino == next)) then wrong = 18
+      else if next != 0 and node(next).kind == nodes.symlink() and (follow or rest != [] or slash) then {
+        if asks(4) or (asks(2) and procfs.is(next) and procfs.pid_of(next) != 0) then wrong = 40
+        else if magic(next) then {
+          if inside then wrong = 18
+          else {
+            last = { dir: cur, name: name, ino: next, slash: slash }
+            cur = through(next)
+            ahead = rest
+            if rest != [] and cur == next then wrong = 20
+          }
+        }
+        else if left <= 0 then wrong = 40
+        else {
+          let link = node(next).link
+          left = left - 1
+          if string.starts_with(link, "/") then {
+            if asks(8) then wrong = 18
+            cur = if asks(16) then base else home()
+            last = { dir: up(cur), name: "", ino: cur, slash: true }
+          }
+          ahead = parts_of(link) + rest
+        }
+      } else {
+        last = { dir: real(cur), name: name, ino: next, slash: slash }
+        cur = next
+        ahead = rest
+      }
+    }
+  }
+  if wrong != 0 then err(wrong) else ok(last)
+}
+
 fn located(from: Int, path: String, hops: Int) -> String = match place(from, path) {
   err(_) => path,
   ok(p) => if p.ino != 0 and node(p.ino).kind == nodes.symlink() and hops < 40 and not magic(p.ino) then located(p.dir, node(p.ino).link, hops + 1)
@@ -155,7 +222,7 @@ fn located(from: Int, path: String, hops: Int) -> String = match place(from, pat
     else nodes.joined(nodes.path_of(p.dir), p.name),
 }
 
-fn at(path: String) -> Int = resolve(nodes.root(), path, true) ?? 0
+fn at(path: String) -> Int = walk(nodes.root(), parts_of(path), true, 0) |> result.map(real) ?? 0
 
 fn mount_of(dir: Int) -> Option[(Mount, String)] = {
   var cur = dir
@@ -322,7 +389,7 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
 
 fn text_end(b: Bytes, at: Int, n: Int) -> Int = {
   var k = at
-  while k < at + n and (bytes.get_u8(b, k) ?? 0) != 0 {
+  while k < at + n and (bytes.try_get_int(b, k, U8) ?? 0) != 0 {
     k = k + 1
   }
   k
@@ -536,14 +603,14 @@ fn furnished() -> Unit = {
 fn open_to_all(ino: Int) -> Unit = nodes.put(ino, { ...nodes.get(ino), mode: 1023 })
 
 fn octets(text: String, width: Int) -> Bytes = {
-  var b = bytes.zeros(width)
+  var b = bytes.buf(width)
   bytes.copy_from(b, bytes.from_string(text), 0, 0, int.min(string.len(text), width))
-  b
+  bytes.freeze(b)
 }
 
 fn tar_entry(name: String, flag: Int, link: String, data: String) -> Bytes = {
-  var h = octets(name, 100) + octets("0000644", 8) + octets("0000000", 8) + octets("0000000", 8) + octets(string.pad_start(user.octal(string.len(data)), 11, "0"), 12) + octets("00000000000", 12) + octets("        ", 8) + bytes.zeros(1) + octets(link, 100) + octets("ustar", 6) + octets("00", 2) + bytes.zeros(247)
-  bytes.put_u8(h, 156, flag)
+  var h = bytes.thaw(octets(name, 100) + octets("0000644", 8) + octets("0000000", 8) + octets("0000000", 8) + octets(string.pad_start(user.octal(string.len(data)), 11, "0"), 12) + octets("00000000000", 12) + octets("        ", 8) + bytes.zeros(1) + octets(link, 100) + octets("ustar", 6) + octets("00", 2) + bytes.zeros(247))
+  bytes.put_int(h, 156, flag, U8)
   h + octets(data, (string.len(data) + 511) / 512 * 512)
 }
 

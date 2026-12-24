@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import os, pathlib, subprocess, sys, tempfile
+import atexit, os, pathlib, shutil, subprocess, sys, tempfile
 
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
 home = pathlib.Path(tempfile.mkdtemp())
+for made in (work, home):
+    atexit.register(shutil.rmtree, made, ignore_errors=True)
 env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": str(home)}
 if os.environ.get("NAUTRA_KERNEL_WASM"):
     env["NAUTRA_KERNEL_WASM"] = os.environ["NAUTRA_KERNEL_WASM"]
@@ -32,6 +34,8 @@ check("the image's user runs the program and is held to the file modes",
 
 code, out, err = run("--linux", "-q", "mirror.gcr.io/library/redis:7-alpine", "pwd")
 check("the image's working directory is where the program starts", (code, out) == (0, "/data\n"), (code, out, err))
+code, out, err = run("-w", "/usr/local", "--linux", "-q", "mirror.gcr.io/library/redis:7-alpine", "pwd")
+check("-w is where the program starts, before the image's own", (code, out) == (0, "/usr/local\n"), (code, out, err))
 
 (work / "rw" / "sub").mkdir(parents=True)
 (work / "ro").mkdir()

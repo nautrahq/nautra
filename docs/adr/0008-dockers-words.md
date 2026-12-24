@@ -40,7 +40,7 @@ file) are not part of this record yet.
 Every option of `docker run` is one of these here, and nothing else:
 
 - **It means what it means in Docker.** `-v`, `-e`, `--env-file`, `-p`,
-  `-i`, `-d`, `--rm`, `--name`, `-m`, `--pull`, `--cidfile`, `-q`.
+  `-i`, `-d`, `--rm`, `--name`, `-m`, `--pull`, `--cidfile`, `-q`, `-w`.
 - **It asks for what every run here already is, so it is accepted and
   changes nothing.** `-t`, `--init`, `--read-only`, `--cap-drop`,
   `--security-opt no-new-privileges`, `--pids-limit`, `--user`,
@@ -51,7 +51,7 @@ Every option of `docker run` is one of these here, and nothing else:
 - **It asks for more than a workload can be given, or for a limit nautra
   would not hold, so it is refused with the reason.** `--privileged`,
   `--cap-add`, `--device`, `--network host`, `--cpus`, `--memory-swap`,
-  `--ulimit`, `-w`, `--entrypoint`. A limit that would not be held is
+  `--ulimit`, `--entrypoint`. A limit that would not be held is
   refused and not passed over: a person who wrote `--cpus 1` believes there
   is a ceiling.
 
@@ -115,6 +115,11 @@ the mark is for. It is not put in the name of the product, of a package, of
 a domain or of a command, and nautra ships nothing named `docker`. Whether
 nautra should answer when a person has named it `docker` themselves is not
 decided, and nothing here depends on it.
+
+Amended 2026-12-19: `-w` was refused, since a workload has no directory of
+its own. It now has Docker's meaning, the directory the workload starts in,
+for a directory under a mount (one elsewhere is refused, as a workload sees
+nothing else), told to the guest as `initial-cwd` and `PWD`.
 
 ## Not decided yet
 

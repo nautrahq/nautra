@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: D — OS plumbing. Judgment still here: the console lines it words (step 7).
 //! nautra as the first process of a system (pid 1): a small virtual machine
 //! whose kernel starts nautra directly, with no shell and no other program.
 //!

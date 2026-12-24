@@ -5,6 +5,116 @@ a command line, a file's format or the store on disk is marked **Breaking**.
 Releases before this file was started are described on the
 [releases page](https://github.com/nautrahq/nautra/releases).
 
+## Unreleased
+
+### Added
+
+- Every line of an `--audit` file carries `v`, the version of its format,
+  now `1`. The format is published as a JSON Schema,
+  [`schemas/audit.v1.json`](schemas/audit.v1.json), and every line the
+  integration suite's runs write is checked against it. Within a version
+  fields and kinds of line are only added; a field taken away or given
+  another meaning is the next version
+  ([the audit record](docs/reference/audit-record.md#a-fixed-format)).
+- A run with `--audit` ends its record with a line of kind `run`: its exit
+  code and, when the guest started, the CPU time of the thread that ran it
+  (`cpu_us`), the time since the run began (`wall_us`), the most linear
+  memory it held (`memory_peak_bytes`), and whether `--timeout` or `-m` was
+  reached (`timeout_hit`, `memory_limit_hit`). It is added to
+  `schemas/audit.v1.json`; the version stays 1
+  ([the audit record](docs/reference/audit-record.md#run)).
+- `-w DIR` (`--workdir`) has Docker's meaning: the directory the workload
+  starts in, where a relative path it opens is found. It has to be a
+  directory under a `-v` mount; one that is not, that does not exist, or that
+  leads out of its mount by a link refuses the run with the reason, and with
+  `--audit` the refusal is a `workdir` line. The guest is told it as
+  `initial-cwd` (a component) and `PWD`, which Go and Almide programs read; a
+  program built on wasi-libc reads neither yet. `workdir` in a `nautra.toml`
+  and `[run] workdir` in a Nautrafile say the same; with `--linux`, `-w` may
+  name any directory of the image. Before, `-w` was refused.
+- A Linux guest may use the instructions Arm added to A64 up to version 8.6
+  that work without a feature of the kernel: CRC32, SHA-1, SHA-512, SHA-3,
+  SM3, SM4, numbers of 16 bits (FP16, FHM, BF16), dot products and matrix
+  products of bytes, rounding multiply-add (RDM), complex numbers, FJCVTZS,
+  FRINT32 and FRINT64, the flag instructions, ordered loads and stores at an
+  offset, and pointer authentication, which here leaves a pointer as it is;
+  and, of version 8.9, the minimum, maximum and bit counts of the general
+  registers. A program built for such a processor that does not ask first
+  stopped with an illegal instruction before. A guest is still told of the
+  first version only, so one that asks takes the way it did.
+- A Linux guest may read and write another process's memory
+  (`process_vm_readv`, `process_vm_writev`), move bytes between a pipe and a
+  file, a socket or another pipe (`splice`, `tee`, `vmsplice`), and make timers
+  that tell it by a signal (`timer_create` and its calls). Before, these said
+  they were not implemented.
+- `strace` and `gdb` work in a Linux guest (`ptrace`): following children and
+  threads, attaching to what runs, breakpoints, steps, watched variables and
+  where a program crashed. `/proc/PID/auxv` is there, which `gdb` needs to find
+  a program in memory.
+- Every system call arm64 Linux had up to number 456 is answered to a Linux
+  guest. New ones that do their work: System V shared memory, semaphores and
+  message queues; POSIX message queues; processes as descriptors (`pidfd_open`,
+  `pidfd_send_signal`, `waitid` on one); filters on a program's own calls
+  (`seccomp`); extended attributes; `chroot`; `openat2` with its limits on
+  where a path may lead; `io_submit` and its kin; `rseq`; locks with owners and
+  locks whose owner died (`FUTEX_LOCK_PI`, `set_robust_list`); waits at several
+  words (`futex_waitv`); scheduling policies, nice values and resource limits,
+  which are now kept and told back. What Docker's default settings refuse a
+  container (mounting, `bpf`, `io_uring`, `userfaultfd`, setting the clock) is
+  refused with the same error, and Landlock says it is switched off. `kernel/check/posix.py` compares
+  what the calls do with Linux in CI.
+
+### Changed
+
+- Linux programs run faster: making and serving a Rails application takes
+  about a fifth less time, and compiling one large C file with GCC a quarter
+  less. A guest's function call is now a call in the translated code too, and
+  its return a return
+  ([ADR-0015](docs/adr/0015-translated-code-enters-rarely.md)). Translations
+  kept by an earlier version are not used, so the first run of an image after
+  the upgrade translates it again.
+- A Linux guest's memory is a table of 64 KiB pages for each process, as
+  Linux keeps it ([ADR-0013](docs/adr/0013-nautra-is-the-kernel.md) §3): a
+  program may map anywhere below 2^47, a page holds memory only once it is
+  touched, and one given back with `munmap` is used again. A program that
+  reserves much and uses little, as V8 and a Java heap do, costs what it
+  uses. `gem install rails`, which ran out of memory, now goes through, and a
+  Rails application made with a scaffold is served
+  ([`scripts/rails.py`](scripts/rails.py)).
+- A Linux guest can have more than 4 GiB of memory: `-m 8g` gives it 8. The
+  pages its processes touch are in a Wasm memory of their own, with
+  64-bit addresses, when `-m` is more than 2 GiB. Before, one process could
+  hold 1.5 GiB, and two of 900 MiB stopped the run. A program that asks for
+  more memory than there is gets `ENOMEM`, as on Linux; before, the run
+  stopped with `out of memory`. Memory shared between processes
+  (`MAP_SHARED`) is at most 2 GiB for each mapping.
+
+- A Wasm run that ends is applied by Almide's `wasmhost` package instead of
+  nautra's own Rust engine (ADR-0006, step 3), with `--audit` and `-w` as
+  well. Its grants, its audit lines and its records are the same, except
+  that a response to a run that holds a secret no longer carries
+  `content-length`: putting a secret's value back as its placeholder may
+  change the body's length. A workload on WASI 0.3 that listens itself now
+  has its bind to a published port placed as one on WASI 0.2 always was. A
+  service (`-p` for an HTTP component, `[mcp]`, `[invoke]`), a Linux image's
+  run, and a module that imports `nautra_kernel` are applied as before.
+
+### Fixed
+
+- Claude Code, a program compiled with Bun, starts in a Linux
+  guest. It asks that nothing be mapped at the lowest addresses, and nautra
+  kept two instructions of its own there and said yes to `madvise` and `msync`
+  where nothing is.
+- What a Linux guest wrote through one of two shared mappings of the same file
+  in a process could be lost. Python's `multiprocessing.shared_memory` met it: a
+  child that opened by name what its parent had made wrote to it in vain.
+- `FMOV` of a constant to lanes of 16 bits put the constant of 32 bits there,
+  and `SQDMULL`, `SQDMLAL` and `SQDMLSL` of two lanes of -32768 gave a result
+  one too large.
+- `write` and `send` on a socket of a Linux guest sent the bytes the guest
+  gave, and not other bytes, also when they are a buffer of the kernel's own
+  (`write`, and `sendmsg` with more than one vector).
+
 ## 0.8.0 — 2026-12-16
 
 ### Added

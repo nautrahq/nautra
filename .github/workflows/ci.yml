@@ -5,15 +5,44 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request stops the run of the one before. On main a run
+# that has begun is finished: merges that follow each other closely would
+# otherwise leave main without a whole run. Of those that wait meanwhile, only
+# the newest is kept, and it holds the others' changes.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # A pull request runs the jobs its files can affect (scripts/ci_scope.py);
+  # a push to main runs them all. The links between the pages are checked
+  # here, on every change: it takes a second and needs nothing built.
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.files.outputs.suite || 'true' }}
+      engine: ${{ steps.files.outputs.engine || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out as its merge into the base, whose
+          # first parent is the base.
+          fetch-depth: 2
+      - run: python3 scripts/doc_links.py
+      - run: python3 scripts/ci_scope.py --test
+      - id: files
+        if: github.event_name == 'pull_request'
+        run: |
+          set -o pipefail
+          git diff --name-only --no-renames HEAD^1 HEAD | tee /dev/stderr | python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+
   linux:
+    needs: scope
+    if: needs.scope.outputs.suite == 'true'
     strategy:
       # One architecture's failure says nothing about the other's.
       fail-fast: false
@@ -107,6 +136,8 @@ jobs:
 
   # A Linux image under the same grants, attacked from inside.
   linux-guest:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +163,8 @@ jobs:
         run: "! LEAK=1 python3 scripts/linux_guest.py target/nautra"
 
   kernel:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -146,9 +179,11 @@ jobs:
       - run: .tools/almide/almide build src/main.almd -o target/nautra
       - name: Commands answer as recorded, on nautra's kernel
         run: python3 scripts/kernel_oracle.py target/nautra target/nautra-kernel
-      - run: cd kernel && ../.tools/almide/almide build src/main.almd --target wasm --allow-incomplete-verification -o ../target/nautra-kernel.wasm
-      - name: The kernel nautra carries is the one its source builds
-        run: cmp target/nautra-kernel.wasm native/engine/kernel.wasm
+      - run: bash scripts/build-kernels.sh target/kernels
+      - name: The kernels nautra carries are the ones their source builds
+        run: |
+          cmp target/kernels/kernel.wasm native/engine/kernel.wasm
+          cmp target/kernels/kernel-wide.wasm native/engine/kernel-wide.wasm
       - name: Connections from the kernel reach only what is granted, and carry the key only to its host
         run: python3 scripts/kernel_net.py target/nautra
       - name: Users, working directories, mounts and --warm on nautra's kernel
@@ -156,10 +191,15 @@ jobs:
       - name: Commands answer as recorded, on nautra's kernel as Wasm, translating hot code
         env:
           NAUTRA_BIN: ${{ github.workspace }}/target/nautra
-          KERNEL_WASM: ${{ github.workspace }}/target/nautra-kernel.wasm
-        run: python3 scripts/kernel_oracle.py target/nautra kernel/check/wasm-kernel.sh
+        run: |
+          for form in kernel kernel-wide; do
+            echo "== $form"
+            KERNEL_WASM="$PWD/target/kernels/$form.wasm" python3 scripts/kernel_oracle.py target/nautra kernel/check/wasm-kernel.sh
+          done
 
   compat:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -180,6 +220,8 @@ jobs:
         run: python3 scripts/compat.py target/nautra --floor kernel/check/compat-floor.txt
 
   real-use:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -212,6 +254,8 @@ jobs:
         run: "! python3 scripts/real_use.py target/nautra --only apt --no-network"
 
   kernel-cpu:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -228,10 +272,17 @@ jobs:
       - name: Two threads adding to one number lose no addition
         run: bash kernel/check/threads.sh target/nautra
       - run: cd kernel && ../.tools/almide/almide build src/jitcheck.almd --target wasm --allow-incomplete-verification -o ../target/jitcheck.wasm
+      - run: cd kernel && ../.tools/almide/almide build src/jitcheck.almd --target wasm --allow-incomplete-verification --buf-memory=64 -o ../target/jitcheck-wide.wasm
       - name: Each of those instructions, translated to Wasm and interpreted
         run: |
           python3 kernel/check/cpu.py --lines target/bin/bin/busybox.static target/bin/py/ld-musl-aarch64.so.1 target/bin/py/libcrypto.so.3 target/bin/py/libpython3.13.so.1.0 target/bin/py/lib-dynload/*.so > target/states.txt
           bash kernel/check/translated.sh target/nautra target/jitcheck.wasm target/states.txt
+          bash kernel/check/translated.sh target/nautra target/jitcheck-wide.wasm target/states.txt
+      - run: cd kernel && ../.tools/almide/almide build src/runcheck.almd --target wasm --allow-incomplete-verification -o ../target/runcheck.wasm
+      - name: Short programs of branches, loops, calls and flags, translated and interpreted
+        run: |
+          python3 kernel/check/programs.py 60000 ${{ github.run_number }} > target/programs.txt
+          bash kernel/check/translated.sh target/nautra target/runcheck.wasm target/programs.txt
       - run: cd kernel && ../.tools/almide/almide build src/copycheck.almd --target wasm --allow-incomplete-verification -o ../target/copycheck.wasm
       - name: No instruction copies the memory it works in
         run: bash kernel/check/copies.sh target/nautra target/copycheck.wasm target/states.txt
@@ -239,9 +290,12 @@ jobs:
         run: |
           python3 kernel/check/memory.py target/bin/bin/busybox.static target/bin/py/ld-musl-aarch64.so.1 target/bin/py/libcrypto.so.3 target/bin/py/libpython3.13.so.1.0 target/bin/py/lib-dynload/*.so > target/memory-states.txt
           bash kernel/check/translated.sh target/nautra target/jitcheck.wasm target/memory-states.txt
+          bash kernel/check/translated.sh target/nautra target/jitcheck-wide.wasm target/memory-states.txt
 
   # The parts of the engine that ask macOS for something Linux has not.
   macos-engine:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:

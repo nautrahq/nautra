@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: B — the Linux kernel guest.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};

@@ -1,35 +1,78 @@
+import self.frames
 import self.bits
 import self.cpu
 import self.crypto
+import self.pages
 import self.simd
 import self.wasm
 
 type Built = { body: Bytes, starts: List[Int], spans: List[(Int, Int)], lo: Int, hi: Int, count: Int }
 
-type Piece = { head: Int, code: Bytes, used: Bytes, len: Int, tail: Bool, next: List[Int], end: Int }
+type Piece = { head: Int, code: Bytes, used: Bytes, len: Int, tail: Bool, next: List[Int], end: Int, looked: List[(Int, Int)], sides: List[(Int, Int)], last: Int }
 
 fn l_mb() -> Int = 0
-fn l_msize() -> Int = 1
-fn l_rb() -> Int = 2
-fn l_budget() -> Int = 3
-fn l_done() -> Int = 4
-fn l_pc() -> Int = 5
-fn l_a() -> Int = 6
-fn l_t() -> Int = 7
-fn l_u() -> Int = 8
-fn l_v() -> Int = 9
-fn l_w() -> Int = 10
-fn l_lim() -> Int = 11
-fn l_f() -> Int = 12
-fn l_s() -> Int = 13
-fn l_p() -> Int = 14
-fn l_q() -> Int = 15
-fn l_r1() -> Int = 16
-fn l_r2() -> Int = 17
-fn l_cache(n: Int) -> Int = 18 + n
-fn l_xp() -> Int = 51
-fn l_xj() -> Int = 52
-fn extra_locals() -> Int = 48
+fn l_fb() -> Int = 1
+// The CPU's registers are the first bytes of m.
+fn l_rb() -> Int = 0
+fn l_left() -> Int = 2
+fn l_pc() -> Int = 3
+fn l_depth() -> Int = 4
+fn l_a() -> Int = 14
+fn l_t() -> Int = 15
+fn l_u() -> Int = 16
+fn l_v() -> Int = 17
+fn l_w() -> Int = 18
+fn l_lim() -> Int = 19
+fn l_f() -> Int = 20
+fn l_s() -> Int = 21
+fn l_p() -> Int = 22
+fn l_q() -> Int = 23
+fn l_r1() -> Int = 24
+fn l_r2() -> Int = 25
+fn carried_regs() -> List[Int] = [0, 1, 2, 3, 19, 20, 21, 31]
+
+fn carried_at(n: Int) -> Int = list.index_of(carried_regs(), n) ?? -1
+
+fn carried(n: Int) -> Bool = carried_at(n) >= 0
+
+fn l_cache(n: Int) -> Int = if carried(n) then 65 + carried_at(n) else 26 + n
+
+fn spill_carried(mut out: Buf) -> Unit =
+  for n in carried_regs() {
+    g(out, l_rb())
+    g(out, l_cache(n))
+    wasm.access(out, 55, 3, home(n))
+  }
+
+// From unit to unit the carried registers go as f64s, bit for bit. An engine
+// has registers of their own for those, where the integers past the first few
+// would each be written to the stack and read back.
+fn pass_carried(mut out: Buf) -> Unit =
+  for n in carried_regs() {
+    g(out, l_cache(n))
+    o(out, 191)
+  }
+
+fn take_carried(mut out: Buf) -> Unit =
+  for n in carried_regs() {
+    g(out, 5 + carried_at(n))
+    o(out, 189)
+    s(out, l_cache(n))
+  }
+
+fn l_pg() -> Int = 61
+fn l_fr() -> Int = 62
+fn l_ma() -> Int = 63
+fn l_tt() -> Int = 64
+fn l_fu() -> Int = 73
+fn l_fw() -> Int = 74
+// The i64 locals after the thirteen parameters: 13 to 74, the
+// carried registers from 65.
+fn extra_locals() -> Int = 62
+
+// The one i32 local, after the i64s: where an access's entry of the
+// remembered pages is in m (within).
+fn l_rb_e() -> Int = 13 + extra_locals()
 fn cached_flags() -> Int = 32
 
 fn most_blocks() -> Int = 64
@@ -38,20 +81,20 @@ fn reach() -> Int = 8192
 
 fn low32() -> Int = 4294967295
 
-fn o(mut out: Bytes, c: Int) -> Unit = wasm.op(out, c)
+fn o(mut out: Buf, c: Int) -> Unit = wasm.op(out, c)
 
-fn g(mut out: Bytes, l: Int) -> Unit = wasm.get(out, l)
+fn g(mut out: Buf, l: Int) -> Unit = wasm.get(out, l)
 
-fn s(mut out: Bytes, l: Int) -> Unit = wasm.set(out, l)
+fn s(mut out: Buf, l: Int) -> Unit = wasm.set(out, l)
 
-fn k(mut out: Bytes, v: Int) -> Unit = wasm.i64c(out, v)
+fn k(mut out: Buf, v: Int) -> Unit = wasm.i64c(out, v)
 
-fn regload(mut out: Bytes, at: Int) -> Unit = {
+fn regload(mut out: Buf, at: Int) -> Unit = {
   g(out, l_rb())
   wasm.access(out, 41, 3, at)
 }
 
-fn regstore(mut out: Bytes, at: Int) -> Unit = {
+fn regstore(mut out: Buf, at: Int) -> Unit = {
   s(out, l_t())
   g(out, l_rb())
   g(out, l_t())
@@ -60,95 +103,297 @@ fn regstore(mut out: Bytes, at: Int) -> Unit = {
 
 fn home(n: Int) -> Int = if n == cached_flags() then 264 else n * 8
 
-fn cached(mut out: Bytes, n: Int) -> Unit =
-  if (bits.byte(out, n)) != 0 then g(out, l_cache(n))
+fn cached(mut out: Buf, n: Int) -> Unit =
+  if (bits.byte(out, n)) != 0 or carried(n) then g(out, l_cache(n))
   else {
     regload(out, home(n))
     wasm.tee(out, l_cache(n))
-    bytes.put_u8(out, n, 1)
+    bytes.put_int(out, n, 1, U8)
   }
 
-fn cache(mut out: Bytes, n: Int) -> Unit = {
+fn cache(mut out: Buf, n: Int) -> Unit = {
   s(out, l_cache(n))
-  bytes.put_u8(out, n, 3)
+  bytes.put_int(out, n, 4, U8)
 }
 
-fn flush(mut out: Bytes, st: Bytes) -> Unit =
-  for n in list.range(0, 33) {
-    if (bits.byte(st, n)) == 3 then {
-      g(out, l_rb())
-      g(out, l_cache(n))
-      wasm.access(out, 55, 3, home(n))
-    }
+fn flush(mut out: Buf, regs: List[Int]) -> Unit = for n in regs {
+  g(out, l_rb())
+  g(out, l_cache(n))
+  wasm.access(out, 55, 3, home(n))
+}
+
+// The registers the block that st is the state of has changed.
+fn changed(st: Span) -> List[Int] = list.range(0, 33) |> list.filter((n) => bits.byte(st, n) >= 3 and not carried(n))
+
+// A mark on the usual way: what it wrote need not be written again.
+fn mark_here(mut out: Buf, pc: Int, j: Int) -> Unit = {
+  mark(out, pc, j)
+  for n in changed(out) {
+    bytes.put_int(out, n, 1, U8)
   }
+}
 
-fn rflags(mut out: Bytes) -> Unit = cached(out, cached_flags())
+fn rflags(mut out: Buf) -> Unit = cached(out, cached_flags())
 
-fn wflags(mut out: Bytes) -> Unit = cache(out, cached_flags())
+fn wflags(mut out: Buf) -> Unit = cache(out, cached_flags())
 
-fn rx(mut out: Bytes, n: Int) -> Unit = if n == 31 then k(out, 0) else cached(out, n)
+fn rx(mut out: Buf, n: Int) -> Unit = if n == 31 then k(out, 0) else cached(out, n)
 
-fn rxs(mut out: Bytes, n: Int) -> Unit = cached(out, n)
+fn rxs(mut out: Buf, n: Int) -> Unit = cached(out, n)
 
-fn fit32(mut out: Bytes) -> Unit = {
+fn fit32(mut out: Buf) -> Unit = {
   k(out, low32())
   o(out, 131)
 }
 
-fn fit(mut out: Bytes, sf: Int) -> Unit = if sf == 0 then fit32(out)
+fn fit(mut out: Buf, sf: Int) -> Unit = if sf == 0 then fit32(out)
 
-fn rxv(mut out: Bytes, n: Int, sf: Int) -> Unit = {
+fn rxv(mut out: Buf, n: Int, sf: Int) -> Unit = {
   rx(out, n)
   fit(out, sf)
 }
 
-fn wx(mut out: Bytes, n: Int) -> Unit = if n == 31 then o(out, 26) else cache(out, n)
+fn wx(mut out: Buf, n: Int) -> Unit = if n == 31 then o(out, 26) else cache(out, n)
 
-fn wxs(mut out: Bytes, n: Int) -> Unit = cache(out, n)
+fn wxs(mut out: Buf, n: Int) -> Unit = cache(out, n)
 
-fn mark(mut out: Bytes, pc: Int, j: Int) -> Unit = {
+// Where the interpreter goes on from, and the registers written so far.
+fn mark(mut out: Buf, pc: Int, j: Int) -> Unit = {
+  let dirty = changed(out)
+  flush(out, dirty)
+  g(out, l_rb())
   k(out, pc)
-  s(out, l_xp())
+  wasm.access(out, 55, 3, 256)
+  g(out, l_rb())
   k(out, j)
-  s(out, l_xj())
+  wasm.access(out, 55, 3, at_left())
 }
 
-fn exit_depth(st: Bytes) -> Int = bits.byte(st, 40)
+// Where a unit that leaves for the interpreter writes how many instructions of
+// its last block it ran. A local would do, but its constants, one for each way
+// out, would then be made ready where the unit starts.
+fn at_left() -> Int = 408
+
+// A unit gives back twice the instructions it had left to run, one more when
+// all the units that called it are to end as well and the kernel goes on, and
+// the carried registers, which the kernel does not look at: they are in the
+// state by then. Takes what was left from the stack.
+fn go_out(mut out: Buf) -> Unit = {
+  k(out, 1)
+  o(out, 134)
+  k(out, 1)
+  o(out, 132)
+  for _ in carried_regs() {
+    o(out, 68)
+    for _ in list.range(0, 8) {
+      o(out, 0)
+    }
+  }
+  o(out, 15)
+}
+
+// How many units may wait for the ones they called. A guest's call past that is
+// a jump, and so is its return, as any is to a place no unit waits at.
+fn deepest() -> Int = 64
+
+fn exit_depth(st: Span) -> Int = bits.byte(st, 40)
 
 fn state_size() -> Int = 48
 
-fn own_flush(mut out: Bytes) -> Unit =
-  for n in list.range(0, 33) {
-    if (bits.byte(out, n)) == 3 then {
-      g(out, l_rb())
-      g(out, l_cache(n))
-      wasm.access(out, 55, 3, home(n))
-    }
-  }
+fn own_flush(mut out: Buf) -> Unit = {
+  let dirty = changed(out)
+  flush(out, dirty)
+  spill_carried(out)
+}
 
-fn leave(mut out: Bytes, pc: Int, j: Int) -> Unit = {
+fn leave(mut out: Buf, pc: Int, j: Int) -> Unit = {
   mark(out, pc, j)
   wasm.br(out, exit_depth(out))
 }
 
-fn within(mut out: Bytes, n: Int, here: Int, j: Int) -> Unit = {
+// Leaves for the interpreter when the i32 on the stack is not zero: the exit
+// is marked only on that way out. extra is how many blocks deeper than the
+// access this is.
+fn exit_when(mut out: Buf, here: Int, j: Int, extra: Int) -> Unit = {
+  o(out, 4)
+  o(out, 64)
   mark(out, here, j)
-  g(out, l_a())
-  k(out, 4096)
-  o(out, 125)
-  g(out, l_lim())
-  k(out, n)
-  o(out, 125)
-  o(out, 86)
-  wasm.br_if(out, exit_depth(out))
+  wasm.br(out, exit_depth(out) + 1 + extra)
+  o(out, 11)
 }
 
-fn ea(mut out: Bytes) -> Unit = {
+// An access of n bytes at l_a goes on only if it is the guest's, stays in one
+// page of the table (pages.almd) and that page has a frame; otherwise the
+// interpreter does it. l_ma is where the bytes are among the frames.
+//
+// The space keeps 256 pages translated code reached last, each in the entry
+// its page number names (pages.remembered): the page's base with bit 15 set,
+// and what takes its addresses to their place among the frames. An access to a page there,
+// at an address that is a multiple of n (of 8 for a pair or a vector, which is
+// also held to the page's end) so it cannot leave the page, is a few masks, a
+// comparison and an addition, made before it is known to be there so that the
+// usual way has no jump. Any other calls lookup(), and its page takes
+// that entry. Page 0 is never remembered (its entry is 0, no key), so an
+// address below 4096, which is never the guest's, is always looked up.
+fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
+  let aligned = int.min(n, 8)
   g(out, l_mb())
   g(out, l_a())
+  k(out, 12)
+  o(out, 136)
+  k(out, 4080)
+  o(out, 131)
+  o(out, 167)
+  o(out, 106)
+  s(out, l_rb_e())
+  g(out, l_a())
+  g(out, l_rb_e())
+  wasm.access(out, 41, 3, pages.remembered() + 8)
+  o(out, 124)
+  s(out, l_ma())
+  g(out, l_rb_e())
+  wasm.access(out, 41, 3, pages.remembered())
+  g(out, l_a())
+  k(out, int.bor(-65536, aligned - 1))
+  o(out, 131)
+  k(out, 32768)
+  o(out, 132)
+  o(out, 82)
+  if n > aligned then {
+    g(out, l_a())
+    k(out, 65535)
+    o(out, 131)
+    k(out, 65536 - n)
+    o(out, 86)
+    o(out, 114)
+  }
+  o(out, 4)
+  o(out, 64)
+  g(out, l_mb())
+  g(out, l_a())
+  k(out, n)
+  o(out, 16)
+  wasm.uleb(out, 2)
+  wasm.tee(out, l_ma())
+  k(out, 0)
+  o(out, 83)
+  exit_when(out, here, j, 1)
+  o(out, 11)
+}
+
+// Function 2 of a module of translated regions, (m, a, n) -> where the n
+// bytes at the guest's address a are among the frames, or -1 if a is not the guest's,
+// they leave its page, or the page has no frame (the interpreter gives it
+// one). The table is pages.almd's: a top table at 65536, one word for each
+// 4 GiB, each naming a lower table, one word for each 64 KiB page. A page
+// found takes its entry among those within() remembers, so the code each
+// access carries is only the call.
+fn lookup() -> Bytes = {
+  var out = bytes.new_buf()
+  g(out, 1)
+  k(out, 4096)
+  o(out, 125)
+  k(out, 281474976706560)
+  o(out, 90)
+  fails(out)
+  g(out, 1)
+  k(out, 65535)
+  o(out, 131)
+  k(out, 65536)
+  g(out, 2)
+  o(out, 125)
+  o(out, 86)
+  fails(out)
+  g(out, 0)
+  g(out, 1)
+  k(out, 32)
+  o(out, 136)
+  k(out, 3)
+  o(out, 134)
+  o(out, 167)
+  o(out, 106)
+  wasm.access(out, 41, 3, 65536)
+  wasm.tee(out, 3)
+  o(out, 80)
+  fails(out)
+  g(out, 0)
+  g(out, 3)
+  g(out, 1)
+  k(out, 16)
+  o(out, 136)
+  k(out, 65535)
+  o(out, 131)
+  k(out, 3)
+  o(out, 134)
+  o(out, 124)
+  o(out, 167)
+  o(out, 106)
+  wasm.access(out, 41, 3, 0)
+  wasm.tee(out, 3)
+  k(out, 0)
+  o(out, 87)
+  fails(out)
+  g(out, 3)
+  g(out, 1)
+  k(out, 65535)
+  o(out, 131)
+  o(out, 124)
+  s(out, 3)
+  entry(out)
+  g(out, 1)
+  k(out, -65536)
+  o(out, 131)
+  k(out, 32768)
+  o(out, 132)
+  k(out, 0)
+  g(out, 1)
+  k(out, 65536)
+  o(out, 90)
+  o(out, 27)
+  wasm.access(out, 55, 3, pages.remembered())
+  entry(out)
+  g(out, 3)
+  g(out, 1)
+  o(out, 125)
+  wasm.access(out, 55, 3, pages.remembered() + 8)
+  g(out, 3)
+  bytes.freeze(out)
+}
+
+// In lookup(): where in m the entry for the page of a is, as within() finds it.
+fn entry(mut out: Buf) -> Unit = {
+  g(out, 0)
+  g(out, 1)
+  k(out, 12)
+  o(out, 136)
+  k(out, 4080)
+  o(out, 131)
   o(out, 167)
   o(out, 106)
 }
+
+// Returns -1 from lookup() when the i32 on the stack is not zero.
+fn fails(mut out: Buf) -> Unit = {
+  o(out, 4)
+  o(out, 64)
+  k(out, -1)
+  o(out, 15)
+  o(out, 11)
+}
+
+// Where the guest's bytes are in the kernel's memory: their place among the
+// frames (l_ma) past where the frames start, which the host hands to each
+// region as its second argument (l_fb).
+fn ea(mut out: Buf) -> Unit = {
+  g(out, l_ma())
+  g(out, l_fb())
+  o(out, 124)
+  if not frames.wide() then o(out, 167)
+}
+
+// A load or store of the guest's bytes, at ea() plus at.
+fn gaccess(mut out: Buf, code: Int, at: Int) -> Unit =
+  if frames.wide() then wasm.access_in(out, code, 0, 1, at) else wasm.access(out, code, 0, at)
 
 fn load_op(n: Int, signed: Bool) -> Int = match (n, signed) {
   (1, false) => 49,
@@ -167,38 +412,38 @@ fn store_op(n: Int) -> Int = match n {
   _ => 55,
 }
 
-fn gload(mut out: Bytes, n: Int, signed: Bool, at: Int) -> Unit = {
+fn gload(mut out: Buf, n: Int, signed: Bool, at: Int) -> Unit = {
   ea(out)
-  wasm.access(out, load_op(n, signed), 0, at)
+  gaccess(out, load_op(n, signed), at)
 }
 
 fn vat(t: Int) -> Int = 512 + t * 16
 
-fn vload(mut out: Bytes, t: Int, n: Int, at: Int) -> Unit = {
+fn vload(mut out: Buf, t: Int, n: Int, at: Int) -> Unit = {
   g(out, l_rb())
   ea(out)
-  wasm.access(out, load_op(int.min(n, 8), false), 0, at)
+  gaccess(out, load_op(int.min(n, 8), false), at)
   wasm.access(out, 55, 3, vat(t))
   g(out, l_rb())
   if n == 16 then {
     ea(out)
-    wasm.access(out, 41, 0, at + 8)
+    gaccess(out, 41, at + 8)
   } else k(out, 0)
   wasm.access(out, 55, 3, vat(t) + 8)
 }
 
-fn vstore(mut out: Bytes, t: Int, n: Int, at: Int) -> Unit = {
+fn vstore(mut out: Buf, t: Int, n: Int, at: Int) -> Unit = {
   ea(out)
   regload(out, vat(t))
-  wasm.access(out, store_op(int.min(n, 8)), 0, at)
+  gaccess(out, store_op(int.min(n, 8)), at)
   if n == 16 then {
     ea(out)
     regload(out, vat(t) + 8)
-    wasm.access(out, 55, 0, at + 8)
+    gaccess(out, 55, at + 8)
   }
 }
 
-fn nz(mut out: Bytes, sf: Int) -> Unit = {
+fn nz(mut out: Buf, sf: Int) -> Unit = {
   g(out, l_v())
   if sf == 1 then {
     k(out, 63)
@@ -219,7 +464,7 @@ fn nz(mut out: Bytes, sf: Int) -> Unit = {
   o(out, 132)
 }
 
-fn addc(mut out: Bytes, sf: Int) -> Unit = {
+fn addc(mut out: Buf, sf: Int) -> Unit = {
   g(out, l_u())
   g(out, l_v())
   o(out, 124)
@@ -301,7 +546,7 @@ fn addc(mut out: Bytes, sf: Int) -> Unit = {
   }
 }
 
-fn flagbit(mut out: Bytes, b: Int) -> Unit = {
+fn flagbit(mut out: Buf, b: Int) -> Unit = {
   g(out, l_f())
   if b > 0 then {
     k(out, b)
@@ -311,12 +556,83 @@ fn flagbit(mut out: Bytes, b: Int) -> Unit = {
   o(out, 131)
 }
 
-fn flip(mut out: Bytes) -> Unit = {
+fn flip(mut out: Buf) -> Unit = {
   k(out, 1)
   o(out, 133)
 }
 
-fn cond(mut out: Bytes, c: Int) -> Unit = {
+// What the last instruction that made flags in this block worked on stays in
+// l_fu and l_fw, and byte 42 of the state says what it was: 1 a comparison, 3
+// an addition, 5 a logical result, one more when of 64 bits, 0 when not known.
+// Byte 43 says whether the flags themselves are wanted: 1 when nothing will
+// read them (unread), so they are not made.
+fn kept(mut out: Buf, kind: Int) -> Unit = bytes.put_int(out, 42, kind, U8)
+
+// Whether the condition c can be read from what is kept.
+fn follows(kind: Int, c: Int) -> Bool = {
+  let what = int.bshr(c, 1)
+  if kind == 0 or what == 3 or what == 7 then false
+  else if kind >= 3 and (what == 1 or what == 4) then false
+  else if kind >= 3 and kind <= 4 and what >= 5 then false
+  else true
+}
+
+// The condition c, which follows from what is kept, as an i32.
+fn followed(mut out: Buf, c: Int) -> Unit = {
+  let kind = bits.byte(out, 42)
+  let sf = (kind + 1) % 2
+  let what = int.bshr(c, 1)
+  if what == 0 or what == 2 then {
+    g(out, l_fu())
+    if kind <= 4 then {
+      g(out, l_fw())
+      o(out, if kind <= 2 then 125 else 124)
+    }
+    if what == 0 then fit(out, sf) else if sf == 0 then o(out, 196)
+    k(out, 0)
+    o(out, if what == 0 then 81 else 83)
+  } else {
+    g(out, l_fu())
+    if what >= 5 and sf == 0 then o(out, 196)
+    if kind <= 2 then {
+      g(out, l_fw())
+      if what >= 5 and sf == 0 then o(out, 196)
+    } else k(out, 0)
+    o(out, match what {
+      1 => 90,
+      4 => 86,
+      5 => 89,
+      _ => 85,
+    })
+  }
+  if int.band(c, 1) == 1 then o(out, 69)
+}
+
+// Makes the flags after all, from what is kept.
+fn made(mut out: Buf) -> Unit = {
+  let kind = bits.byte(out, 42)
+  let sf = (kind + 1) % 2
+  if kind != 0 and bits.byte(out, 43) == 1 then {
+    if kind <= 4 then {
+      g(out, l_fu())
+      s(out, l_u())
+      g(out, l_fw())
+      if kind <= 2 then invert(out, sf)
+      s(out, l_v())
+      k(out, if kind <= 2 then 1 else 0)
+      s(out, l_w())
+      addc(out, sf)
+    } else {
+      g(out, l_fu())
+      s(out, l_v())
+      nz(out, sf)
+    }
+    wflags(out)
+    bytes.put_int(out, 43, 0, U8)
+  }
+}
+
+fn cond(mut out: Buf, c: Int) -> Unit = if follows(bits.byte(out, 42), c) then followed(out, c) else {
   rflags(out)
   s(out, l_f())
   match int.bshr(c, 1) {
@@ -351,7 +667,7 @@ fn cond(mut out: Bytes, c: Int) -> Unit = {
   o(out, 167)
 }
 
-fn shift(mut out: Bytes, kind: Int, amount: Int, sf: Int) -> Unit = match kind {
+fn shift(mut out: Buf, kind: Int, amount: Int, sf: Int) -> Unit = match kind {
   0 => {
     if amount > 0 then {
       k(out, amount)
@@ -383,7 +699,7 @@ fn shift(mut out: Bytes, kind: Int, amount: Int, sf: Int) -> Unit = match kind {
   },
 }
 
-fn extend(mut out: Bytes, n: Int, option: Int, amount: Int) -> Unit = {
+fn extend(mut out: Buf, n: Int, option: Int, amount: Int) -> Unit = {
   rx(out, n)
   match option {
     0 => {
@@ -406,13 +722,13 @@ fn extend(mut out: Bytes, n: Int, option: Int, amount: Int) -> Unit = {
   }
 }
 
-fn invert(mut out: Bytes, sf: Int) -> Unit = {
+fn invert(mut out: Buf, sf: Int) -> Unit = {
   k(out, -1)
   o(out, 133)
   fit(out, sf)
 }
 
-fn sum(mut out: Bytes, sf: Int) -> Unit = {
+fn sum(mut out: Buf, sf: Int) -> Unit = {
   g(out, l_u())
   g(out, l_v())
   o(out, 124)
@@ -421,14 +737,41 @@ fn sum(mut out: Bytes, sf: Int) -> Unit = {
   fit(out, sf)
 }
 
-fn with_flags(mut out: Bytes, sf: Int, d: Int) -> Unit = {
-  addc(out, sf)
-  wflags(out)
-  g(out, l_s())
-  wx(out, d)
+fn with_flags(mut out: Buf, sf: Int, d: Int, kind: Int) -> Unit = {
+  if kind != 0 then {
+    g(out, l_u())
+    s(out, l_fu())
+    g(out, l_v())
+    if kind == 1 then invert(out, sf)
+    s(out, l_fw())
+    kept(out, kind + sf)
+  } else kept(out, 0)
+  if kind != 0 and bits.byte(out, 43) == 1 then {
+    g(out, l_fu())
+    g(out, l_fw())
+    o(out, if kind == 1 then 125 else 124)
+    fit(out, sf)
+    wx(out, d)
+  } else {
+    addc(out, sf)
+    wflags(out)
+    g(out, l_s())
+    wx(out, d)
+  }
 }
 
-fn emit(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = match bits.field(i, 25, 4) {
+// The flags of the logical result in l_v.
+fn logical_flags(mut out: Buf, sf: Int) -> Unit = {
+  g(out, l_v())
+  s(out, l_fu())
+  kept(out, 5 + sf)
+  if bits.byte(out, 43) != 1 then {
+    nz(out, sf)
+    wflags(out)
+  }
+}
+
+fn emit(mut out: Buf, i: Int, here: Int, j: Int) -> Int = match bits.field(i, 25, 4) {
   8 => immediate(out, i, here),
   9 => immediate(out, i, here),
   10 => branch(out, i, here, j),
@@ -447,7 +790,7 @@ fn emit(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = match bits.field(i, 
   _ => 0,
 }
 
-fn immediate(mut out: Bytes, i: Int, here: Int) -> Int = {
+fn immediate(mut out: Buf, i: Int, here: Int) -> Int = {
   let sf = bits.bit(i, 31)
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
@@ -464,7 +807,7 @@ fn immediate(mut out: Bytes, i: Int, here: Int) -> Int = {
       s(out, l_v())
       k(out, if sub then 1 else 0)
       s(out, l_w())
-      if bits.bit(i, 29) == 1 then with_flags(out, sf, d)
+      if bits.bit(i, 29) == 1 then with_flags(out, sf, d, if sub then 1 else 3)
       else {
         sum(out, sf)
         wxs(out, d)
@@ -496,8 +839,7 @@ fn immediate(mut out: Bytes, i: Int, here: Int) -> Int = {
           _ => {
             o(out, 131)
             s(out, l_v())
-            nz(out, sf)
-            wflags(out)
+            logical_flags(out, sf)
             g(out, l_v())
             wx(out, d)
           },
@@ -551,7 +893,7 @@ fn immediate(mut out: Bytes, i: Int, here: Int) -> Int = {
   }
 }
 
-fn address(mut out: Bytes, i: Int, here: Int) -> Int = {
+fn address(mut out: Buf, i: Int, here: Int) -> Int = {
   let imm = bits.sx(int.bor(int.bshl(bits.field(i, 5, 19), 2), bits.field(i, 29, 2)), 21)
   let d = bits.field(i, 0, 5)
   k(out, if bits.bit(i, 31) == 1 then bits.add(int.band(here, int.bnot(4095)), int.bshl(imm, 12)) else bits.add(here, imm))
@@ -559,7 +901,7 @@ fn address(mut out: Bytes, i: Int, here: Int) -> Int = {
   1
 }
 
-fn bitfield(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int) -> Int = {
+fn bitfield(mut out: Buf, i: Int, sf: Int, d: Int, n: Int) -> Int = {
   let opc = bits.field(i, 29, 2)
   let nbit = bits.bit(i, 22)
   let immr = bits.field(i, 16, 6)
@@ -618,12 +960,10 @@ fn bitfield(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int) -> Int = {
 
 fn target(here: Int, imm: Int, width: Int) -> Int = bits.add(here, bits.sx(imm, width) * 4)
 
-fn choose(mut out: Bytes, taken: Int, here: Int) -> Unit = {
-  k(out, taken)
-  k(out, here + 4)
-}
 
-fn branch(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+// Leaves where it goes on the stack, or for a branch on a condition (is_choice)
+// the condition, as an i32.
+fn branch(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let top = bits.field(i, 26, 6)
   if top == 5 then {
     k(out, target(here, bits.field(i, 0, 26), 26))
@@ -636,9 +976,7 @@ fn branch(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     2
   }
   else if bits.field(i, 24, 8) == 84 and bits.bit(i, 4) == 0 then {
-    choose(out, target(here, bits.field(i, 5, 19), 19), here)
     cond(out, bits.field(i, 0, 4))
-    o(out, 27)
     2
   }
   else if bits.field(i, 24, 8) == 212 then {
@@ -653,32 +991,28 @@ fn branch(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
       g(out, l_rb())
       k(out, 0)
       wasm.access(out, 55, 3, 288)
-      g(out, l_done())
+      g(out, l_left())
       k(out, j + 1)
-      o(out, 124)
-      o(out, 15)
+      o(out, 125)
+      go_out(out)
       3
     } else 0
   }
   else if bits.field(i, 22, 10) == 852 then system(out, i)
   else if bits.field(i, 25, 6) == 26 then {
-    choose(out, target(here, bits.field(i, 5, 19), 19), here)
     rxv(out, bits.field(i, 0, 5), bits.bit(i, 31))
     o(out, 80)
     if bits.bit(i, 24) == 1 then o(out, 69)
-    o(out, 27)
     2
   }
   else if bits.field(i, 25, 6) == 27 then {
     let b = bits.bit(i, 31) * 32 + bits.field(i, 19, 5)
-    choose(out, target(here, bits.field(i, 5, 14), 14), here)
     rx(out, bits.field(i, 0, 5))
     k(out, b)
     o(out, 136)
     k(out, 1)
     o(out, 131)
     if bits.bit(i, 24) == 0 then o(out, 80) else o(out, 167)
-    o(out, 27)
     2
   }
   else if bits.field(i, 25, 7) == 107 and bits.field(i, 0, 5) == 0 and bits.field(i, 10, 6) == 0 and bits.field(i, 16, 5) == 31 and bits.field(i, 21, 4) <= 2 then {
@@ -694,7 +1028,7 @@ fn branch(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   else 0
 }
 
-fn system(mut out: Bytes, i: Int) -> Int = {
+fn system(mut out: Buf, i: Int) -> Int = {
   let read = bits.bit(i, 21) == 1
   let op0 = bits.field(i, 19, 2)
   let op1 = bits.field(i, 16, 3)
@@ -702,7 +1036,9 @@ fn system(mut out: Bytes, i: Int) -> Int = {
   let crm = bits.field(i, 8, 4)
   let op2 = bits.field(i, 5, 3)
   let t = bits.field(i, 0, 5)
-  if op0 == 0 then {
+  // CFINV, XAFLAG and AXFLAG, which only the interpreter does.
+  if op0 == 0 and op1 == 0 and crn == 4 and op2 <= 2 then 0
+  else if op0 == 0 then {
     if op1 == 3 and crn == 3 and op2 == 2 then {
       k(out, 0)
       regstore(out, cpu.at_reserved())
@@ -768,13 +1104,14 @@ fn system(mut out: Bytes, i: Int) -> Int = {
       k(out, 15)
       o(out, 131)
       wflags(out)
+      kept(out, 0)
       1
     },
     _ => 0,
   }
 }
 
-fn memory(mut out: Bytes, i: Int, here: Int, j: Int) -> Int =
+fn memory(mut out: Buf, i: Int, here: Int, j: Int) -> Int =
   if bits.field(i, 27, 3) == 3 and bits.field(i, 24, 2) == 0 then literal(out, i, here, j)
   else if bits.field(i, 24, 6) == 8 then exclusive(out, i, here, j)
   else if bits.field(i, 27, 3) == 5 then pair(out, i, here, j)
@@ -783,7 +1120,7 @@ fn memory(mut out: Bytes, i: Int, here: Int, j: Int) -> Int =
   else if bits.bit(i, 31) == 0 and bits.field(i, 24, 6) == 13 and bits.bit(i, 21) == 0 then one_lane(out, i, here, j)
   else 0
 
-fn literal(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn literal(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let a = target(here, bits.field(i, 5, 19), 19)
   let t = bits.field(i, 0, 5)
   let opc = bits.field(i, 30, 2)
@@ -804,7 +1141,7 @@ fn literal(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   }
 }
 
-fn pair(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn pair(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let opc = bits.field(i, 30, 2)
   let vector = bits.bit(i, 26) == 1
   let mode = bits.field(i, 23, 2)
@@ -847,10 +1184,10 @@ fn pair(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     } else {
       ea(out)
       rx(out, t)
-      wasm.access(out, store_op(w), 0, 0)
+      gaccess(out, store_op(w), 0)
       ea(out)
       rx(out, t2)
-      wasm.access(out, store_op(w), 0, w)
+      gaccess(out, store_op(w), w)
     }
     if mode == 1 or mode == 3 then {
       g(out, l_p())
@@ -862,7 +1199,7 @@ fn pair(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   }
 }
 
-fn single(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn single(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let sz = bits.field(i, 30, 2)
   let vector = bits.bit(i, 26) == 1
   let opc = bits.field(i, 22, 2)
@@ -908,7 +1245,7 @@ fn single(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
       0 => {
         ea(out)
         rx(out, t)
-        wasm.access(out, store_op(w), 0, 0)
+        gaccess(out, store_op(w), 0)
       },
       1 => {
         gload(out, w, false, 0)
@@ -934,7 +1271,7 @@ fn single(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   }
 }
 
-fn register(mut out: Bytes, i: Int) -> Int = {
+fn register(mut out: Buf, i: Int) -> Int = {
   let sf = bits.bit(i, 31)
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
@@ -956,7 +1293,7 @@ fn register(mut out: Bytes, i: Int) -> Int = {
       k(out, 1)
       o(out, 131)
       s(out, l_w())
-      if bits.bit(i, 29) == 1 then with_flags(out, sf, d)
+      if bits.bit(i, 29) == 1 then with_flags(out, sf, d, 0)
       else {
         sum(out, sf)
         wx(out, d)
@@ -980,6 +1317,7 @@ fn register(mut out: Bytes, i: Int) -> Int = {
       k(out, bits.field(i, 0, 4))
       o(out, 11)
       wflags(out)
+      kept(out, 0)
       1
     },
     4 => if bits.bit(i, 11) != 0 or bits.bit(i, 29) != 0 then 0 else {
@@ -1013,7 +1351,7 @@ fn register(mut out: Bytes, i: Int) -> Int = {
   }
 }
 
-fn logical(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
+fn logical(mut out: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
   let amount = bits.field(i, 10, 6)
   if sf == 0 and amount >= 32 then 0
   else {
@@ -1039,8 +1377,7 @@ fn logical(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
       _ => {
         o(out, 131)
         s(out, l_v())
-        nz(out, sf)
-        wflags(out)
+        logical_flags(out, sf)
         g(out, l_v())
         wx(out, d)
       },
@@ -1049,7 +1386,7 @@ fn logical(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
   }
 }
 
-fn arithmetic(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
+fn arithmetic(mut out: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
   let extended = bits.bit(i, 21) == 1
   let kind = bits.field(i, 22, 2)
   let amount = bits.field(i, 10, 6)
@@ -1073,7 +1410,7 @@ fn arithmetic(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
     s(out, l_v())
     k(out, if sub then 1 else 0)
     s(out, l_w())
-    if bits.bit(i, 29) == 1 then with_flags(out, sf, d)
+    if bits.bit(i, 29) == 1 then with_flags(out, sf, d, if sub then 1 else 3)
     else {
       sum(out, sf)
       if extended then wxs(out, d) else wx(out, d)
@@ -1082,7 +1419,7 @@ fn arithmetic(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
   }
 }
 
-fn two_source(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = match bits.field(i, 10, 6) {
+fn two_source(mut out: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = match bits.field(i, 10, 6) {
   2 => {
     rxv(out, n, sf)
     s(out, l_u())
@@ -1161,7 +1498,7 @@ fn two_source(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
   } else 0,
 }
 
-fn bswap(mut out: Bytes) -> Unit = {
+fn bswap(mut out: Buf) -> Unit = {
   let bytes2 = 71777214294589695
   let halves = 281470681808895
   g(out, l_u())
@@ -1191,7 +1528,7 @@ fn bswap(mut out: Bytes) -> Unit = {
   o(out, 137)
 }
 
-fn swap_step(mut out: Bytes, mask: Int, width: Int) -> Unit = {
+fn swap_step(mut out: Buf, mask: Int, width: Int) -> Unit = {
   g(out, l_u())
   k(out, width)
   o(out, 136)
@@ -1206,14 +1543,14 @@ fn swap_step(mut out: Bytes, mask: Int, width: Int) -> Unit = {
   s(out, l_u())
 }
 
-fn reverse_bits(mut out: Bytes) -> Unit = {
+fn reverse_bits(mut out: Buf) -> Unit = {
   swap_step(out, 6148914691236517205, 1)
   swap_step(out, 3689348814741910323, 2)
   swap_step(out, 1085102592571150095, 4)
   bswap(out)
 }
 
-fn one_source(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
+fn one_source(mut out: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
   if mm != 0 then 0
   else match bits.field(i, 10, 6) {
     0 => {
@@ -1290,7 +1627,7 @@ fn one_source(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int =
     _ => 0,
   }
 
-fn umulh(mut out: Bytes) -> Unit = {
+fn umulh(mut out: Buf) -> Unit = {
   g(out, l_u())
   k(out, low32())
   o(out, 131)
@@ -1350,7 +1687,7 @@ fn umulh(mut out: Bytes) -> Unit = {
   o(out, 124)
 }
 
-fn three_source(mut out: Bytes, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
+fn three_source(mut out: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Int = {
   let ra = bits.field(i, 10, 5)
   let minus = bits.bit(i, 15) == 1
   let op = bits.field(i, 21, 3)
@@ -1435,57 +1772,201 @@ fn successors(i: Int, here: Int) -> List[Int] = {
   else []
 }
 
-fn readable(m: Bytes, pc: Int) -> Bool = pc >= 4096 and pc <= bytes.len(m) - 4 and int.band(pc, 3) == 0
+fn readable(m: Span, pc: Int) -> Bool = int.band(pc, 3) == 0 and pages.at(m, pc) >= 0
 
-fn loaded_from(m: Bytes, pc: Int, n: Int, back: Int) -> List[Int] =
+fn code_at(m: Span, pc: Int) -> Int = if readable(m, pc) then cpu.fetch(m, pc) else 0
+
+fn loaded_from(m: Span, pc: Int, n: Int, back: Int) -> List[Int] =
   if back > 3 or pc - 4 * back - 4 < 4096 then []
   else {
     let at = pc - 4 * back
-    let i = bytes.get_u32_le(m, at) ?? 0
+    let i = code_at(m, at)
     if bits.field(i, 22, 10) == 997 and bits.field(i, 0, 5) == n then {
-      let p = bytes.get_u32_le(m, at - 4) ?? 0
+      let p = code_at(m, at - 4)
       if bits.bit(p, 31) == 1 and bits.field(p, 24, 5) == 16 and bits.field(p, 0, 5) == bits.field(i, 5, 5) then {
         let page = at - 4 - int.band(at - 4, 4095) + bits.sx(bits.field(p, 5, 19) * 4 + bits.field(p, 29, 2), 21) * 4096
-        let t = bytes.get_i64_le(m, page + bits.field(i, 10, 12) * 8) ?? 0
+        let slot = page + bits.field(i, 10, 12) * 8
+        let t = if pages.at(m, slot) < 0 then 0 else frames.i64(pages.at(m, slot))
         if readable(m, t) then [t] else []
       } else []
     } else loaded_from(m, pc, n, back + 1)
   }
 
-fn hinted(m: Bytes, i: Int, pc: Int) -> List[Int] =
+fn hinted(m: Span, i: Int, pc: Int) -> List[Int] =
   if bits.field(i, 25, 7) == 107 and bits.field(i, 21, 4) == 0 and bits.field(i, 16, 5) == 31 and bits.field(i, 10, 6) == 0 and bits.field(i, 0, 5) == 0 then loaded_from(m, pc, bits.field(i, 5, 5), 1)
   else []
 
-fn grow(m: Bytes, head: Int, pc: Int, j: Int, mut out: Bytes) -> Piece = {
-  if not readable(m, pc) then {
+// The code past a block that was read to see that no flag of the block is.
+// What is done with it holds only while that code stays as it is, so it counts
+// among the unit's.
+var LOOKED: List[(Int, Int)] = []
+
+// The last place in the block that reads a condition from what is kept, of
+// flags that are not made: a block that ends before it makes them after all.
+var UNTIL: Int = 0
+
+// The ways out of the block being made at a branch it goes on past: where in its
+// code, and to where.
+var SIDES: List[(Int, Int)] = []
+
+// The places reached by a jump so far, where a block is to begin.
+var JOINS: Map[Int, Int] = map.new()
+
+fn most_sides() -> Int = 6
+
+// A block goes on past a branch forward on a condition, with the registers it
+// has at hand, unless a block is to begin there.
+fn goes_on(i: Int, pc: Int, j: Int) -> Bool =
+  is_choice(i) and (list.first(successors(i, pc)) ?? 0) > pc + 4 and j + 1 < longest_block() and list.len(SIDES) < most_sides() and not map.contains(JOINS, pc + 4)
+
+fn looks() -> Int = 24
+
+// What an instruction does with the flags: 0 nothing, and it cannot leave for
+// the interpreter; 1 nothing; 2 writes all of them and reads none; 3 reads a
+// condition; 4 reads a condition, then writes them all; 5 is a branch that
+// leaves them; 6 may read them or is not known.
+fn with_them(i: Int) -> Int = {
+  let class = bits.field(i, 25, 4)
+  let top = bits.field(i, 24, 5)
+  if class == 8 or class == 9 then match bits.field(i, 23, 3) {
+    2 => if bits.bit(i, 29) == 1 then 2 else 0,
+    3 => 6,
+    4 => if bits.field(i, 29, 2) == 3 then 2 else 0,
+    _ => 0,
+  }
+  else if class == 5 or class == 13 then {
+    if bits.bit(i, 28) == 0 and bits.bit(i, 24) == 0 then if bits.field(i, 29, 2) == 3 then 2 else 0
+    else if bits.bit(i, 28) == 0 then if bits.bit(i, 29) == 1 then 2 else 0
+    else match bits.field(i, 21, 4) {
+      2 => 4,
+      4 => 3,
+      6 => if bits.bit(i, 29) == 0 then 0 else 6,
+      _ => if bits.bit(i, 24) == 1 then 0 else 6,
+    }
+  }
+  else if class == 10 or class == 11 then {
+    if bits.field(i, 24, 8) == 84 and bits.bit(i, 4) == 0 then 3
+    else if bits.field(i, 26, 5) == 5 or bits.field(i, 25, 6) == 26 or bits.field(i, 25, 6) == 27 then 5
+    else 6
+  }
+  else if class == 4 or class == 6 or class == 12 or class == 14 then 1
+  else if class == 7 or class == 15 then {
+    if top == 30 and bits.bit(i, 21) == 1 and bits.bit(i, 10) == 1 and bits.bit(i, 31) == 0 then 6
+    else if bits.field(i, 24, 8) == 30 and bits.bit(i, 21) == 1 and bits.field(i, 10, 4) == 8 and bits.field(i, 0, 3) == 0 then 2
+    else 1
+  }
+  else 6
+}
+
+fn is_condition_branch(i: Int) -> Bool = bits.field(i, 24, 8) == 84
+
+// Whether the flags made before pc are written again before anything reads them
+// as flags, on every way on. While near, in the same block and with nothing
+// between that could leave for the interpreter, a condition that follows from
+// what is kept (kind) is no such read. room is how much of the block is left.
+fn unread(m: Span, pc: Int, kind: Int, near: Bool, room: Int, left: Int) -> Bool =
+  if left <= 0 or not readable(m, pc) then false
+  else if near and room <= 0 then unread(m, pc, kind, false, 0, left)
+  else {
+    let i = cpu.fetch(m, pc)
+    LOOKED = LOOKED + [(pc, pc + 4)]
+    if near and (with_them(i) == 3 or with_them(i) == 4) then UNTIL = pc
+    match with_them(i) {
+      0 => unread(m, pc + 4, kind, near, room - 1, left - 1),
+      1 => unread(m, pc + 4, kind, false, 0, left - 1),
+      2 => true,
+      3 => if not near or not follows(kind, bits.field(i, if is_condition_branch(i) then 0 else 12, 4)) then false
+        else if is_condition_branch(i) then both_unread(m, i, pc, kind, true, room, left)
+        else unread(m, pc + 4, kind, true, room - 1, left - 1),
+      4 => near and follows(kind, bits.field(i, 12, 4)),
+      5 => if bits.field(i, 26, 5) == 5 then unread(m, target(pc, bits.field(i, 0, 26), 26), kind, false, 0, left - 1) else both_unread(m, i, pc, kind, near, room, left),
+      _ => false,
+    }
+  }
+
+fn both_unread(m: Span, i: Int, pc: Int, kind: Int, near: Bool, room: Int, left: Int) -> Bool = {
+  let far_way = list.first(successors(i, pc)) ?? 0
+  unread(m, far_way, kind, false, 0, left / 2) and unread(m, pc + 4, kind, near and far_way > pc + 4, room - 1, left / 2)
+}
+
+// What i would keep (kept), if it makes flags whose conditions can follow.
+fn keeps(i: Int) -> Int = {
+  let sf = bits.bit(i, 31)
+  if with_them(i) != 2 or bits.field(i, 25, 4) == 7 or bits.field(i, 25, 4) == 15 then 0
+  else if (bits.field(i, 25, 4) == 8 or bits.field(i, 25, 4) == 9) and bits.field(i, 23, 3) == 4 then 5 + sf
+  else if (bits.field(i, 25, 4) == 5 or bits.field(i, 25, 4) == 13) and bits.bit(i, 24) == 0 then 5 + sf
+  else (if bits.bit(i, 30) == 1 then 1 else 3) + sf
+}
+
+fn piece_of(head: Int, out: Span, j: Int, tail: Bool, next: List[Int], end: Int, last: Int) -> Piece =
+  { head: head, code: bytes.to_bytes(out), used: bytes.new(), len: j, tail: tail, next: next, end: end, looked: [], sides: [], last: last }
+
+// Ends a block before pc with where the guest goes on, there.
+fn cut(head: Int, pc: Int, j: Int, mut out: Buf) -> Piece = {
+  if UNTIL >= pc then made(out)
+  k(out, pc)
+  piece_of(head, out, j, true, [pc], pc, 0)
+}
+
+fn grow(m: Span, head: Int, pc: Int, j: Int, mut out: Buf) -> Piece =
+  if j >= longest_block() or (j > 0 and list.any(SIDES, ((_, t)) => t == pc)) then cut(head, pc, j, out)
+  else if not readable(m, pc) then {
+    made(out)
     leave(out, pc, j)
-    { head: head, code: out, used: bytes.new(), len: j, tail: false, next: [], end: pc }
+    piece_of(head, out, j, false, [], pc, 0)
   } else {
-    let i = bytes.get_u32_le(m, pc) ?? 0
-    var piece = bytes.slice(out, 0, state_size())
+    let i = cpu.fetch(m, pc)
+    var piece = bytes.thaw(bytes.slice(out, 0, state_size()))
+    let keeping = keeps(i)
+    if keeping != 0 then {
+      let (had, before) = (LOOKED, UNTIL)
+      UNTIL = 0
+      let skip = unread(m, pc + 4, keeping, true, longest_block() - j - 1, looks())
+      if not skip then {
+        LOOKED = had
+        UNTIL = 0
+      }
+      bytes.put_int(piece, 43, if skip then 1 else 0, U8)
+    }
     let kind = emit(piece, i, pc, j)
     if kind == 0 then {
+      made(out)
       leave(out, pc, j)
-      { head: head, code: out, used: bytes.new(), len: j, tail: false, next: [], end: pc }
+      piece_of(head, out, j, false, [], pc, 0)
     } else {
       bytes.copy_from(out, piece, 0, 0, state_size())
       bytes.append_bytes(out, bytes.slice(piece, state_size(), bytes.len(piece)))
-      if kind == 1 then {
-        if j + 1 >= longest_block() then {
-          k(out, pc + 4)
-          { head: head, code: out, used: bytes.new(), len: j + 1, tail: true, next: [pc + 4], end: pc + 4 }
-        } else grow(m, head, pc + 4, j + 1, out)
+      if kind == 1 then grow(m, head, pc + 4, j + 1, out)
+      else if kind == 2 and goes_on(i, pc, j) then {
+        o(out, 4)
+        o(out, 64)
+        let dirty = changed(out)
+        flush(out, dirty)
+        g(out, l_left())
+        k(out, j + 1)
+        o(out, 125)
+        s(out, l_left())
+        SIDES = SIDES + [(bytes.len(out) - state_size(), list.first(successors(i, pc)) ?? 0)]
+        o(out, 11)
+        grow(m, head, pc + 4, j + 1, out)
       }
-      else if kind == 2 then { head: head, code: out, used: bytes.new(), len: j + 1, tail: true, next: successors(i, pc) + hinted(m, i, pc), end: pc + 4 }
-      else { head: head, code: out, used: bytes.new(), len: j + 1, tail: false, next: [pc + 4], end: pc + 4 }
+      else if kind == 2 then {
+        if UNTIL > pc then made(out)
+        piece_of(head, out, j + 1, true, successors(i, pc) + hinted(m, i, pc), pc + 4, i)
+      }
+      else piece_of(head, out, j + 1, false, [pc + 4], pc + 4, 0)
     }
   }
-}
 
-fn block(m: Bytes, head: Int, preset: Bytes) -> Option[Piece] = {
-  var out = bytes.slice(preset, 0, state_size())
+fn block(m: Span, head: Int, preset: Bytes) -> Option[Piece] = {
+  var out = bytes.thaw(bytes.slice(preset, 0, state_size()))
+  LOOKED = []
+  UNTIL = 0
+  SIDES = []
   let p = grow(m, head, head, 0, out)
-  if p.len == 0 then none else some({ ...p, code: bytes.slice(p.code, state_size(), bytes.len(p.code)), used: bytes.slice(p.code, 0, state_size()) })
+  let looked = LOOKED
+  let sides = SIDES
+  if p.len == 0 then none else some({ ...p, looked: looked, sides: sides, code: bytes.slice(p.code, state_size(), bytes.len(p.code)), used: bytes.slice(p.code, 0, state_size()) })
 }
 
 fn most_places() -> Int = 6
@@ -1494,16 +1975,20 @@ fn near(h: Int, places: List[Int]) -> Bool = list.any(places, (a) => int.abs(h -
 
 fn placed(heads: List[Int]) -> List[Int] = list.fold(heads, [], (acc, h) => if near(h, acc) then acc else acc + [h])
 
-fn most_far() -> Int = 8
+fn unit_budget() -> Int = 512
 
-fn far(h: Int, start: Int) -> Bool = int.abs(h - start) >= reach()
-
-fn admits(m: Bytes, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, seen: List[Int], places: List[Int], found: List[Piece]) -> Bool =
+fn admits(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, seen: List[Int], places: List[Int], found: List[Piece]) -> Bool =
   if list.contains(seen, h) or not readable(m, h) then false
-  else if far(h, start) then (near(h, places) or list.len(places) < most_places()) and list.len(list.filter(found, (p) => far(p.head, start))) < most_far()
-  else (h == start or not map.contains(done, h)) and list.len(list.filter(found, (p) => not far(p.head, start))) < most_blocks()
+  else if h != start and map.contains(done, h) then false
+  else if not near(h, places) and list.len(places) >= most_places() then false
+  else list.fold(found, 0, (a, p) => a + p.len) < unit_budget()
 
-fn gather(m: Bytes, start: Int, heat: Map[Int, Int], done: Map[Int, Int], queue: List[Int], later: List[Int], seen: List[Int], places: List[Int], found: List[Piece]) -> List[Piece] =
+fn called(m: Span, p: Piece) -> List[Int] = {
+  let i = p.last
+  if bits.field(i, 26, 6) == 37 then [target(p.end - 4, bits.field(i, 0, 26), 26)] else []
+}
+
+fn gather(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], queue: List[Int], later: List[Int], seen: List[Int], places: List[Int], found: List[Piece]) -> List[Piece] =
   match queue {
     [h, ..rest] => step(m, start, heat, done, h, rest, later, seen, places, found),
     [] => match later {
@@ -1512,21 +1997,146 @@ fn gather(m: Bytes, start: Int, heat: Map[Int, Int], done: Map[Int, Int], queue:
     },
   }
 
-fn step(m: Bytes, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, queue: List[Int], later: List[Int], seen: List[Int], places: List[Int], found: List[Piece]) -> List[Piece] =
+fn step(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, queue: List[Int], later: List[Int], seen: List[Int], places: List[Int], found: List[Piece]) -> List[Piece] =
   if not admits(m, start, heat, done, h, seen, places, found) then gather(m, start, heat, done, queue, later, seen, places, found)
   else match block(m, h, bytes.zeros(48)) {
     none => gather(m, start, heat, done, queue, later, seen + [h], places, found),
     some(p) => {
-      let (out, inside) = list.partition(p.next, (t) => far(t, start))
-      let (first, rest) = list.partition(out, (t) => t == p.end or list.len(p.next) == 1)
-      let (warm, cold) = list.partition(out, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
-      let next = if far(h, start) then first + later + rest else warm + later + cold
-      gather(m, start, heat, done, queue + inside, next, seen + [h], placed(places + [h]), found + [p])
+      let callees = called(m, p)
+      let own = list.filter(p.next + list.map(p.sides, ((_, t)) => t), (t) => not list.contains(callees, t))
+      let (warm, cold) = list.partition(own, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
+      gather(m, start, heat, done, queue + warm, later + cold, seen + [h], placed(places + [h]), found + [p])
     },
   }
 
-fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, Int]) -> Option[Built] = {
+fn is_choice(i: Int) -> Bool = bits.field(i, 24, 8) == 84 or bits.field(i, 25, 6) == 26 or bits.field(i, 25, 6) == 27
+
+// BL and BLR; RET.
+fn is_call(i: Int) -> Bool = bits.field(i, 26, 6) == 37 or (bits.field(i, 25, 7) == 107 and bits.field(i, 21, 4) == 1)
+
+fn is_return(i: Int) -> Bool = bits.field(i, 25, 7) == 107 and bits.field(i, 21, 4) == 2
+
+// Where in the table of code the unit for l_pc is, or below 0: the space's
+// cache of them is asked first, then the host.
+fn where_to(mut code: Buf) -> Unit = {
+  g(code, l_rb())
+  wasm.access(code, 40, 2, 400)
+  o(code, 173)
+  s(code, l_w())
+  g(code, l_w())
+  g(code, l_pc())
+  k(code, 2)
+  o(code, 136)
+  k(code, 65535)
+  o(code, 131)
+  k(code, 4)
+  o(code, 134)
+  o(code, 124)
+  s(code, l_t())
+  g(code, l_w())
+  o(code, 80)
+  o(code, 69)
+  g(code, l_t())
+  o(code, 167)
+  wasm.access(code, 41, 3, 0)
+  g(code, l_pc())
+  o(code, 81)
+  o(code, 113)
+  o(code, 4)
+  o(code, 126)
+  g(code, l_t())
+  o(code, 167)
+  wasm.access(code, 41, 3, 8)
+  o(code, 5)
+  g(code, l_pc())
+  o(code, 16)
+  wasm.uleb(code, 0)
+  o(code, 172)
+  o(code, 11)
+}
+
+// A guest's call, as one of the unit at l_pc: when that comes back with the
+// guest where the call returns to, the block after it is next. When it comes
+// back because the kernel is to go on, so does this one. leaves is how far out
+// the way to another unit is.
+fn called_unit(mut code: Buf, leaves: Int) -> Unit = {
+  g(code, l_depth())
+  k(code, deepest())
+  o(code, 83)
+  o(code, 4)
+  o(code, 64)
+  where_to(code)
+  s(code, l_a())
+  g(code, l_a())
+  k(code, 0)
+  o(code, 83)
+  wasm.br_if(code, leaves + 1)
+  g(code, l_mb())
+  g(code, l_fb())
+  g(code, l_left())
+  g(code, l_pc())
+  g(code, l_depth())
+  k(code, 1)
+  o(code, 124)
+  pass_carried(code)
+  g(code, l_a())
+  o(code, 167)
+  o(code, 17)
+  wasm.uleb(code, 0)
+  wasm.uleb(code, 0)
+  for n in list.reverse(carried_regs()) {
+    o(code, 189)
+    s(code, l_cache(n))
+  }
+  s(code, l_t())
+  g(code, l_t())
+  k(code, 1)
+  o(code, 131)
+  o(code, 167)
+  o(code, 4)
+  o(code, 64)
+  g(code, l_t())
+  pass_carried(code)
+  o(code, 15)
+  o(code, 11)
+  g(code, l_t())
+  k(code, 1)
+  o(code, 135)
+  s(code, l_left())
+  regload(code, 256)
+  s(code, l_pc())
+  o(code, 11)
+}
+
+// A guest's return goes back to the unit that waits, if one does, wherever the
+// guest goes: that unit looks.
+fn returned(mut code: Buf) -> Unit = {
+  g(code, l_depth())
+  k(code, 0)
+  o(code, 85)
+  o(code, 4)
+  o(code, 64)
+  g(code, l_rb())
+  g(code, l_pc())
+  wasm.access(code, 55, 3, 256)
+  g(code, l_left())
+  k(code, 1)
+  o(code, 134)
+  pass_carried(code)
+  o(code, 15)
+  o(code, 11)
+}
+
+// Spans in order, those that touch as one.
+fn joined(spans: List[(Int, Int)]) -> List[(Int, Int)] = list.fold(spans, [], (acc, (a, b)) => match list.last(acc) {
+  some((x, y)) if y >= a => list.take(acc, list.len(acc) - 1) + [(x, int.max(y, b))],
+  _ => acc + [(a, b)],
+})
+
+fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, Int]) -> Option[Built] = {
+  JOINS = heat
   let pieces = gather(m, start, heat, done, [start], [], [], [], [])
+  JOINS = map.new()
   if pieces == [] then none
   else {
     let heads = list.map(pieces, (p) => p.head)
@@ -1537,33 +2147,27 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     let places = placed(heads)
     let groups = list.map(places, (a) => (a, list.enumerate(pieces) |> list.filter(((_, p)) => (list.find(places, (b) => int.abs(p.head - b) < reach()) ?? start) == a)))
     let index_of = list.enumerate(pieces) |> list.fold(map.new(), (acc, (idx, p)) => map.set(acc, p.head, idx))
-    var preset = bytes.zeros(48)
-    var code = bytes.new()
-    regload(code, 256)
-    s(code, l_pc())
-    g(code, l_msize())
-    k(code, 4096)
-    o(code, 125)
-    s(code, l_lim())
-    for r in list.range(0, 33) {
-      if (bits.byte(preset, r)) != 0 then {
-        regload(code, home(r))
-        s(code, l_cache(r))
-      }
-    }
+    // What does not change in a loop is worked out before it, in a unit on every
+    // way in for the one block that then runs. So a unit is a loop around its
+    // blocks only when one of them goes back to another.
+    let again = list.enumerate(pieces) |> list.any(((idx, p)) => list.any(list.map(p.sides, ((_, t)) => t) + (if not p.tail then [] else if is_call(p.last) then [p.end] else p.next), (t) => (map.get(index_of, t) ?? n) <= idx))
+    var code = bytes.new_buf()
+    take_carried(code)
     o(code, 2)
     o(code, 64)
-    o(code, 3)
+    o(code, if again then 3 else 2)
     o(code, 64)
-    g(code, l_done())
-    g(code, l_budget())
-    o(code, 89)
+    g(code, l_left())
+    k(code, 0)
+    o(code, 87)
     o(code, 4)
     o(code, 64)
+    g(code, l_rb())
     g(code, l_pc())
-    s(code, l_xp())
+    wasm.access(code, 55, 3, 256)
+    g(code, l_rb())
     k(code, 0)
-    s(code, l_xj())
+    wasm.access(code, 55, 3, at_left())
     wasm.br(code, 2)
     o(code, 11)
     o(code, 2)
@@ -1602,100 +2206,93 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     wasm.br(code, n)
     for (idx, p) in list.enumerate(pieces) {
       o(code, 11)
-      var written = bytes.zeros(48)
-      for r in list.range(0, 33) {
-        if (bits.byte(p.used, r)) == 3 then bytes.put_u8(written, r, 3)
-      }
       o(code, 2)
       o(code, 64)
-      for r in list.range(0, 33) {
-        if (bits.byte(written, r)) == 3 then {
-          regload(code, home(r))
-          s(code, l_cache(r))
+      var from = 0
+      for (at, t) in p.sides {
+        bytes.append_bytes(code, bytes.slice(p.code, from, at))
+        from = at
+        let jdx = map.get(index_of, t) ?? -1
+        if jdx > idx then wasm.br(code, jdx - idx + 1)
+        else {
+          k(code, t)
+          s(code, l_pc())
+          wasm.br(code, (if again and jdx >= 0 then n - idx + 1 else n - idx) + 1)
         }
       }
-      bytes.append_bytes(code, p.code)
+      bytes.append_bytes(code, bytes.slice(p.code, from, bytes.len(p.code)))
       if p.tail then {
-        s(code, l_pc())
-        flush(code, written)
-        g(code, l_done())
+        let last = p.last
+        let chosen = is_choice(last) and list.len(p.next) == 2
+        s(code, if chosen then l_rb_e() else l_pc())
+        flush(code, changed(p.used))
+        g(code, l_left())
         k(code, p.len)
-        o(code, 124)
-        s(code, l_done())
-        for t in list.unique(p.next) {
+        o(code, 125)
+        s(code, l_left())
+        let calls = is_call(last)
+        if calls then called_unit(code, n - idx)
+        if is_return(last) then returned(code)
+        let next = if chosen then [] else if calls then [p.end] else list.unique(p.next)
+        if chosen then for (way, t) in list.enumerate(p.next) {
+          let jdx = map.get(index_of, t) ?? -1
+          if way == 0 then g(code, l_rb_e())
+          if jdx > idx then {
+            if way == 0 then wasm.br_if(code, jdx - idx) else wasm.br(code, jdx - idx)
+          } else {
+            if way == 0 then {
+              o(code, 4)
+              o(code, 64)
+            }
+            k(code, t)
+            s(code, l_pc())
+            wasm.br(code, (if again and jdx >= 0 then n - idx + 1 else n - idx) + 1 - way)
+            if way == 0 then o(code, 11)
+          }
+        }
+        for t in next {
           let jdx = map.get(index_of, t) ?? -1
           if jdx > idx then {
             g(code, l_pc())
             k(code, t)
             o(code, 81)
-            if far(t, start) then {
-              g(code, l_done())
-              g(code, l_budget())
-              o(code, 83)
-              o(code, 113)
-            }
             wasm.br_if(code, jdx - idx)
           }
         }
-        wasm.br(code, n - idx + 1)
+        for t in next {
+          if not map.contains(index_of, t) then {
+            g(code, l_pc())
+            k(code, t)
+            o(code, 81)
+            wasm.br_if(code, n - idx)
+          }
+        }
+        if not chosen then wasm.br(code, if again then n - idx + 1 else n - idx)
       }
       o(code, 11)
-      flush(code, written)
       wasm.br(code, n - idx + 1)
     }
     o(code, 11)
-    flush(code, preset)
     g(code, l_rb())
     g(code, l_pc())
     wasm.access(code, 55, 3, 256)
-    g(code, l_rb())
-    wasm.access(code, 40, 2, 400)
-    o(code, 173)
-    s(code, l_w())
-    g(code, l_w())
-    g(code, l_pc())
-    k(code, 2)
-    o(code, 136)
-    k(code, 65535)
-    o(code, 131)
-    k(code, 4)
-    o(code, 134)
-    o(code, 124)
-    s(code, l_t())
-    g(code, l_w())
-    o(code, 80)
-    o(code, 69)
-    g(code, l_t())
-    o(code, 167)
-    wasm.access(code, 41, 3, 0)
-    g(code, l_pc())
-    o(code, 81)
-    o(code, 113)
-    o(code, 4)
-    o(code, 126)
-    g(code, l_t())
-    o(code, 167)
-    wasm.access(code, 41, 3, 8)
-    o(code, 5)
-    g(code, l_pc())
-    o(code, 16)
-    wasm.uleb(code, 0)
-    o(code, 172)
-    o(code, 11)
+    where_to(code)
     s(code, l_a())
     g(code, l_a())
     k(code, 0)
     o(code, 83)
     o(code, 4)
     o(code, 64)
-    g(code, l_done())
-    o(code, 15)
+    spill_carried(code)
+    g(code, l_left())
+    go_out(code)
     o(code, 11)
     g(code, l_mb())
-    g(code, l_msize())
-    g(code, l_rb())
-    g(code, l_budget())
-    g(code, l_done())
+    g(code, l_fb())
+    g(code, l_left())
+    g(code, l_pc())
+    g(code, l_depth())
+    pass_carried(code)
     g(code, l_a())
     o(code, 167)
     o(code, 19)
@@ -1703,48 +2300,49 @@ fn region(m: Bytes, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, 
     wasm.uleb(code, 0)
     o(code, 11)
     o(code, 11)
-    flush(code, preset)
+    spill_carried(code)
+    g(code, l_left())
     g(code, l_rb())
-    g(code, l_xp())
-    wasm.access(code, 55, 3, 256)
-    g(code, l_done())
-    g(code, l_xj())
-    o(code, 124)
-    o(code, 15)
-    some({ body: code, starts: list.filter(heads, (h) => not far(h, start)), spans: list.map(pieces, (p) => (p.head, p.end)), lo: lo, hi: ends, count: list.fold(pieces, 0, (a, p) => a + p.len) })
+    wasm.access(code, 41, 3, at_left())
+    o(code, 125)
+    go_out(code)
+    let own = list.map(pieces, (p) => (p.head, p.end))
+    let seen = pieces |> list.flat_map((p) => p.looked) |> list.unique |> list.filter(((a, _)) => not list.any(own, ((x, y)) => x <= a and a < y)) |> list.sort |> joined
+    let bounds = own + seen
+    some({ body: bytes.freeze(code), starts: heads, spans: bounds, lo: list.fold(bounds, lo, (a, (x, _)) => int.min(a, x)), hi: list.fold(bounds, ends, (a, (_, y)) => int.max(a, y)), count: list.fold(pieces, 0, (a, p) => a + p.len) })
   }
 }
 
 fn bundle(regions: List[Built]) -> (Bytes, Bytes, Bytes) = {
-  var heads = bytes.new()
-  var spans = bytes.new()
+  var heads = bytes.new_buf()
+  var spans = bytes.new_buf()
   for (k, r) in list.enumerate(regions) {
     for h in r.starts {
-      bytes.append_i64_le(heads, h)
-      bytes.append_i64_le(heads, k)
+      bytes.append_int(heads, h, I64Le)
+      bytes.append_int(heads, k, I64Le)
     }
     for (lo, hi) in r.spans {
-      bytes.append_i64_le(spans, k)
-      bytes.append_i64_le(spans, lo)
-      bytes.append_i64_le(spans, hi)
+      bytes.append_int(spans, k, I64Le)
+      bytes.append_int(spans, lo, I64Le)
+      bytes.append_int(spans, hi, I64Le)
     }
   }
-  (wasm.assemble(extra_locals(), list.map(regions, (r) => r.body)), heads, spans)
+  (wasm.assemble(extra_locals(), lookup(), list.map(regions, (r) => r.body), frames.wide()), bytes.freeze(heads), bytes.freeze(spans))
 }
 
-fn vlo(mut out: Bytes, n: Int) -> Unit = regload(out, vat(n))
+fn vlo(mut out: Buf, n: Int) -> Unit = regload(out, vat(n))
 
-fn vhi(mut out: Bytes, n: Int) -> Unit = regload(out, vat(n) + 8)
+fn vhi(mut out: Buf, n: Int) -> Unit = regload(out, vat(n) + 8)
 
-fn wvlo(mut out: Bytes, n: Int) -> Unit = regstore(out, vat(n))
+fn wvlo(mut out: Buf, n: Int) -> Unit = regstore(out, vat(n))
 
-fn wvhi(mut out: Bytes, n: Int) -> Unit = regstore(out, vat(n) + 8)
+fn wvhi(mut out: Buf, n: Int) -> Unit = regstore(out, vat(n) + 8)
 
 fn lane_high(w: Int) -> Int = bits.replicate(int.bshl(1, w - 1), w, 64)
 
 fn lane_ones(w: Int) -> Int = if w >= 64 then -1 else int.bshl(1, w) - 1
 
-fn swar_add(mut out: Bytes, w: Int, sub: Bool) -> Unit = {
+fn swar_add(mut out: Buf, w: Int, sub: Bool) -> Unit = {
   let h = lane_high(w)
   if w == 64 then o(out, if sub then 125 else 124)
   else {
@@ -1784,7 +2382,7 @@ fn swar_add(mut out: Bytes, w: Int, sub: Bool) -> Unit = {
   }
 }
 
-fn swar_zero(mut out: Bytes, w: Int, nonzero: Bool) -> Unit = {
+fn swar_zero(mut out: Buf, w: Int, nonzero: Bool) -> Unit = {
   if w == 64 then {
     o(out, 80)
     if nonzero then o(out, 69)
@@ -1816,21 +2414,21 @@ fn swar_zero(mut out: Bytes, w: Int, nonzero: Bool) -> Unit = {
   }
 }
 
-fn half(mut out: Bytes, n: Int, hi: Bool) -> Unit = if hi then vhi(out, n) else vlo(out, n)
+fn half(mut out: Buf, n: Int, hi: Bool) -> Unit = if hi then vhi(out, n) else vlo(out, n)
 
-fn fload(mut out: Bytes, n: Int, double: Bool) -> Unit = {
+fn fload(mut out: Buf, n: Int, double: Bool) -> Unit = {
   g(out, l_rb())
   wasm.access(out, if double then 43 else 42, if double then 3 else 2, vat(n))
 }
 
-fn as_bits(mut out: Bytes, double: Bool) -> Unit =
+fn as_bits(mut out: Buf, double: Bool) -> Unit =
   if double then o(out, 189)
   else {
     o(out, 188)
     o(out, 173)
   }
 
-fn put_low(mut out: Bytes, d: Int) -> Unit = {
+fn put_low(mut out: Buf, d: Int) -> Unit = {
   s(out, l_u())
   g(out, l_rb())
   g(out, l_u())
@@ -1840,7 +2438,7 @@ fn put_low(mut out: Bytes, d: Int) -> Unit = {
   wasm.access(out, 55, 3, vat(d) + 8)
 }
 
-fn unless_nan(mut out: Bytes, double: Bool) -> Unit = {
+fn unless_nan(mut out: Buf, double: Bool) -> Unit = {
   wasm.tee(out, l_u())
   k(out, if double then 9223372036854775807 else 2147483647)
   o(out, 131)
@@ -1850,13 +2448,13 @@ fn unless_nan(mut out: Bytes, double: Bool) -> Unit = {
   g(out, l_u())
 }
 
-fn saturate(mut out: Bytes, double: Bool, wide: Bool, unsigned: Bool) -> Unit = {
+fn saturate(mut out: Buf, double: Bool, wide: Bool, unsigned: Bool) -> Unit = {
   o(out, 252)
   wasm.uleb(out, (if wide then 4 else 0) + (if double then 2 else 0) + (if unsigned then 1 else 0))
   if not wide then o(out, 173)
 }
 
-fn float_zero(mut out: Bytes, double: Bool) -> Unit = {
+fn float_zero(mut out: Buf, double: Bool) -> Unit = {
   k(out, 0)
   if double then o(out, 191)
   else {
@@ -1865,9 +2463,9 @@ fn float_zero(mut out: Bytes, double: Bool) -> Unit = {
   }
 }
 
-fn compared(mut out: Bytes, zero: Bool, mm: Int, double: Bool) -> Unit = if zero then float_zero(out, double) else fload(out, mm, double)
+fn compared(mut out: Buf, zero: Bool, mm: Int, double: Bool) -> Unit = if zero then float_zero(out, double) else fload(out, mm, double)
 
-fn floating(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn floating(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
   let mm = bits.field(i, 16, 5)
@@ -1946,7 +2544,7 @@ fn floating(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
         1
       },
       op if op == 3 or (op == 4 and double) or (op == 5 and not double) or (op >= 8 and op <= 11) or op == 14 or op == 15 => {
-        mark(out, here, j)
+        mark_here(out, here, j)
         let result_double = if op == 4 then false else if op == 5 then true else double
         fload(out, n, double)
         match op {
@@ -1985,6 +2583,7 @@ fn floating(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     o(out, if double then 97 else 91)
     o(out, 27)
     wflags(out)
+    kept(out, 0)
     1
   }
   else if scalar_fp and bits.bit(i, 31) == 0 and bits.field(i, 10, 3) == 4 and bits.field(i, 5, 5) == 0 then {
@@ -1994,7 +2593,7 @@ fn floating(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   }
   else if scalar_fp and bits.bit(i, 31) == 0 and bits.field(i, 10, 2) == 2 and list.contains([0, 1, 2, 3, 8], bits.field(i, 12, 4)) then {
     let op = bits.field(i, 12, 4)
-    mark(out, here, j)
+    mark_here(out, here, j)
     fload(out, n, double)
     fload(out, mm, double)
     o(out, match op {
@@ -2056,7 +2655,7 @@ fn floating(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
 
 fn spread(v: Int, every: Int) -> Int = list.range(0, 64 / every) |> list.fold(0, (acc, k) => int.bor(acc, int.bshl(v, k * every)))
 
-fn narrow_half(mut out: Bytes, n: Int, hi: Bool, w: Int, by: Int) -> Unit = {
+fn narrow_half(mut out: Buf, n: Int, hi: Bool, w: Int, by: Int) -> Unit = {
   half(out, n, hi)
   k(out, spread(int.band(bits.ones(2 * w), int.bnot(bits.ones(by))), 2 * w))
   o(out, 131)
@@ -2086,7 +2685,7 @@ fn narrow_half(mut out: Bytes, n: Int, hi: Bool, w: Int, by: Int) -> Unit = {
   o(out, 131)
 }
 
-fn narrow_shifted(mut out: Bytes, i: Int) -> Int = {
+fn narrow_shifted(mut out: Buf, i: Int) -> Int = {
   let immh = bits.field(i, 19, 4)
   if bits.bit(i, 31) != 0 or bits.bit(i, 29) != 0 or bits.field(i, 23, 6) != 30 or bits.bit(i, 10) != 1 or bits.field(i, 11, 5) != 16 or immh == 0 or immh >= 8 then 0
   else {
@@ -2109,7 +2708,7 @@ fn narrow_shifted(mut out: Bytes, i: Int) -> Int = {
   }
 }
 
-fn vector(mut out: Bytes, i: Int) -> Int = {
+fn vector(mut out: Buf, i: Int) -> Int = {
   let sealed = if int.band(i, 3219164160) == 234881024 then 16 + bits.field(i, 13, 2) * 4 + bits.bit(i, 12) * 2 + bits.bit(i, 30) else crypto.op_of(i)
   if sealed < 0 then {
     let turned = reversed(out, i)
@@ -2151,7 +2750,7 @@ fn reversal(i: Int) -> List[Int] =
     _ => [],
   }
 
-fn reversed(mut out: Bytes, i: Int) -> Int = {
+fn reversed(mut out: Buf, i: Int) -> Int = {
   let steps = reversal(i)
   if steps == [] then 0
   else {
@@ -2183,7 +2782,7 @@ fn reversed(mut out: Bytes, i: Int) -> Int = {
   }
 }
 
-fn joined_word(mut out: Bytes, ws: List[(Int, Bool)], j: Int, sh: Int) -> Unit = {
+fn joined_word(mut out: Buf, ws: List[(Int, Bool)], j: Int, sh: Int) -> Unit = {
   let (r, hi) = list.get(ws, j) ?? (0, false)
   half(out, r, hi)
   if sh > 0 then {
@@ -2197,7 +2796,7 @@ fn joined_word(mut out: Bytes, ws: List[(Int, Bool)], j: Int, sh: Int) -> Unit =
   }
 }
 
-fn zero_compared(mut out: Bytes, i: Int) -> Int =
+fn zero_compared(mut out: Buf, i: Int) -> Int =
   if int.band(i, 3221224448) == 773871616 then {
     let q = bits.bit(i, 30)
     let d = bits.field(i, 0, 5)
@@ -2237,7 +2836,7 @@ fn zero_compared(mut out: Bytes, i: Int) -> Int =
     }
   }
 
-fn extracted(mut out: Bytes, i: Int) -> Int =
+fn extracted(mut out: Buf, i: Int) -> Int =
   if int.band(i, 3219162112) != 771751936 then 0
   else {
     let q = bits.bit(i, 30)
@@ -2260,7 +2859,7 @@ fn extracted(mut out: Bytes, i: Int) -> Int =
     }
   }
 
-fn lanes(mut out: Bytes, i: Int) -> Int = {
+fn lanes(mut out: Buf, i: Int) -> Int = {
   let q = bits.bit(i, 30)
   let d = bits.field(i, 0, 5)
   let n = bits.field(i, 5, 5)
@@ -2489,10 +3088,377 @@ fn lanes(mut out: Bytes, i: Int) -> Int = {
     vfinish(out, d, q)
     1
   }
-  else constant(out, i)
+  else {
+    let moved = lane_moved(out, i)
+    if moved > 0 then moved
+    else {
+      let halved = by_halves(out, i)
+      if halved > 0 then halved
+      else {
+        let single = low_only(out, i)
+        if single > 0 then single
+        else {
+          let paired = lane_by_lane(out, i)
+          if paired > 0 then paired
+          else {
+            let rest = summed_or_chosen(out, i)
+            if rest > 0 then rest else constant(out, i)
+          }
+        }
+      }
+    }
+  }
 }
 
-fn vsources(mut out: Bytes, n: Int, mm: Int, q: Int) -> Unit = {
+fn lane_value(mut out: Buf, n: Int, at: Int, w: Int) -> Unit = {
+  half(out, n, at >= 64)
+  if at % 64 > 0 then {
+    k(out, at % 64)
+    o(out, 136)
+  }
+  if w < 64 then {
+    k(out, lane_ones(w))
+    o(out, 131)
+  }
+}
+
+fn lane_moved(mut out: Buf, i: Int) -> Int = {
+  let from_x = int.band(i, 4292934656) == 1308630016
+  let from_lane = int.band(i, 4292903936) == 1845494784
+  let imm5 = bits.field(i, 16, 5)
+  let size = if imm5 == 0 then 4 else int.count_trailing_zeros(imm5)
+  if not (from_x or from_lane) or size > 3 then 0
+  else {
+    let w = int.bshl(8, size)
+    let n = bits.field(i, 5, 5)
+    let d = bits.field(i, 0, 5)
+    let at = int.bshr_logical(imm5, size + 1) * w
+    let hi = at >= 64
+    if from_x then {
+      rx(out, n)
+      if w < 64 then {
+        k(out, lane_ones(w))
+        o(out, 131)
+      }
+    }
+    else lane_value(out, n, int.bshr_logical(bits.field(i, 11, 4), size) * w, w)
+    if w < 64 then {
+      if at % 64 > 0 then {
+        k(out, at % 64)
+        o(out, 134)
+      }
+      half(out, d, hi)
+      k(out, int.bnot(int.bshl(lane_ones(w), at % 64)))
+      o(out, 131)
+      o(out, 132)
+    }
+    if hi then wvhi(out, d) else wvlo(out, d)
+    1
+  }
+}
+
+fn shift_amount(i: Int) -> (Int, Int) = {
+  let imm = bits.field(i, 16, 7)
+  let w = if imm >= 64 then 64 else if imm >= 32 then 32 else if imm >= 16 then 16 else 8
+  match (bits.bit(i, 29), bits.field(i, 11, 5)) {
+    (0, 10) if imm >= 8 => (w, imm - w),
+    (1, 0) if imm >= 8 => (w, 2 * w - imm),
+    _ => (0, 0),
+  }
+}
+
+fn shifted(mut out: Buf, w: Int, by: Int, left: Bool) -> Unit =
+  if by >= w then {
+    o(out, 26)
+    k(out, 0)
+  }
+  else {
+    if left and w < 64 then {
+      k(out, bits.replicate(bits.ones(w - by), w, 64))
+      o(out, 131)
+    }
+    k(out, by)
+    o(out, if left then 134 else 136)
+    if not left and w < 64 then {
+      k(out, bits.replicate(bits.ones(w - by), w, 64))
+      o(out, 131)
+    }
+  }
+
+fn bits_counted(mut out: Buf) -> Unit = {
+  s(out, l_p())
+  g(out, l_p())
+  g(out, l_p())
+  k(out, 1)
+  o(out, 136)
+  k(out, bits.replicate(85, 8, 64))
+  o(out, 131)
+  o(out, 125)
+  s(out, l_p())
+  g(out, l_p())
+  k(out, bits.replicate(51, 8, 64))
+  o(out, 131)
+  g(out, l_p())
+  k(out, 2)
+  o(out, 136)
+  k(out, bits.replicate(51, 8, 64))
+  o(out, 131)
+  o(out, 124)
+  s(out, l_p())
+  g(out, l_p())
+  g(out, l_p())
+  k(out, 4)
+  o(out, 136)
+  o(out, 124)
+  k(out, bits.replicate(15, 8, 64))
+  o(out, 131)
+}
+
+fn neighbours_added(mut out: Buf, w: Int) -> Unit = {
+  let even = bits.replicate(bits.ones(w), 2 * w, 64)
+  s(out, l_p())
+  g(out, l_p())
+  k(out, even)
+  o(out, 131)
+  g(out, l_p())
+  k(out, w)
+  o(out, 136)
+  k(out, even)
+  o(out, 131)
+  o(out, 124)
+}
+
+fn by_halves(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  let size = bits.field(i, 22, 2)
+  let misc = int.band(i, 2671643648) == 236980224
+  let shifting = int.band(i, 2675966976) == 251659264
+  let (w, by) = if shifting then shift_amount(i) else (0, 0)
+  let what = match (bits.bit(i, 29), bits.field(i, 12, 5)) {
+    (1, 11) if misc and (q == 1 or size != 3) => 1,
+    (1, 2) if misc and size != 3 => 2,
+    (0, 5) if misc and size == 0 => 3,
+    _ => if w > 0 and (q == 1 or w < 64) then 4 else 0,
+  }
+  if what == 0 then 0
+  else {
+    for hi in [false, true] {
+      if hi and q == 0 then k(out, 0)
+      else {
+        if what == 1 then k(out, 0)
+        half(out, n, hi)
+        match what {
+          1 => swar_add(out, int.bshl(8, size), true),
+          2 => neighbours_added(out, int.bshl(8, size)),
+          3 => bits_counted(out),
+          _ => shifted(out, w, by, bits.bit(i, 29) == 0),
+        }
+      }
+      if hi then wvhi(out, d) else wvlo(out, d)
+    }
+    1
+  }
+}
+
+fn low_only(mut out: Buf, i: Int) -> Int = {
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  let imm5 = bits.field(i, 16, 5)
+  let size = if imm5 == 0 then 4 else int.count_trailing_zeros(imm5)
+  let against_zero = if int.band(i, 3757968384) != 1591740416 then 0
+    else match (bits.bit(i, 29), bits.field(i, 12, 5)) {
+      (0, 8) => 85,
+      (0, 9) => 81,
+      (0, 10) => 83,
+      (1, 8) => 89,
+      (1, 9) => 87,
+      _ => 0,
+    }
+  let (w, by) = if int.band(i, 3749708800) == 1593836544 then shift_amount(i) else (0, 0)
+  if int.band(i, 4294966272) == 1592899584 then {
+    vlo(out, n)
+    vhi(out, n)
+    o(out, 124)
+    put_low(out, d)
+    1
+  }
+  else if against_zero > 0 then {
+    k(out, 0)
+    vlo(out, n)
+    k(out, 0)
+    o(out, against_zero)
+    o(out, 173)
+    o(out, 125)
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 4294966272) == 2128656384 then {
+    k(out, 0)
+    vlo(out, n)
+    o(out, 125)
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 4292934656) == 1577059328 and size <= 3 then {
+    let lane = int.bshl(8, size)
+    lane_value(out, n, int.bshr_logical(imm5, size + 1) * lane, lane)
+    put_low(out, d)
+    1
+  }
+  else if w == 64 then {
+    vlo(out, n)
+    shifted(out, w, by, bits.bit(i, 29) == 0)
+    put_low(out, d)
+    1
+  }
+  else 0
+}
+
+fn all_added(mut out: Buf, n: Int, q: Int, w: Int) -> Unit = {
+  vlo(out, n)
+  neighbours_added(out, w)
+  if q == 1 then {
+    vhi(out, n)
+    neighbours_added(out, w)
+    o(out, 124)
+  }
+  if w == 8 then neighbours_added(out, 16)
+  if w <= 16 then {
+    s(out, l_p())
+    g(out, l_p())
+    g(out, l_p())
+    k(out, 32)
+    o(out, 136)
+    o(out, 124)
+  }
+  k(out, lane_ones(w))
+  o(out, 131)
+}
+
+fn chosen(mut out: Buf, d: Int, n: Int, mm: Int, size: Int, hi: Bool) -> Unit = {
+  let (one, other, by) = if size == 1 then (mm, n, d) else (d, n, mm)
+  half(out, one, hi)
+  half(out, one, hi)
+  half(out, other, hi)
+  o(out, 133)
+  half(out, by, hi)
+  if size == 3 then {
+    k(out, -1)
+    o(out, 133)
+  }
+  o(out, 131)
+  o(out, 133)
+}
+
+fn summed_or_chosen(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let size = bits.field(i, 22, 2)
+  let n = bits.field(i, 5, 5)
+  let d = bits.field(i, 0, 5)
+  if int.band(i, 3208641536) == 238139392 and (size < 2 or (size == 2 and q == 1)) then {
+    all_added(out, n, q, int.bshl(8, size))
+    put_low(out, d)
+    1
+  }
+  else if int.band(i, 3206609920) == 773856256 and size > 0 then {
+    chosen(out, d, n, bits.field(i, 16, 5), size, false)
+    wvlo(out, d)
+    if q == 1 then chosen(out, d, n, bits.field(i, 16, 5), size, true) else k(out, 0)
+    wvhi(out, d)
+    1
+  }
+  else if int.band(i, 3208641536) == 237053952 and size < 3 then {
+    narrow_half(out, n, false, int.bshl(8, size), 0)
+    narrow_half(out, n, true, int.bshl(8, size), 0)
+    k(out, 32)
+    o(out, 134)
+    o(out, 132)
+    if q == 1 then wvhi(out, d)
+    else {
+      wvlo(out, d)
+      k(out, 0)
+      wvhi(out, d)
+    }
+    1
+  }
+  else 0
+}
+
+fn moved_by_lane(mut out: Buf, w: Int) -> Unit = {
+  k(out, 56)
+  o(out, 134)
+  k(out, 56)
+  o(out, 135)
+  s(out, l_w())
+  s(out, l_a())
+  g(out, l_a())
+  g(out, l_w())
+  o(out, 134)
+  k(out, 0)
+  g(out, l_w())
+  k(out, w)
+  o(out, 84)
+  o(out, 27)
+  g(out, l_a())
+  k(out, 0)
+  g(out, l_w())
+  o(out, 125)
+  o(out, 136)
+  k(out, 0)
+  k(out, 0)
+  g(out, l_w())
+  o(out, 125)
+  k(out, w)
+  o(out, 84)
+  o(out, 27)
+  o(out, 132)
+}
+
+fn lane_by_lane(mut out: Buf, i: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let n = bits.field(i, 5, 5)
+  let mm = bits.field(i, 16, 5)
+  let d = bits.field(i, 0, 5)
+  let size = bits.field(i, 22, 2)
+  let w = int.bshl(8, size)
+  let pairs = int.band(i, 3206609920) == 237026304
+  let shifts = int.band(i, 3206609920) == 773866496
+  if int.band(i, 4292934656) == 2128626688 then {
+    vlo(out, n)
+    vlo(out, mm)
+    moved_by_lane(out, 64)
+    put_low(out, d)
+    1
+  }
+  else if not (pairs or shifts) or (q == 0 and size == 3) then 0
+  else {
+    let total = (q + 1) * (64 / w)
+    vsources(out, n, mm, q)
+    for h in list.range(0, q + 1) {
+      for j in list.range(0, 64 / w) {
+        let lane_at = h * (64 / w) + j
+        if pairs then {
+          let from_m = lane_at >= total / 2
+          let first = 2 * (if from_m then lane_at - total / 2 else lane_at)
+          vlane(out, from_m, first, w, false)
+          vlane(out, from_m, first + 1, w, false)
+          o(out, 124)
+        } else {
+          vlane(out, false, lane_at, w, false)
+          vlane(out, true, lane_at, w, false)
+          moved_by_lane(out, w)
+        }
+        vplace(out, lane_at, w, if h == 0 then l_u() else l_v(), j == 0)
+      }
+    }
+    vfinish(out, d, q)
+    1
+  }
+}
+
+fn vsources(mut out: Buf, n: Int, mm: Int, q: Int) -> Unit = {
   vlo(out, n)
   s(out, l_p())
   vlo(out, mm)
@@ -2505,7 +3471,7 @@ fn vsources(mut out: Bytes, n: Int, mm: Int, q: Int) -> Unit = {
   }
 }
 
-fn vlane(mut out: Bytes, from_m: Bool, lane_at: Int, w: Int, signed: Bool) -> Unit = {
+fn vlane(mut out: Buf, from_m: Bool, lane_at: Int, w: Int, signed: Bool) -> Unit = {
   let at = lane_at * w
   let src = match (from_m, at >= 64) {
     (true, true) => l_r2(),
@@ -2537,7 +3503,7 @@ fn vlane(mut out: Bytes, from_m: Bool, lane_at: Int, w: Int, signed: Bool) -> Un
   }
 }
 
-fn vplace(mut out: Bytes, lane_at: Int, w: Int, acc: Int, first: Bool) -> Unit = {
+fn vplace(mut out: Buf, lane_at: Int, w: Int, acc: Int, first: Bool) -> Unit = {
   if w < 64 then {
     k(out, lane_ones(w))
     o(out, 131)
@@ -2554,7 +3520,7 @@ fn vplace(mut out: Bytes, lane_at: Int, w: Int, acc: Int, first: Bool) -> Unit =
   s(out, acc)
 }
 
-fn vfinish(mut out: Bytes, d: Int, q: Int) -> Unit = {
+fn vfinish(mut out: Buf, d: Int, q: Int) -> Unit = {
   g(out, l_u())
   wvlo(out, d)
   if q == 1 then g(out, l_v()) else k(out, 0)
@@ -2569,30 +3535,30 @@ fn immediate_form(i: Int) -> Bool = {
   (modified and not reads_d) or scalar
 }
 
-fn constant(mut out: Bytes, i: Int) -> Int = if not immediate_form(i) then 0 else {
-  var a = bytes.zeros(1024)
-  var b = bytes.zeros(1024)
+fn constant(mut out: Buf, i: Int) -> Int = if not immediate_form(i) then 0 else {
+  var a = bytes.buf(1024)
+  var b = bytes.buf(1024)
   for x in list.range(0, 128) {
-    bytes.put_i64_le(b, x * 8, -1 - x)
+    bytes.put_int(b, x * 8, -1 - x, I64Le)
   }
   let fa = simd.execute(a, i, 0)
   let fb = simd.execute(b, i, 15)
   let d = bits.field(i, 0, 5)
-  let changed = list.range(0, 128) |> list.filter((x) => bytes.get_i64_le(a, x * 8) != some(0) or bytes.get_i64_le(b, x * 8) != some(-1 - x))
+  let changed = list.range(0, 128) |> list.filter((x) => bytes.try_get_int(a, x * 8, I64Le) != some(0) or bytes.try_get_int(b, x * 8, I64Le) != some(-1 - x))
   let only_d = list.all(changed, (x) => x == vat(d) / 8 or x == vat(d) / 8 + 1)
-  let same = bytes.get_i64_le(a, vat(d)) == bytes.get_i64_le(b, vat(d)) and bytes.get_i64_le(a, vat(d) + 8) == bytes.get_i64_le(b, vat(d) + 8)
-  let stopped = bytes.get_i64_le(a, 280) != some(0) or bytes.get_i64_le(b, 280) != some(-36)
+  let same = bytes.try_get_int(a, vat(d), I64Le) == bytes.try_get_int(b, vat(d), I64Le) and bytes.try_get_int(a, vat(d) + 8, I64Le) == bytes.try_get_int(b, vat(d) + 8, I64Le)
+  let stopped = bytes.try_get_int(a, 280, I64Le) != some(0) or bytes.try_get_int(b, 280, I64Le) != some(-36)
   if fa != 0 or fb != 15 or not only_d or not same or stopped then 0
   else {
-    k(out, bytes.get_i64_le(a, vat(d)) ?? 0)
+    k(out, bytes.try_get_int(a, vat(d), I64Le) ?? 0)
     wvlo(out, d)
-    k(out, bytes.get_i64_le(a, vat(d) + 8) ?? 0)
+    k(out, bytes.try_get_int(a, vat(d) + 8, I64Le) ?? 0)
     wvhi(out, d)
     1
   }
 }
 
-fn exclusive(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn exclusive(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let n = int.bshl(1, bits.field(i, 30, 2))
   let ordered = bits.bit(i, 23) == 1
   let loading = bits.bit(i, 22) == 1
@@ -2627,7 +3593,7 @@ fn exclusive(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     else if ordered then {
       ea(out)
       rx(out, t)
-      wasm.access(out, store_op(n), 0, 0)
+      gaccess(out, store_op(n), 0)
     } else {
       rx(out, t)
       s(out, l_u())
@@ -2648,11 +3614,11 @@ fn exclusive(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
       o(out, 64)
       ea(out)
       g(out, l_u())
-      wasm.access(out, store_op(n), 0, 0)
+      gaccess(out, store_op(n), 0)
       if two then {
         ea(out)
         g(out, l_v())
-        wasm.access(out, store_op(n), 0, n)
+        gaccess(out, store_op(n), n)
       }
       o(out, 11)
       g(out, l_w())
@@ -2674,7 +3640,7 @@ fn lane_form(i: Int) -> (Int, Int) = {
   }
 }
 
-fn one_lane(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn one_lane(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let (eb, index) = lane_form(i)
   if eb == 0 then 0
   else {
@@ -2689,13 +3655,13 @@ fn one_lane(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     if bits.bit(i, 22) == 1 then {
       g(out, l_rb())
       ea(out)
-      wasm.access(out, load_op(eb, false), 0, 0)
+      gaccess(out, load_op(eb, false), 0)
       wasm.access(out, store_op(eb), 0, at)
     } else {
       ea(out)
       g(out, l_rb())
       wasm.access(out, load_op(eb, false), 0, at)
-      wasm.access(out, store_op(eb), 0, 0)
+      gaccess(out, store_op(eb), 0)
     }
     if bits.bit(i, 23) == 1 then {
       let mm = bits.field(i, 16, 5)
@@ -2708,7 +3674,7 @@ fn one_lane(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
   }
 }
 
-fn structures(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
+fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   let count = match bits.field(i, 12, 4) {
     7 => 1,
     10 => 2,
@@ -2731,7 +3697,7 @@ fn structures(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     for (word, slot) in list.enumerate([l_p(), l_q(), l_r1(), l_r2()]) {
       if word < total / 8 then {
         ea(out)
-        wasm.access(out, 41, 0, word * 8)
+        gaccess(out, 41, word * 8)
         s(out, slot)
       }
     }
@@ -2779,4 +3745,13 @@ fn structures(mut out: Bytes, i: Int, here: Int, j: Int) -> Int = {
     }
     1
   }
+}
+
+test "the vector instructions Ruby on Rails runs most are translated" {
+  let words = [1592900606, 2128645119, 782285823, 1310202911, 782285821, 1847602175, 1309416764, 237001727, 2128645086, 237001726, 1845692383, 1310203070, 1578633181, 1310203071, 237001695, 247381983, 1860388835, 1309416799, 1309416511, 253843454, 792659967, 792659966, 1316076543, 238140415, 238140382, 1857888223, 245442593]
+  let left = words |> list.filter((w) => {
+    var out = bytes.thaw(bytes.zeros(state_size()))
+    emit(out, w, 4096, 0) != 1
+  })
+  assert_eq(left, [])
 }

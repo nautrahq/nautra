@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: J — judgment, moving to Almide at step 5 of ADR-0006.
 //! Name lookup, held to what the run was granted.
 //!
 //! wasmtime opens lookup for every name or for none. A run granted

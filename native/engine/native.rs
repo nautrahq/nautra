@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: D — OS plumbing. Removed at step 6b, when a native tool is started from Almide; its refusal wording goes with it.
 //! A tool or a check that is a native command rather than a Wasm image.
 //!
 //! Nautra confines Wasm; a native command is confined by the host kernel,
 //! through Porta's sandbox, which is built in. The command does not run in
 //! this process: nautra is started once more with the entry, decided in
 //! Almide (`src/native.almd`) before the run starts, and that copy applies
-//! the sandbox and waits. This only starts the copy, gives it the call's
+//! the sandbox and waits. Which executable that is was found in Almide too,
+//! and is in the request. This only starts the copy, gives it the call's
 //! arguments on stdin, and collects what the command wrote.
 
 use std::io::{Read, Write};
@@ -23,14 +25,12 @@ pub(super) fn is_native(request: &Value) -> bool {
 
 pub(super) fn run_native(request: &Value, stdin: Vec<u8>) -> Captured {
     let refused = |error: String| Captured { exit_code: 125, error, stdout: String::new(), stderr: String::new() };
-    let program = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => return refused(format!("cannot find nautra's own binary to run a native command: {error}")),
-    };
+    // This executable, found in Almide when the request was prepared.
+    let program = request["native"]["program"].as_str().unwrap_or_default();
     let args: Vec<&str> = request["native"]["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let mut child = match Command::new(&program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let mut child = match Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(child) => child,
-        Err(error) => return refused(format!("cannot start {}: {error}", program.display())),
+        Err(error) => return refused(format!("cannot start {program}: {error}")),
     };
     // Written from a thread of its own: a command that fills its output
     // before reading its input would otherwise stop both sides.

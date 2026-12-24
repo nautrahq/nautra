@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: B — the Linux kernel guest. Judgment still here: whether a name may be opened, the audit of what was refused and its reasons (step 6b).
 //! The connections nautra's own kernel opens for its programs (ADR-0013 §5).
 //! Each is one stream, read here as HTTP, and as HTTPS behind a certificate
 //! made for this run, exactly as a connection of ADR-0010's guest is.

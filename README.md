@@ -137,6 +137,7 @@ it belongs to the workload.
 | `-m 64m` | a memory ceiling |
 | `--timeout 30s` | a deadline, for a run that is computing and one that is waiting alike (exit 124) |
 | `--fuel N` | a ceiling on executed instructions (exit 137) |
+| `-w DIR` | nothing — the directory the workload starts in, which has to be under a `-v` mount; told to the guest as `initial-cwd` and `PWD` ([run](docs/reference/cli/run.md#description)) |
 
 ```text
 $ nautra run target/wasm/dial.wasm 127.0.0.1 8080
@@ -249,6 +250,14 @@ file; see [ADR-0004](docs/adr/0004-signed-requests.md) for what one is.
 request with its destination, path, status, the names of the secrets it
 carried and the scheme it was authenticated with, each refusal with its reason, each socket connection, each name lookup. It never
 records a header value, a query string or a secret.
+
+The lines are a fixed format that a host can read into its own records.
+Each carries `v`, the version of the format, and version 1 is
+[`schemas/audit.v1.json`](schemas/audit.v1.json), a JSON Schema that CI holds
+every line of the integration suite to. Within a version fields and kinds of
+line are only added, and a reader ignores what it does not know. Taking a
+field away or changing what one means makes the next version, with a schema
+of its own ([the audit record](docs/reference/audit-record.md#a-fixed-format)).
 
 The workload's own exit code is passed through. `125` means nautra refused
 or could not start the run.

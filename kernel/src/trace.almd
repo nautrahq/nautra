@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+// One process watching another run (ptrace): each thread watched is stopped as
+// it enters and leaves a system call, before a signal reaches it, and when it
+// makes a child, becomes another program or ends, and goes on when told to.
+import self.cpu
+import self.state
+import self.user
+
+// Why a thread stands still: it is about to make a call, has made one, was
+// broken off in one, met something it is watched for, is about to end, has a
+// signal to be given, or stands still with its whole group.
+fn runs() -> Int = 0
+fn enters() -> Int = 1
+fn leaves() -> Int = 2
+fn broken() -> Int = 3
+fn event() -> Int = 4
+fn ends() -> Int = 5
+fn signal() -> Int = 6
+fn group() -> Int = 7
+
+// how: 0 to run on, 1 to the next call, 2 for one instruction. word is what
+// wait says of the stop: a signal, and above it the event. inside says that a
+// call was entered and not left yet, ahead that it is still to be made.
+type Trace = { tid: Int, by: Int, seized: Bool, options: Int, phase: Int, word: Int, told: Bool, message: Int, sig: Int, what: state.Info, how: Int, given: Int, inside: Bool, ahead: Bool, asked: Bool, listens: Bool, ending: Bool, stepped: Bool, paused: Bool }
+
+type Dead = { by: Int, tid: Int, word: Int }
+
+var TRACES: Map[Int, Trace] = map.new()
+
+var DEAD: List[Dead] = []
+
+fn start() -> Unit = {
+  TRACES = map.new()
+  DEAD = []
+}
+
+fn none_of() -> Trace = { tid: 0, by: 0, seized: false, options: 0, phase: runs(), word: 0, told: true, message: 0, sig: 0, what: { code: 0, pid: 0, uid: 0, value: 0 }, how: 0, given: 0, inside: false, ahead: false, asked: false, listens: false, ending: false, stepped: false, paused: false }
+
+fn any() -> Bool = map.len(TRACES) > 0
+
+fn of(t: Int) -> Trace = map.get(TRACES, t) ?? none_of()
+
+fn is(t: Int) -> Bool = any() and map.contains(TRACES, t)
+
+fn put(t: Trace) -> Unit = {
+  TRACES[t.tid] = t
+}
+
+fn held(t: Int) -> Bool = is(t) and of(t).phase != runs()
+
+fn asks(t: Int, option: Int) -> Bool = is(t) and int.band(of(t).options, option) != 0
+
+// A thread that stands still is given a turn only for what ends the stop
+// without its tracer: being killed, or, when that was agreed to, continued.
+fn wakes(t: state.Thread) -> Bool = {
+  let all = int.bor(t.pending, state.proc(t.pid).pending)
+  int.band(all, state.sig_bit(9)) != 0 or (of(t.tid).listens and int.band(all, state.sig_bit(18)) != 0)
+}
+
+fn stop(t: Int, phase: Int, word: Int, message: Int, sig: Int, what: state.Info) -> Unit = {
+  let v = of(t)
+  put({ ...v, phase: phase, word: word, told: false, message: message, sig: sig, what: what, listens: false })
+  let q = state.proc(state.thread(t).pid)
+  state.raise_at(v.by, 17, { code: 4, pid: t, uid: q.uid, value: int.band(word, 127) })
+  state.stir()
+}
+
+fn nothing() -> state.Info = { code: 0, pid: 0, uid: 0, value: 0 }
+
+fn trap(t: Int, phase: Int, message: Int) -> Unit =
+  stop(t, phase, if int.band(of(t).options, 1) != 0 then 133 else 5, message, 5, { code: if int.band(of(t).options, 1) != 0 then 133 else 5, pid: t, uid: 0, value: 0 })
+
+fn meets(t: Int, which: Int, phase: Int, message: Int) -> Unit =
+  stop(t, phase, 5 + which * 256, message, 5, { code: 5 + which * 256, pid: t, uid: 0, value: 0 })
+
+fn grouped(t: Int, sig: Int) -> Unit =
+  if of(t).seized then {
+    stop(t, group(), sig + 32768, 0, sig, { code: sig + 32768, pid: t, uid: 0, value: 0 })
+    put({ ...of(t), paused: true })
+  }
+  else stop(t, group(), sig, 0, 0, nothing())
+
+fn began(t: Int, by: Int, seized: Bool, options: Int) -> Unit = put({ ...none_of(), tid: t, by: by, seized: seized, options: options })
+
+// The child of a watched thread is watched too, when the tracer asked for
+// that, and both stand still at its birth.
+fn born(parent: Int, child: Int, vfork: Bool, forks: Bool) -> Unit =
+  if is(parent) then {
+    let which = if vfork then 2 else if forks then 1 else 3
+    if asks(parent, int.bshl(1, which)) then {
+      let v = of(parent)
+      began(child, v.by, v.seized, v.options)
+      if v.seized then meets(child, 128, event(), 0)
+      else stop(child, signal(), 19, 0, 19, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+      meets(parent, which, event(), child)
+    }
+  }
+
+fn renamed(from: Int, to: Int) -> Unit =
+  if is(from) then {
+    let v = of(from)
+    TRACES = map.remove(TRACES, from)
+    put({ ...v, tid: to })
+  }
+
+fn let_go(t: Int) -> Unit = {
+  TRACES = map.remove(TRACES, t)
+  state.stir()
+}
+
+// A thread ended. Its tracer hears of it, unless it hears as the parent does.
+fn ended(t: Int, parent: Int, word: Int) -> Unit =
+  if is(t) then {
+    let v = of(t)
+    TRACES = map.remove(TRACES, t)
+    if v.by != parent then {
+      DEAD = DEAD + [{ by: v.by, tid: t, word: word }]
+      state.raise_at(v.by, 17, { code: if int.band(word, 127) == 0 then 1 else 2, pid: t, uid: 0, value: 0 })
+    }
+    state.stir()
+  }
+
+// A tracer ended: what it watched runs on alone, or ends too if it was so asked.
+fn alone(by: Int) -> Unit =
+  if any() or DEAD != [] then {
+    DEAD = DEAD |> list.filter((d) => d.by != by)
+    for t in map.keys(TRACES) {
+      let v = of(t)
+      if v.by == by then {
+        let _ = goes_on(t, 0, 0)
+        let_go(t)
+        if int.band(v.options, 1048576) != 0 then state.raise_at(state.thread(t).pid, 9, nothing())
+      }
+    }
+  }
+
+fn wanted(t: Int, want: Int) -> Bool = {
+  let q = state.proc(state.thread(t).pid)
+  want == -1 or want == t or (want == 0 and q.pgid == state.us().pgid) or (want < -1 and q.pgid == 0 - want)
+}
+
+type Said = { tid: Int, word: Int, any: Bool }
+
+// What wait has to say of the threads its caller watches.
+fn news(want: Int, keep: Bool) -> Said =
+  if not any() and DEAD == [] then { tid: 0, word: 0, any: false }
+  else {
+    let by = state.pid()
+    match list.find(DEAD, (d) => d.by == by and (want == -1 or want == d.tid)) {
+      some(d) => {
+        if not keep then DEAD = DEAD |> list.filter((x) => x.by != by or x.tid != d.tid)
+        { tid: d.tid, word: d.word, any: true }
+      },
+      none => {
+        let mine = list.sort(map.keys(TRACES)) |> list.filter((t) => of(t).by == by and wanted(t, want))
+        match list.find(mine, (t) => of(t).phase != runs() and not of(t).told) {
+          some(t) => {
+            if not keep then put({ ...of(t), told: true })
+            { tid: t, word: of(t).word * 256 + 127, any: true }
+          },
+          none => { tid: 0, word: 0, any: mine != [] },
+        }
+      },
+    }
+  }
+
+// A thread that stood still goes on as how says, with sig given to it.
+fn goes_on(t: Int, how: Int, sig: Int) -> Int = {
+  let v = of(t)
+  let q = state.thread(t)
+  if sig < 0 or sig > 64 then -5
+  else {
+    let back = v.phase == enters() or v.phase == ends()
+    if back then {
+      var regs = bytes.thaw(bytes.slice(q.regs, 0, bytes.len(q.regs)))
+      cpu.set_pc(regs, cpu.pc(regs) - 4)
+      state.put_thread(state.holding(q, bytes.freeze(regs)))
+    }
+    let gives = v.phase == signal()
+    put({ ...v, phase: runs(), told: true, how: how, given: if gives then sig else 0, what: if gives and sig == v.sig then v.what else { code: 0, pid: v.by, uid: state.proc(v.by).uid, value: 0 }, sig: if gives then sig else 0, ahead: back, inside: if v.phase == enters() then true else if v.phase == broken() then false else v.inside, listens: false })
+    if not gives and sig != 0 and v.phase != group() and v.phase != event() then state.raise_on(t, sig, { code: 0, pid: v.by, uid: state.proc(v.by).uid, value: 0 })
+    state.stir()
+    0
+  }
+}
+
+// The registers as the tracer sees them: a call that was broken off shows the
+// answer that says it will be made again.
+fn seen(t: Int) -> Bytes = {
+  let v = of(t)
+  let q = state.thread(t)
+  var regs = bytes.thaw(bytes.slice(q.regs, 0, bytes.len(q.regs)))
+  if v.phase == broken() then {
+    cpu.set_x(regs, 0, -512)
+    cpu.set_pc(regs, cpu.pc(regs) + 4)
+  }
+  if v.phase == enters() or v.phase == leaves() or v.phase == broken() then cpu.set_x(regs, 7, if v.phase == enters() then 0 else 1)
+  bytes.freeze(regs)
+}
+
+fn part(regs: Span, kind: Int) -> Option[Bytes] = match kind {
+  1 => some(bytes.slice(regs, 0, 264) + user.longs([int.bshl(cpu.flags(regs), 28)])),
+  2 => some(bytes.slice(regs, cpu.at_v(), cpu.at_v() + 512) + user.words([cpu.word(regs, cpu.at_fpsr()), cpu.word(regs, cpu.at_fpcr()), 0, 0])),
+  1025 => some(user.longs([cpu.word(regs, cpu.at_tls())])),
+  // No breakpoints or watchpoints in the processor.
+  1026 => some(user.longs([1536])),
+  1027 => some(user.longs([1536])),
+  1028 => some(user.words([cpu.x(regs, 8)])),
+  _ => none,
+}
+
+fn registers(mut m: Buf, t: Int, kind: Int, iov: Int) -> Int =
+  if not user.fits(m, iov, 16) then -14
+  else match part(seen(t), kind) {
+    none => -22,
+    some(all) => {
+      let n = int.min(bytes.len(all), int.max(user.long(m, iov + 8), 0))
+      let to = user.long(m, iov)
+      if not user.give(m, to, bytes.slice(all, 0, n)) then -14
+      else {
+        user.set_i64(m, iov + 8, n)
+        0
+      }
+    },
+  }
+
+fn set_registers(mut m: Buf, t: Int, kind: Int, iov: Int) -> Int = {
+  let n = user.long(m, iov + 8)
+  let from = user.long(m, iov)
+  if not user.fits(m, iov, 16) or n < 0 or n > 4096 or not user.fits(m, from, n) then -14
+  else {
+    let q = state.thread(t)
+    let v = of(t)
+    let new = user.span(m, from, from + n)
+    var regs = bytes.thaw(bytes.slice(q.regs, 0, bytes.len(q.regs)))
+    let long = (k: Int) => bytes.try_get_int(new, k, I64Le) ?? 0
+    let known = match kind {
+      1 => {
+        let kept = cpu.x(regs, 7)
+        bytes.copy_from(regs, new, 0, 0, int.min(n - n % 8, 264))
+        if n >= 272 then cpu.set_flags(regs, int.band(int.bshr(long(264), 28), 15))
+        if v.phase == enters() or v.phase == leaves() then cpu.set_x(regs, 7, kept)
+        true
+      },
+      2 => {
+        bytes.copy_from(regs, new, cpu.at_v(), 0, int.min(n - n % 8, 512))
+        if n >= 520 then {
+          cpu.put(regs, cpu.at_fpsr(), bytes.try_get_int(new, 512, U32Le) ?? 0)
+          cpu.put(regs, cpu.at_fpcr(), bytes.try_get_int(new, 516, U32Le) ?? 0)
+        }
+        true
+      },
+      1025 => {
+        if n >= 8 then cpu.put(regs, cpu.at_tls(), long(0))
+        true
+      },
+      1028 => {
+        if n >= 4 then cpu.set_x(regs, 8, user.signed(bytes.try_get_int(new, 0, U32Le) ?? 0))
+        true
+      },
+      _ => false,
+    }
+    if known then state.put_thread(state.holding(q, bytes.freeze(regs)))
+    if known then 0 else if kind == 1026 or kind == 1027 then -28 else -22
+  }
+}
+
+// PTRACE_GET_SYSCALL_INFO: the call a thread stands at, without its registers.
+fn call_told(mut m: Buf, t: Int, size: Int, at: Int) -> Int = {
+  let v = of(t)
+  let regs = seen(t)
+  let op = if v.phase == enters() then 1 else if v.phase == leaves() or v.phase == broken() then 2 else 0
+  let head = user.words([op, 3221225655]) + user.longs([cpu.pc(regs), cpu.xs(regs, 31)])
+  let r = cpu.x(regs, 0)
+  let all = if op == 1 then head + user.longs([cpu.x(regs, 8), cpu.x(regs, 0), cpu.x(regs, 1), cpu.x(regs, 2), cpu.x(regs, 3), cpu.x(regs, 4), cpu.x(regs, 5)])
+    else if op == 2 then head + user.longs([r]) + bytes.from_list([if r < 0 and r >= -4095 then 1 else 0])
+    else head
+  if user.give(m, at, bytes.slice(all, 0, int.min(bytes.len(all), int.max(size, 0)))) then bytes.len(all) else -14
+}
+
+test "a thread stands still until told, and its tracer hears of it once" {
+  state.start()
+  start()
+  state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, state: state.running() })
+  state.put_proc({ ...state.no_one(), pid: 2, ppid: 1, pgid: 1, state: state.running() })
+  var regs = bytes.thaw(cpu.fresh())
+  cpu.set_pc(regs, 4100)
+  state.put_thread({ ...state.no_thread(), tid: 2, pid: 2, regs: bytes.freeze(regs), state: state.running() })
+  began(2, 1, true, 1)
+  assert(not held(2))
+  trap(2, enters(), 1)
+  assert(held(2))
+  let said = news(-1, false)
+  assert_eq((said.tid, said.word), (2, 34175))
+  assert_eq((news(-1, false).tid, news(-1, false).any), (0, true))
+  let _ = goes_on(2, 1, 0)
+  assert(not held(2))
+  assert_eq(cpu.pc(state.thread(2).regs), 4096)
+  assert(of(2).inside and of(2).ahead)
+  ended(2, 1, 0)
+  assert(not any())
+}

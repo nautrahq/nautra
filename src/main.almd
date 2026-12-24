@@ -10,6 +10,7 @@ import path
 import process
 import random
 import secret
+import self.audit
 import self.authenticator
 import self.compose
 import self.container
@@ -103,7 +104,7 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
   let ahead_request = value.merge(request, value.object([("compiled", value.string(making)), ("bundle_in_place", value.bool(true))]))
   let _ = engine.run(ahead_request)
   let _ = engine.run(ahead_request)
-  let _ = engine.nt_bundle("${path.join(making, "translated-5")}\n0\n0")
+  let _ = engine.nt_bundle("${path.join(making, "translated-11")}\n0\n0")
   fs.rename(making, dir)!
   0
 }
@@ -240,7 +241,7 @@ local effect fn compare_declared(line: grants.RunLine, surface: engine.Surface, 
   }
   if line.grants.audit != "" then {
     match declaration.record(image.printable(line.image), found, comparison, datetime.to_iso(datetime.now())) {
-      some(entry) => engine.append_private(line.grants.audit, json.stringify(entry) + "\n") |> result.map_err((e) => "cannot write the audit to ${line.grants.audit}: ${e}")!,
+      some(entry) => engine.append_private(line.grants.audit, json.stringify(audit.stamped(entry)) + "\n") |> result.map_err((e) => "cannot write the audit to ${line.grants.audit}: ${e}")!,
       none => (),
     }
   }
@@ -333,10 +334,14 @@ local effect fn prepare_linux(asked: grants.RunLine) -> Value = {
   let line = { ...asked, grants: published(asked.grants, false)! }
   guard not is_file_word(line.image)! else err("--linux runs an image by its name, and '${line.image}' is a file")!
   let (secrets, auths) = credentials(line, true)!
-  let (store_dir, digest, manifest, launch, _) = linux_image(line)!
+  let (store_dir, digest, manifest, from_image, _) = linux_image(line)!
+  // The image is the whole of the program's files, so -w may name any
+  // directory of it, as in Docker, mounted or not.
+  let launch = if line.grants.workdir == "" then from_image else { ...from_image, workdir: grants.guest_path(line.grants.workdir) |> result.map_err((e) => "-w ${line.grants.workdir}: ${e}")! }
   seed_ahead(store_dir, digest)!
   let env_pairs = held_env({ ...image.empty(), env: launch.env }, line.grants, secrets)!
-  value.merge(with_counter(linux.on_kernel(store_dir, manifest, launch, env_pairs, line.grants, secrets, auths, line.quiet, line.image, false)!)!, value.object([("compiled", value.string(store.compiled_dir()!))]))
+  let request = value.merge(with_counter(linux.on_kernel(store_dir, manifest, launch, env_pairs, line.grants, secrets, auths, line.quiet, line.image, false)!)!, value.object([("compiled", value.string(store.compiled_dir()!))]))
+  if list.is_empty(auths) then request else answering(request)!
 }
 
 
@@ -360,6 +365,39 @@ local effect fn held_env(config: image.Config, g: grants.Grants, secrets: List[e
   (environment(config, g.env)! |> list.filter(((name, _)) => not list.any(secrets, (s) => s.name == name)))
     + (secrets |> list.map((s) => (s.name, s.placeholder)))
 
+// Where a working directory leads on this machine: under a mount, a
+// directory, and not out of the mount by a link. Its path in the workload,
+// written plainly; err says why not.
+local effect fn settled_dir(asked: String, mounts: List[grants.Mount]) -> String = {
+  let w = grants.workdir_in(asked, mounts)!
+  guard fs.is_dir(w.host) else err("${w.guest} is ${w.host} on this machine, which is not a directory; nautra does not make one")!
+  let real = engine.real_path(w.host) |> result.map_err((e) => "${w.guest} is ${w.host} on this machine, which cannot be read: ${e}")!
+  let held = engine.real_path(w.mount.host)!
+  guard real == held or string.starts_with(real, held + "/") else err("${w.guest} leads out of the mount at ${w.mount.guest} by a link (${w.host} is ${real})")!
+  w.guest
+}
+
+// The directory a run starts in: `-w`, or else the image's own. One that
+// cannot be (`settled_dir`) refuses the run, and the refusal is in the audit
+// record. "" when neither names one.
+local effect fn working_dir(g: grants.Grants, from_image: String?) -> String = {
+  let (asked, whose) = if g.workdir != "" then (g.workdir, "-w ${g.workdir}:") else match from_image {
+    some(dir) => (dir, "the image's working directory ${image.printable(dir)}:"),
+    none => ("", ""),
+  }
+  if asked == "" then "" else match settled_dir(asked, g.mounts) {
+    ok(dir) => dir,
+    err(why) => {
+      let said = "${whose} ${why}"
+      if g.audit != "" then {
+        let entry = audit.workdir_refused(image.printable(asked), said, datetime.to_iso(datetime.now()))
+        engine.append_private(g.audit, json.stringify(entry) + "\n") |> result.map_err((e) => "cannot write the audit to ${g.audit}: ${e}")!
+      }
+      err(said)!
+    },
+  }
+}
+
 local effect fn prepare(written_as: grants.RunLine, mode: String, written: List[String]) -> Value = {
   for mount in written_as.grants.mounts {
     guard fs.is_dir(mount.host) else err("cannot mount '${mount.host}': it is not a directory")!
@@ -373,15 +411,26 @@ local effect fn prepare(written_as: grants.RunLine, mode: String, written: List[
   // where to listen.
   let service = surface.exports |> list.any((name) => string.starts_with(name, "wasi:http/handler") or string.starts_with(name, "wasi:http/incoming-handler"))
   guard not service or not list.is_empty(written_as.grants.ports) else err("this is an HTTP service: publish it with -p, for example `nautra run -p 8080:${HTTP_PORT} ${written_as.image}`")!
-  let line = { ...written_as, grants: published(written_as.grants, service)! }
+  let published_line = { ...written_as, grants: published(written_as.grants, service)! }
+  let dir = working_dir(published_line.grants, target.config.workdir)!
+  guard dir == "" or not list.any(published_line.grants.env, (e) => e.name == "PWD") else err("-w sets PWD, the working directory, and -e PWD sets it again: leave one out")!
+  let line = { ...published_line, grants: { ...published_line.grants, workdir: dir } }
   let missing = image.ungranted(target.config, line.grants)
   if not list.is_empty(missing) then {
     eprintln("nautra: this image asks for grants this run does not give: ${list.join(missing, "  ")}")
   }
   compare_declared(line, surface, target.config.env |> list.map((e) => e.name))!
   let (secrets, auths) = credentials(line, mode != "replay")!
-  let env_pairs = held_env(target.config, line.grants, secrets)!
-  let request = value.merge(with_counter(engine.request(target.path, argv, env_pairs, line.grants, secrets, auths))!, value.object([("compiled", value.string(store.compiled_dir()!))]))
+  // A working directory is also told as PWD, which programs with no other
+  // way to be told one read (Go's, Almide's, a shell).
+  let env_pairs = (held_env(target.config, line.grants, secrets)! |> list.filter(((name, _)) => dir == "" or name != "PWD"))
+    + (if dir == "" then [] else [("PWD", dir)])
+  // A module that imports nautra's own kernel functions is linked to them
+  // by the native engine alone (host.native_only).
+  let kernel_imports = list.any(surface.imports, (name) => string.starts_with(name, "nautra_kernel"))
+  let made = value.merge(with_counter(engine.request(target.path, argv, env_pairs, line.grants, secrets, auths))!, value.object([("compiled", value.string(store.compiled_dir()!)), ("kernel_imports", value.bool(kernel_imports))]))
+  // A replay sends nothing, so it authenticates nothing.
+  let request = if list.is_empty(auths) or mode == "replay" then made else answering(made)!
   if mode == "" then request else {
     // A record is tied to the exact binary it was made with.
     let header = value.object([
@@ -417,10 +466,23 @@ local fn unstaged(line: grants.RunLine) -> Unit! = match list.find(line.grants.m
   none => ok(()),
 }
 
-// The request of a native command: the arguments nautra is started with to
-// run it confined, worked out from the entry's grants when the file was read.
-local fn native_request(args: List[String]) -> Value =
-  value.object([("native", value.object([("args", value.array(args |> list.map(value.string)))]))])
+// The request of a native command: this executable, and the arguments it is
+// started with once more to run the command confined, worked out from the
+// entry's grants when the file was read.
+local effect fn native_request(args: List[String]) -> Value = {
+  let program = process.current_exe() |> result.map_err((e) => "cannot find nautra's own binary to run a native command: ${e}")!
+  value.object([("native", value.object([("program", value.string(program)), ("args", value.array(args |> list.map(value.string)))]))])
+}
+
+// A request the engine may ask nautra's answering copy about (`nautra
+// __auth`, ADR-0004 §4): how a request to a host given with --auth is
+// authenticated, and whether a tool call's arguments meet the tool's schema
+// (ADR-0006 §3). The copy is this executable, found now, when the run is
+// prepared; the engine only starts the program the request names.
+local effect fn answering(request: Value) -> Value = {
+  let program = process.current_exe() |> result.map_err((e) => "cannot find nautra's own binary to ask: ${e}")!
+  value.merge(request, value.object([("answering", value.string(program))]))
+}
 
 // One tool as the engine needs it: its name and schema for the workload to
 // see, and the whole request it runs under each time it is called — decided
@@ -430,7 +492,7 @@ local fn native_request(args: List[String]) -> Value =
 local effect fn tool_entry(t: compose.Tool, parent: grants.Grants, live: Bool, depth: Int) -> Value = {
   let what = "tool ${t.name}"
   let request = if not live then value.null() else if not list.is_empty(t.native) then {
-    native_request(t.native)
+    native_request(t.native)!
   } else if t.agent == "" then {
     prepare(entry_line(t.options, t.image, t.args, parent, what)!, "", []) |> result.map_err((e) => "${what}: ${e}")!
   } else {
@@ -454,7 +516,7 @@ local effect fn tool_entry(t: compose.Tool, parent: grants.Grants, live: Bool, d
 local effect fn check_entry(c: compose.Check, parent: grants.Grants, live: Bool) -> Value = {
   let what = "check ${c.name}"
   let request = if not live then value.null()
-    else if not list.is_empty(c.native) then native_request(c.native)
+    else if not list.is_empty(c.native) then native_request(c.native)!
     else prepare(entry_line(c.options, c.image, c.args, parent, what)!, "", []) |> result.map_err((e) => "${what}: ${e}")!
   value.object([
     ("name", value.string(c.name)),
@@ -484,11 +546,13 @@ local effect fn whole_request(line: grants.RunLine, composed: compose.Compositio
         ("args", value.array(((value.get_array(base, "args") ?? []) |> list.take(1)) + [value.string("--name"), value.string("tools.nautra")] + ((value.get_array(base, "args") ?? []) |> list.drop(1)))),
         ("kernel_net", value.bool(true)),
       ]) else value.object([])
-      value.merge(value.merge(base, reaching), value.object([
+      let whole = value.merge(value.merge(base, reaching), value.object([
         ("tools", value.array(tools)),
         ("checks", value.array(checks)),
         ("max_tool_calls", value.int(c.max_tool_calls)),
       ]))
+      // Each call's arguments are checked by the copy, a replay's too.
+      if list.is_empty(tools) then whole else answering(whole)!
     },
   }
 }
@@ -540,13 +604,19 @@ local effect fn waiting(s: staged.Stage) -> Int = {
 
 local effect fn run_given(line: grants.RunLine, composed: compose.Composition?, mode: String, written: List[String]) -> Int = {
   let whole = whole_request(line, composed, mode, written, 0)!
-  let outcome = engine.run(match invoked(composed)! {
+  let request = match invoked(composed)! {
     some(door) => {
       guard mode == "" else err("[invoke] takes requests from outside, which a record cannot replay: --record is for a run that ends")!
       value.merge(whole, door)
     },
     none => whole,
-  })!
+  }
+  let outcome = engine.run(request)!
+  // A run that ends has a line of its own; a service is many runs.
+  if line.grants.audit != "" and (value.get_string(request, "listen") ?? "") == "" then {
+    let entry = audit.run_line(image.printable(line.image), outcome.exit_code, outcome.error, outcome.used, datetime.to_iso(datetime.now()))
+    engine.append_private(line.grants.audit, json.stringify(entry) + "\n") |> result.map_err((e) => "cannot write the audit to ${line.grants.audit}: ${e}")!
+  }
   if outcome.error != "" then {
     eprintln("nautra: ${outcome.error}")
   } else if mode == "replay" then {
@@ -704,15 +774,17 @@ local effect fn publish_tools(p: compose.Published) -> Int = {
   for k in p.checks {
     checks = checks + [check_entry(k, { ...grants.nothing(), audit: p.audit }, true)!]
   }
-  let outcome = engine.run(value.object([
+  let request = value.object([
     ("path", value.string("")),
     ("listen", value.string(p.listen)),
     ("token", value.string(token)),
     ("here_only", value.bool(p.here_only)),
     ("audit", value.string(p.audit)),
+    ("audit_fields", value.object(audit.stamp())),
     ("tools", value.array(tools)),
     ("checks", value.array(checks)),
-  ]))!
+  ])
+  let outcome = engine.run(if list.is_empty(tools) then request else answering(request)!)!
   if outcome.error != "" then eprintln("nautra: ${outcome.error}")
   outcome.exit_code
 }
@@ -1611,6 +1683,7 @@ local effect fn image_view(store_dir: String, r: reference.Reference, stored: oc
       + listed("about     ", option.to_list(about))
       + listed("args      ", config.args)
       + listed("env       ", config.env |> list.map((e) => "${e.name}=${e.value}"))
+      + listed("workdir   ", option.to_list(config.workdir) |> list.map(image.printable))
       + listed("asks for  ", wants),
     doc: value.object([
       ("name", value.string(reference.key(r))),
@@ -1627,6 +1700,7 @@ local effect fn image_view(store_dir: String, r: reference.Reference, stored: oc
       ("args", texts(config.args)),
       ("env", value.object(config.env |> list.map((e) => (image.printable(e.name), value.string(image.printable(e.value)))))),
       ("wants", value.object([("mounts", texts(config.wants.mounts)), ("net", texts(config.wants.net)), ("env", texts(config.wants.env)), ("ports", texts(config.wants.ports ?? []))])),
+      ("workdir", value.string(image.printable(config.workdir ?? ""))),
     ]),
   }
 }

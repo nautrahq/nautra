@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: D — OS plumbing. Judgment still here: one error's wording (step 7).
 //! Whole directories: copied, listed, compared and changed, for a directory
 //! a workload is given a copy of (src/staged.almd). What counts as a change
 //! and what is put back are decided there.

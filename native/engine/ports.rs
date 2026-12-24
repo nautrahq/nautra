@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: A — wasmtime/WASI host plumbing. Removed at step 5, replaced by wasmhost's BindAt.
 //! A published port, placed where the run line says (ADR-0007, ADR-0008).
 //!
 //! `-p 16379:6379` is port 16379 of this machine, on this machine only, and

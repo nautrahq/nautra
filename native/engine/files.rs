@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+//! class: D — OS plumbing. Removed at step 6b, with the audit and the record that use it.
 //! The files nautra writes about a run: its audit record, its journal and a
 //! background run's log. What a run did, the requests it sent and what it
 //! printed are the user's business alone, so each is made readable and
