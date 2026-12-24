@@ -32,6 +32,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import doc_links
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WASM = ROOT / "target" / "wasm"
 failures = []
@@ -2069,21 +2071,7 @@ def documentation_checks(n):
             stale.append(command)
     expect("each command's page shows its usage as nautra prints it", not stale, f"differs for: {stale}")
 
-    def anchors(page):
-        """The anchors a page's headings get, as GitHub makes them."""
-        titles = re.findall(r"^#+ (.*)$", re.sub(r"```.*?```", "", page.read_text(), flags=re.S), re.M)
-        return {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-") for title in titles}
-
-    broken = []
-    pages = [*docs.rglob("*.md"), ROOT / "README.md", *(ROOT / "examples").rglob("README.md")]
-    for page in pages:
-        text = re.sub(r"```.*?```", "", page.read_text(), flags=re.S)
-        for target, _, anchor in (link.partition("#") for link in re.findall(r"\]\(([^)\s]+)\)", text)):
-            if re.match(r"[a-z]+:", target):
-                continue
-            there = (page.parent / target).resolve() if target else page
-            if not there.exists() or (anchor and there.suffix == ".md" and anchor not in anchors(there)):
-                broken.append(f"{page.relative_to(ROOT)} -> {target}#{anchor}")
+    broken = doc_links.broken_links()
     expect("every link between the documentation's pages leads somewhere", not broken, "; ".join(broken))
 
 

@@ -23,6 +23,10 @@ that describes it. The integration suite holds each command's page in
 `docs/reference/cli/` to the usage `nautra help COMMAND` prints, and every
 link between the pages to a page that is there.
 
+A pull request runs only the CI jobs its files can affect; a push to `main`
+runs them all. The rules are in `scripts/ci_scope.py`: a file no rule names
+runs everything.
+
 The pages are published at <https://nautrahq.github.io/nautra/> from `docs/`.
 To read them as the site shows them, with Node 22.23.4 or newer:
 
