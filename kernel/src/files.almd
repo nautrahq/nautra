@@ -1,3 +1,4 @@
+import self.mq
 import self.net
 import self.nodes
 import self.procfs
@@ -25,6 +26,7 @@ fn opened(v: state.Desc) -> Int = {
     state.came(state.object(v))
     state.went(state.object(v))
   }
+  if v.kind == state.mail_kind() then mq.held(v.id, 1)
   if v.kind == state.master_kind() then pty.put(v.id, { ...pty.get(v.id), masters: pty.get(v.id).masters + 1 })
   if v.kind == state.slave_kind() then pty.put(v.id, { ...pty.get(v.id), slaves: pty.get(v.id).slaves + 1 })
   state.opened(v)
@@ -96,6 +98,7 @@ fn let_go(d: Int) -> Unit = {
       if p.slaves <= 1 and p.masters <= 0 then pty.drop(v.id)
       state.came(pty.master(v.id))
     }
+    else if v.kind == state.mail_kind() then mq.held(v.id, -1)
     else if v.id != 0 then {
       if v.kind == state.notice_kind() then nodes.watch(0 - list.len(state.notices(v.id)))
       state.forget_object(v.id)
@@ -109,6 +112,7 @@ fn close_at(p: Int, fd: Int) -> Unit = {
   let v = state.desc(d)
   state.clear_slot(p, fd)
   if v.kind == state.file_kind() and list.any(state.ranges(v.ino), (l) => l.owner == p) then state.put_ranges(v.ino, state.ranges(v.ino) |> list.filter((l) => l.owner != p))
+  if v.kind == state.mail_kind() then mq.left_by(p, v.id)
   let_go(d)
 }
 
@@ -410,6 +414,8 @@ fn readiness(d: Int) -> Int = {
   }
   else if v.kind == state.notice_kind() then (if state.queue(v.id) != [] then 1 else 0)
   else if v.kind == state.signal_kind() then (if int.band(int.bor(state.me().pending, state.us().pending), state.counted(v.id)) != 0 then 1 else 0)
+  else if v.kind == state.mail_kind() then mq.ready(v)
+  else if v.kind == state.process_kind() then (if ended(v.at) then 65 else 0)
   else if v.kind == state.epoll_kind() then (if list.any(map.values(state.watches(v.id)), (w) => seen(w) != 0) then 1 else 0)
   else if v.kind == state.master_kind() then pty.ready(v.id, true)
   else if v.kind == state.slave_kind() then pty.ready(v.id, false)
@@ -417,6 +423,9 @@ fn readiness(d: Int) -> Int = {
   else if v.kind == state.stdin_kind() then (if net.input_ready() then 65 else 0)
   else 325
 }
+
+// What a pidfd names has ended: a process, or below 0 one thread of one.
+fn ended(who: Int) -> Bool = if who < 0 then state.thread(0 - who).tid == 0 else state.proc(who).pid == 0 or state.proc(who).state == state.zombie()
 
 fn seen(w: state.Watch) -> Int =
   if w.off then 0
@@ -473,7 +482,7 @@ fn node_of(d: Int) -> (Int, nodes.Node) = {
   else if v.kind == state.text_kind() then (v.ino, vfs.node(v.ino))
   else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 }))
   else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
-  else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
+  else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
   else (100 + v.kind, { ...nodes.blank(nodes.character(), 432), nlink: 1, rdev: device(v) })
 }
 

@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+// What a process or a thread has said about itself that few of them say: kept
+// beside their records, each as a row of numbers under what it is and whose.
+var ROWS: Map[Int, List[Int]] = map.new()
+
+var FILTERED: Bool = false
+
+var ROOTED: Bool = false
+
+fn robust() -> Int = 1
+fn rseq() -> Int = 2
+fn turn() -> Int = 3
+fn input_turn() -> Int = 4
+fn barriers() -> Int = 5
+fn rooted() -> Int = 6
+fn filters() -> Int = 7
+fn no_new_rights() -> Int = 8
+fn limits() -> Int = 9
+
+fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
+
+fn start() -> Unit = {
+  ROWS = map.new()
+  FILTERED = false
+  ROOTED = false
+}
+
+fn row(what: Int, who: Int) -> List[Int] = map.get(ROWS, key(what, who)) ?? []
+
+fn first(what: Int, who: Int) -> Int = list.first(row(what, who)) ?? 0
+
+fn put(what: Int, who: Int, v: List[Int]) -> Unit = {
+  if v == [] then ROWS = map.remove(ROWS, key(what, who)) else ROWS[key(what, who)] = v
+  if what == filters() and v != [] then FILTERED = true
+  if what == rooted() and v != [] then ROOTED = true
+}
+
+fn any_filter() -> Bool = FILTERED
+
+fn any_root() -> Bool = ROOTED
+
+fn passed(from: Int, to: Int, which: List[Int]) -> Unit =
+  for what in which {
+    let v = row(what, from)
+    if v != [] then put(what, to, v)
+  }
+
+fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn(), filters(), no_new_rights()])
+
+fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
+  new_thread(thread, to)
+  passed(from, to, [rooted(), limits()])
+  if not shares then passed(thread, to, [rseq()])
+}
+
+// Another program starts: what named places in the old one's memory goes.
+fn new_program(who: Int) -> Unit =
+  for what in [robust(), rseq(), barriers()] {
+    put(what, who, [])
+  }
+
+fn gone(who: Int) -> Unit =
+  for what in 1..<10 {
+    if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
+  }
+
+fn all() -> List[(Int, List[Int])] = map.keys(ROWS) |> list.map((k) => (k, map.get(ROWS, k) ?? []))
+
+fn put_all(k: Int, v: List[Int]) -> Unit = put(k / 1099511627776, k % 1099511627776, v)
+
+test "a child has what is passed on, and a new program loses what named its memory" {
+  start()
+  put(robust(), 5, [4096])
+  put(limits(), 5, [1, 2])
+  put(turn(), 5, [0, 0, 7])
+  put(rseq(), 5, [8192, 32, 9])
+  new_process(5, 5, 6, false)
+  assert_eq(row(robust(), 6), [])
+  assert_eq(row(limits(), 6), [1, 2])
+  assert_eq(row(turn(), 6), [0, 0, 7])
+  assert_eq(first(rseq(), 6), 8192)
+  new_program(6)
+  assert_eq(row(rseq(), 6), [])
+  gone(6)
+  assert_eq(row(turn(), 6), [])
+  assert_eq(first(robust(), 5), 4096)
+}

@@ -47,6 +47,19 @@ Releases before this file was started are described on the
   file, a socket or another pipe (`splice`, `tee`, `vmsplice`), and make timers
   that tell it by a signal (`timer_create` and its calls). Before, these said
   they were not implemented.
+- Every system call arm64 Linux had up to number 456 is answered to a Linux
+  guest. New ones that do their work: System V shared memory, semaphores and
+  message queues; POSIX message queues; processes as descriptors (`pidfd_open`,
+  `pidfd_send_signal`, `waitid` on one); filters on a program's own calls
+  (`seccomp`); extended attributes; `chroot`; `openat2` with its limits on
+  where a path may lead; `io_submit` and its kin; `rseq`; locks with owners and
+  locks whose owner died (`FUTEX_LOCK_PI`, `set_robust_list`); waits at several
+  words (`futex_waitv`); scheduling policies, nice values and resource limits,
+  which are now kept and told back. What Docker's default settings refuse a
+  container (mounting, `bpf`, `io_uring`, `userfaultfd`, setting the clock) is
+  refused with the same error. `ptrace` is still refused where Docker allows
+  it, and Landlock says it is switched off. `kernel/check/posix.py` compares
+  what the calls do with Linux in CI.
 
 ### Changed
 
@@ -78,6 +91,13 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- Claude Code, a program compiled with Bun, starts in a Linux
+  guest. It asks that nothing be mapped at the lowest addresses, and nautra
+  kept two instructions of its own there and said yes to `madvise` and `msync`
+  where nothing is.
+- What a Linux guest wrote through one of two shared mappings of the same file
+  in a process could be lost. Python's `multiprocessing.shared_memory` met it: a
+  child that opened by name what its parent had made wrote to it in vain.
 - `FMOV` of a constant to lanes of 16 bits put the constant of 32 bits there,
   and `SQDMULL`, `SQDMLAL` and `SQDMLSL` of two lanes of -32768 gave a result
   one too large.
