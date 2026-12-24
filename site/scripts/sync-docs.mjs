@@ -133,7 +133,8 @@ for (const name of ['nautra-symbol', 'nautra-logo-horizontal']) {
 		await sharp(path.join(brand, `${name}${tone}.png`)).resize({ height: 340 }).toFile(path.join(assets, `${name}${tone}.png`));
 	}
 }
-await sharp(path.join(brand, 'nautra-symbol.png')).resize(64, 64).toFile(path.join(pub, 'favicon.png'));
+// Shown under 40 px, where the brand asks for the simplified form.
+await sharp(path.join(brand, 'nautra-symbol-small.png')).resize(64, 64).toFile(path.join(pub, 'favicon.png'));
 await sharp(path.join(brand, 'nautra-symbol.png')).resize(180, 180).flatten({ background: '#ffffff' }).toFile(path.join(pub, 'apple-touch-icon.png'));
 fs.copyFileSync(path.join(brand, 'nautra-ogp.png'), path.join(pub, 'og.png'));
 // The playground is dark: its logo is the symbol's dark variant, at twice the 96 px it is shown at.
