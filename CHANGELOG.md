@@ -48,6 +48,12 @@ Releases before this file was started are described on the
   that tell it by a signal (`timer_create` and its calls). Before, these said
   they were not implemented.
 
+- The browser's host of a Linux guest (`playground/nautra.mjs`) can serve a
+  page or an app that is no terminal: `shelf` is a directory of the guest's
+  that outlives the run, `output` and `input` pass bytes as they are, with
+  the output and the errors apart, and a layer given as `{ size, read }` is
+  read where it is, in the parts the kernel comes to.
+
 ### Changed
 
 - A Linux guest's memory is a table of 64 KiB pages for each process, as

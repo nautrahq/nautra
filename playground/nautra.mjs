@@ -1,4 +1,5 @@
 import { run as sealed } from "./sealed.mjs";
+import { createShelf, PAST } from "./shelf.mjs";
 
 const SUCCESS = 0, BADF = 8, NOENT = 44, INVAL = 28, NOTDIR = 54, ROFS = 69;
 const PAYLOAD = 12;
@@ -121,12 +122,15 @@ const LOOP = new Uint8Array([
     ])]),
 ]);
 
-export async function createLinux({ write, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls }) {
+// shelf: a directory of the guest's that outlives the run (see shelf.mjs). output: what the
+// guest writes, as it is, with the number it was written to; without it, write gets a terminal's text.
+export async function createLinux({ write = () => {}, output, shelf, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls }) {
   const module = await WebAssembly.compileStreaming(fetch(kernel));
   const files = new Map([...layers, ...placed].map((l) => [l.name, l.data]));
-  const argv = ["nautra_kernel", ...layers.flatMap((l) => ["--layer", `/layers/${l.name}`]), "--memory", String(memoryMiB), ...names.flatMap((n) => ["--name", n]), ...placed.flatMap((f) => ["--file", `${f.path}=/layers/${f.name}`]), ...given.flatMap((e) => ["--env", e]), "--", ...args];
+  const kept = shelf ? createShelf({ ...shelf, memory: () => memory }) : null;
+  const argv = ["nautra_kernel", ...(kept ? ["--mount", `${kept.root}:${shelf.guest}`] : []), ...layers.flatMap((l) => ["--layer", `/layers/${l.name}`]), "--memory", String(memoryMiB), ...names.flatMap((n) => ["--name", n]), ...placed.flatMap((f) => ["--file", `${f.path}=/layers/${f.name}`]), ...given.flatMap((e) => ["--env", e]), "--", ...args];
   const open = new Map();
-  let nextFd = 4;
+  let nextFd = PAST; // below it are the preopened directories and the shelf's
   const stdin = pipe();
   const conns = new Map();
   let nextConn = 1;
@@ -219,7 +223,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
     fd_write: (fd, ptr, n, out) => {
       let total = 0;
       for (const [base, len] of iovs(ptr, n)) {
-        if (fd === 1 || fd === 2) toTerminal(u8().slice(base, base + len));
+        if (fd === 1 || fd === 2) output ? output(fd, u8().slice(base, base + len)) : toTerminal(u8().slice(base, base + len));
         total += len;
       }
       dv().setUint32(out, total, true);
@@ -235,7 +239,8 @@ export async function createLinux({ write, layers, args, names = [], env: given 
           total += got.length;
           if (got.length < len) break;
         }
-      } else {
+      } else if (kept?.mine(fd)) return kept.read(fd, ptr, n, out);
+      else {
         const f = open.get(fd);
         if (!f) return BADF;
         for (const [base, len] of iovs(ptr, n)) {
@@ -251,6 +256,7 @@ export async function createLinux({ write, layers, args, names = [], env: given 
     }),
   };
 
+  if (kept) kept.over(wasi);
   let translating = translate;
   let between = null; // the loop's none and go, where regions do not chain
   const jit = {
@@ -450,9 +456,24 @@ export async function createLinux({ write, layers, args, names = [], env: given 
     },
     signalled: () => 0n,
     input_ready: () => (stdin.waiting || stdin.done ? 1n : 0n),
-    layer_open: () => -1n,
-    layer_size: () => -1n,
-    layer_read: () => -1n,
+    // A layer given as { size, read(from, count) } is a plain tar that stays
+    // where it is: the kernel asks for the parts it comes to.
+    layer_open: (pathPtr) => {
+      const { base, len } = block(pathPtr);
+      const name = text(base, len).replace(/^\/?layers\/?/, "");
+      const k = layers.findIndex((l) => l.name === name && l.read);
+      return BigInt(k);
+    },
+    layer_size: (id) => BigInt(layers[Number(id)]?.size ?? -1),
+    layer_read: suspending(async (id, out, to, from, count) => {
+      const layer = layers[Number(id)];
+      if (!layer) return -1n;
+      const got = await layer.read(Number(from), Number(count));
+      const { base, len } = block(out);
+      const n = Math.min(got.length, len - Number(to));
+      u8().set(got.subarray(0, n), base + Number(to));
+      return BigInt(n);
+    }),
     net_close: (id) => {
       const c = conns.get(Number(id));
       if (c) c.fromGuest.end();
@@ -494,6 +515,9 @@ export async function createLinux({ write, layers, args, names = [], env: given 
         }
       }
     },
+    // Bytes for the guest's input as they are, and its end.
+    input: (bytes) => ended || stdin.push(bytes),
+    end: () => stdin.end(),
     resize() {},
     stop() {
       ended = true;
