@@ -1,6 +1,7 @@
 import self.frames
 import self.bits
 import self.fpvector
+import self.later
 import self.pages
 
 fn at_pc() -> Int = 256
@@ -177,6 +178,12 @@ fn set_v(mut regs: Buf, n: Int, lo: Int, hi: Int) -> Unit = {
 
 fn undefined(mut regs: Buf, i: Int) -> Unit = halt(regs, bad_instruction(), i)
 
+// An instruction on the general registers that the first version of A64 lacks.
+fn added(mut regs: Buf, i: Int) -> Unit = {
+  let f = later.whole(regs, i, flags(regs))
+  if f < 0 then undefined(regs, i) else set_flags(regs, f)
+}
+
 fn step(mut m: Buf, mut regs: Buf) -> Unit = {
   bytes.copy_from(m, regs, 0, 0, size())
   advance(m)
@@ -270,7 +277,7 @@ fn immediate(mut regs: Buf, i: Int, here: Int) -> Unit = {
       let res = if lsb == 0 then lo else int.bor(int.bshr_logical(lo, lsb), int.bshl(hi, bits.width(sf) - lsb))
       set_x(regs, d, bits.fit(res, sf))
     },
-    _ => undefined(regs, i),
+    _ => added(regs, i),
   }
 }
 
@@ -313,6 +320,12 @@ fn branch(mut m: Buf, i: Int, here: Int) -> Unit = {
         set_pc(m, target)
       },
       2 => set_pc(m, target),
+      // BRAA, BRAB, BLRAA and BLRAB.
+      8 => set_pc(m, target),
+      9 => {
+        set_x(m, 30, here + 4)
+        set_pc(m, target)
+      },
       _ => undefined(m, i),
     }
   }
@@ -335,6 +348,8 @@ fn system(mut m: Buf, i: Int) -> Unit = {
   let t = bits.field(i, 0, 5)
   if op0 == 0 then {
     if op1 == 3 and crn == 3 and op2 == 2 then release(m)
+    let turned = later.turned(i, flags(m))
+    if turned >= 0 then set_flags(m, turned)
   }
   else if op0 == 1 then {
     if not read and op1 == 3 and crn == 7 and crm == 4 and op2 == 1 then {
@@ -354,6 +369,7 @@ fn system(mut m: Buf, i: Int) -> Unit = {
     (3, 3, 14, 0, 1) => halt(m, counter_read(), t),
     (3, 3, 14, 0, 2) => halt(m, counter_read(), t),
     (3, 0, 0, _, _) => set_x(m, t, 0),
+    (3, 3, 13, 0, 3) => set_x(m, t, 0),
     _ => undefined(m, i),
   }
   else match (op0, op1, crn, crm, op2) {
@@ -368,6 +384,7 @@ fn system(mut m: Buf, i: Int) -> Unit = {
 fn memory(mut m: Buf, i: Int, here: Int) -> Unit =
   if bits.field(i, 27, 3) == 3 and bits.field(i, 24, 2) == 0 then literal(m, i, here)
   else if bits.field(i, 24, 6) == 8 then exclusive(m, i)
+  else if bits.field(i, 24, 6) == 25 and bits.bit(i, 21) == 0 and bits.field(i, 10, 2) == 0 then single(m, int.band(i, int.bnot(16777216)) + 536870912)
   else if bits.field(i, 27, 3) == 5 then pair(m, i)
   else if bits.field(i, 27, 3) == 7 then single(m, i)
   else if bits.bit(i, 31) == 0 and bits.field(i, 24, 6) == 12 then structures(m, i)
@@ -514,7 +531,16 @@ fn single(mut m: Buf, i: Int) -> Unit = {
     5 => bits.add(base, bits.extended(x(m, bits.field(i, 16, 5)), bits.field(i, 13, 3), if bits.bit(i, 12) == 1 then scale else 0)),
     _ => bits.add(base, imm9),
   }
-  if kind == 6 then atomic(m, i, base)
+  if kind == 6 and bits.bit(i, 10) == 1 and sz == 3 and not vector then {
+    // LDRAA and LDRAB, whose check of the pointer leaves it as it is.
+    let at = bits.add(base, bits.sx(bits.bit(i, 22) * 512 + bits.field(i, 12, 9), 10) * 8)
+    touch(m, at, 8)
+    let got = peek(m, at, 8)
+    if bits.bit(i, 11) == 1 and stop(m) == running() then set_xs(m, n, at)
+    set_x(m, t, got)
+  }
+  else if kind == 6 and bits.bit(i, 10) == 1 then undefined(m, i)
+  else if kind == 6 then atomic(m, i, base)
   else {
     let w = int.bshl(1, scale)
     if vector then {
@@ -551,7 +577,12 @@ fn atomic(mut m: Buf, i: Int, a: Int) -> Unit = {
   let o3 = bits.bit(i, 15)
   let opc = bits.field(i, 12, 3)
   let w = n * 8
-  if bits.bit(i, 26) == 1 or (o3 == 1 and opc != 0) then undefined(m, i)
+  if o3 == 1 and opc == 4 and s == 31 and bits.bit(i, 26) == 0 and bits.field(i, 22, 2) == 2 then {
+    touch(m, a, n)
+    let got = peek(m, a, n)
+    set_x(m, t, got)
+  }
+  else if bits.bit(i, 26) == 1 or (o3 == 1 and opc != 0) then undefined(m, i)
   else {
     touch(m, a, n)
     let old = peek(m, a, n)
@@ -706,7 +737,7 @@ fn register(mut regs: Buf, i: Int) -> Unit = {
       else set_x(regs, d, res)
     }
   } else match bits.field(i, 21, 4) {
-    0 => {
+    0 => if bits.field(i, 10, 6) != 0 then added(regs, i) else {
       let sub = bits.bit(i, 30) == 1
       let b = xv(regs, mm, sf)
       let (res, f) = bits.add_carry(xv(regs, n, sf), if sub then bits.fit(int.bnot(b), sf) else b, bits.bit(flags(regs), 1), sf)
@@ -733,7 +764,7 @@ fn register(mut regs: Buf, i: Int) -> Unit = {
       set_x(regs, d, bits.fit(v, sf))
     },
     6 => if bits.bit(i, 30) == 0 then two_source(regs, i, sf, d, n, mm) else one_source(regs, i, sf, d, n),
-    _ => if bits.bit(i, 24) == 1 then three_source(regs, i, sf, d, n, mm) else undefined(regs, i),
+    _ => if bits.bit(i, 24) == 1 then three_source(regs, i, sf, d, n, mm) else added(regs, i),
   }
 }
 
@@ -748,7 +779,7 @@ fn two_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit =
     9 => set_x(regs, d, bits.shifted(a, 1, amount, sf)),
     10 => set_x(regs, d, bits.shifted(a, 2, amount, sf)),
     11 => set_x(regs, d, bits.shifted(a, 3, amount, sf)),
-    _ => undefined(regs, i),
+    _ => added(regs, i),
   }
 }
 
@@ -762,14 +793,14 @@ fn one_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int) -> Unit = {
       set_x(regs, d, bits.fit(int.bor(int.band(int.bshr_logical(a, 8), mask), int.bshl(int.band(a, mask), 8)), sf))
     },
     2 => set_x(regs, d, if sf == 1 then bits.ror(swapped, 32, 64) else int.bshr_logical(swapped, 32)),
-    3 => if sf == 1 then set_x(regs, d, swapped) else undefined(regs, i),
+    3 => if sf == 1 then set_x(regs, d, swapped) else added(regs, i),
     4 => set_x(regs, d, if sf == 1 then int.count_leading_zeros(a) else int.count_leading_zeros(a) - 32),
     5 => {
       let s = if sf == 1 then a else bits.sx(a, 32)
       let flipped = if s < 0 then int.bnot(s) else s
       set_x(regs, d, int.count_leading_zeros(flipped) - 1 - (if sf == 1 then 0 else 32))
     },
-    _ => undefined(regs, i),
+    _ => added(regs, i),
   }
 }
 
@@ -784,12 +815,13 @@ fn three_source(mut regs: Buf, i: Int, sf: Int, d: Int, n: Int, mm: Int) -> Unit
     2 => set_x(regs, d, bits.smulh(x(regs, n), x(regs, mm))),
     5 => set_x(regs, d, combine(int.wrap_mul(bits.lo32(x(regs, n)), bits.lo32(x(regs, mm))))),
     6 => set_x(regs, d, bits.umulh(x(regs, n), x(regs, mm))),
-    _ => undefined(regs, i),
+    _ => added(regs, i),
   }
 }
 
 fn floating(mut regs: Buf, i: Int) -> Unit = {
-  let f = fpvector.execute(regs, i, flags(regs))
+  let known = fpvector.execute(regs, i, flags(regs))
+  let f = if known < 0 then later.vector(regs, i, flags(regs)) else known
   if f < 0 then undefined(regs, i) else set_flags(regs, f)
 }
 
@@ -886,4 +918,23 @@ test "ST2 to one lane moves the base by a register, and an unallocated lane form
   store(m, 4100, 4, 222315588)
   advance(m)
   assert_eq(stop(m), bad_instruction())
+}
+
+test "loads that order what follows, and that check a pointer" {
+  var m = bytes.thaw(test_memory())
+  store(m, 12000, 8, -2)
+  store(m, 12008, 8, 77)
+  set_xs(m, 1, 12004)
+  set_x(m, 2, 12000)
+  for (word, want) in [(4173316163, -2), (2025832515, 65534), (3646930979, -2), (2571108387, 4294967295), (2573189155, 4294967294), (2575355939, 0), (4162851907, 77)] {
+    set_pc(m, 4096)
+    store(m, 4096, 4, word)
+    advance(m)
+    assert_eq(stop(m), running())
+    assert_eq(x(m, 3), want)
+  }
+  set_pc(m, 4096)
+  store(m, 4096, 4, 4162853955)
+  advance(m)
+  assert_eq(x(m, 2), 12008)
 }

@@ -32,6 +32,16 @@ Releases before this file was started are described on the
   program built on wasi-libc reads neither yet. `workdir` in a `nautra.toml`
   and `[run] workdir` in a Nautrafile say the same; with `--linux`, `-w` may
   name any directory of the image. Before, `-w` was refused.
+- A Linux guest may use the instructions Arm added to A64 up to version 8.6
+  that work without a feature of the kernel: CRC32, SHA-1, SHA-512, SHA-3,
+  SM3, SM4, numbers of 16 bits (FP16, FHM, BF16), dot products and matrix
+  products of bytes, rounding multiply-add (RDM), complex numbers, FJCVTZS,
+  FRINT32 and FRINT64, the flag instructions, ordered loads and stores at an
+  offset, and pointer authentication, which here leaves a pointer as it is;
+  and, of version 8.9, the minimum, maximum and bit counts of the general
+  registers. A program built for such a processor that does not ask first
+  stopped with an illegal instruction before. A guest is still told of the
+  first version only, so one that asks takes the way it did.
 
 ### Changed
 
@@ -63,6 +73,9 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- `FMOV` of a constant to lanes of 16 bits put the constant of 32 bits there,
+  and `SQDMULL`, `SQDMLAL` and `SQDMLSL` of two lanes of -32768 gave a result
+  one too large.
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest
   gave, and not other bytes, also when they are a buffer of the kernel's own
   (`write`, and `sendmsg` with more than one vector).

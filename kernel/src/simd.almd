@@ -877,7 +877,8 @@ fn immediate(mut regs: Buf, i: Int, flags: Int) -> Int = {
   let logical_op = bits.bit(cmode, 0) == 1 and cmode < 12
   let lo = bytes.try_get_int(regs, vat(d), I64Le) ?? 0
   let hi = bytes.try_get_int(regs, vat(d) + 8, I64Le) ?? 0
-  if cmode == 15 and op == 1 and q == 0 then -1
+  // With bit 11 it is the constant of halves (half.almd).
+  if (cmode == 15 and op == 1 and q == 0) or bits.bit(i, 11) == 1 then -1
   else if logical_op then {
     if op == 0 then set_pair(regs, d, int.bor(lo, imm), if q == 1 then int.bor(hi, imm) else 0)
     else set_pair(regs, d, int.band(lo, int.bnot(imm)), if q == 1 then int.band(hi, int.bnot(imm)) else 0)

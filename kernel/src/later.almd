@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: Apache-2.0
+// The instructions Arm added to A64 after its first version that work on
+// registers alone, for programs built for such a processor without asking
+// whether they run on one. Those on numbers of 16 bits and on complex numbers
+// are in half.almd.
+import self.bits
+import self.crypto
+import self.half
+import self.neon
+import self.simd
+
+fn vector(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let halves = half.execute(regs, i, flags)
+  if halves >= 0 then halves
+  else {
+    let sealed = hashes(regs, i, flags)
+    if sealed >= 0 then sealed
+    else {
+      let dots = products(regs, i, flags)
+      if dots >= 0 then dots else rounds(regs, i, flags)
+    }
+  }
+}
+
+fn rol32(x: Int, n: Int) -> Int = bits.ror(x, 32 - n, 32)
+
+fn ror64(x: Int, n: Int) -> Int = if n == 0 then x else bits.ror(x, n, 64)
+
+fn xor3(a: Int, b: Int, c: Int) -> Int = int.bxor(int.bxor(a, b), c)
+
+fn w32(regs: Span, v: Int, k: Int) -> Int = simd.lane(regs, v, 4, k)
+
+fn w64(regs: Span, v: Int, k: Int) -> Int = simd.lane(regs, v, 8, k)
+
+fn keyed(regs: Span, n: Int, m: Int, k: Int) -> Int = int.bxor(w32(regs, n, k), rol32(w32(regs, m, k), 7))
+
+fn put4(mut regs: Buf, d: Int, a: Int, b: Int, c: Int, e: Int) -> Unit =
+  simd.set_pair(regs, d, int.bor(bits.lo32(a), int.bshl(b, 32)), int.bor(bits.lo32(c), int.bshl(e, 32)))
+
+fn majority(a: Int, b: Int, c: Int) -> Int = xor3(int.band(a, b), int.band(a, c), int.band(b, c))
+
+fn chosen(a: Int, b: Int, c: Int) -> Int = int.bxor(int.band(a, b), int.band(int.bnot(a), c))
+
+fn sha512_sum1(x: Int) -> Int = xor3(ror64(x, 14), ror64(x, 18), ror64(x, 41))
+
+fn sha512_sum0(x: Int) -> Int = xor3(ror64(x, 28), ror64(x, 34), ror64(x, 39))
+
+fn sha512_near0(x: Int) -> Int = xor3(ror64(x, 1), ror64(x, 8), int.bshr_logical(x, 7))
+
+fn sha512_near1(x: Int) -> Int = xor3(ror64(x, 19), ror64(x, 61), int.bshr_logical(x, 6))
+
+fn sm3_mixed(x: Int) -> Int = xor3(x, rol32(x, 15), rol32(x, 23))
+
+fn sm4_table() -> List[Int] = [214, 144, 233, 254, 204, 225, 61, 183, 22, 182, 20, 194, 40, 251, 44, 5, 43, 103, 154, 118, 42, 190, 4, 195, 170, 68, 19, 38, 73, 134, 6, 153, 156, 66, 80, 244, 145, 239, 152, 122, 51, 84, 11, 67, 237, 207, 172, 98, 228, 179, 28, 169, 201, 8, 232, 149, 128, 223, 148, 250, 117, 143, 63, 166, 71, 7, 167, 252, 243, 115, 23, 186, 131, 89, 60, 25, 230, 133, 79, 168, 104, 107, 129, 178, 113, 100, 218, 139, 248, 235, 15, 75, 112, 86, 157, 53, 30, 36, 14, 94, 99, 88, 209, 162, 37, 34, 124, 59, 1, 33, 120, 135, 212, 0, 70, 87, 159, 211, 39, 82, 76, 54, 2, 231, 160, 196, 200, 158, 234, 191, 138, 210, 64, 199, 56, 181, 163, 247, 242, 206, 249, 97, 21, 161, 224, 174, 93, 164, 155, 52, 26, 85, 173, 147, 50, 48, 245, 140, 177, 227, 29, 246, 226, 46, 130, 102, 202, 96, 192, 41, 35, 171, 13, 83, 78, 111, 213, 219, 55, 69, 222, 253, 142, 47, 3, 255, 106, 114, 109, 108, 91, 81, 141, 27, 175, 146, 187, 221, 188, 127, 17, 217, 92, 65, 31, 16, 90, 216, 10, 193, 49, 136, 165, 205, 123, 189, 45, 116, 208, 18, 184, 229, 180, 176, 137, 105, 151, 74, 12, 150, 119, 126, 101, 185, 241, 9, 197, 110, 198, 132, 24, 240, 125, 236, 58, 220, 77, 32, 121, 238, 95, 62, 215, 203, 57, 72]
+
+fn sm4_bytes(x: Int) -> Int = {
+  let t = sm4_table()
+  int.bor(int.bor(list.get(t, bits.field(x, 0, 8)) ?? 0, int.bshl(list.get(t, bits.field(x, 8, 8)) ?? 0, 8)), int.bor(int.bshl(list.get(t, bits.field(x, 16, 8)) ?? 0, 16), int.bshl(list.get(t, bits.field(x, 24, 8)) ?? 0, 24)))
+}
+
+// SHA-1, SHA-512, SHA-3, SM3 and SM4.
+fn hashes(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let (d, n, m, a) = (bits.field(i, 0, 5), bits.field(i, 5, 5), bits.field(i, 16, 5), bits.field(i, 10, 5))
+  let (d0, d1, d2, d3) = (w32(regs, d, 0), w32(regs, d, 1), w32(regs, d, 2), w32(regs, d, 3))
+  let (n0, n1, n2, n3) = (w32(regs, n, 0), w32(regs, n, 1), w32(regs, n, 2), w32(regs, n, 3))
+  let three = int.band(i, 4292934656)
+  let two = int.band(i, 4294966272)
+  let four = int.band(i, 4292902912)
+  if three == 1577058304 or three == 1577062400 or three == 1577066496 then {
+    let kind = bits.field(i, 12, 2)
+    var (x0, x1, x2, x3) = (d0, d1, d2, d3)
+    var y = n0
+    for e in 0..<4 {
+      let t = match kind {
+        0 => crypto.choose(x1, x2, x3),
+        1 => xor3(x1, x2, x3),
+        _ => majority(x1, x2, x3),
+      }
+      let next = bits.lo32(y + rol32(x0, 5) + t + w32(regs, m, e))
+      y = x3
+      x3 = x2
+      x2 = rol32(x1, 30)
+      x1 = x0
+      x0 = next
+    }
+    put4(regs, d, x0, x1, x2, x3)
+    flags
+  }
+  else if three == 1577070592 then {
+    let (m0, m1, m2, m3) = (w32(regs, m, 0), w32(regs, m, 1), w32(regs, m, 2), w32(regs, m, 3))
+    put4(regs, d, xor3(d2, d0, m0), xor3(d3, d1, m1), xor3(n0, d2, m2), xor3(n1, d3, m3))
+    flags
+  }
+  else if two == 1579681792 then {
+    simd.set_pair(regs, d, rol32(n0, 30), 0)
+    flags
+  }
+  else if two == 1579685888 then {
+    let (t0, t1, t2) = (int.bxor(d0, n1), int.bxor(d1, n2), int.bxor(d2, n3))
+    put4(regs, d, rol32(t0, 1), rol32(t1, 1), rol32(t2, 1), int.bxor(rol32(d3, 1), rol32(t0, 2)))
+    flags
+  }
+  else if bits.field(i, 24, 8) != 206 then -1
+  else if three == 3462430720 then {
+    let high = w64(regs, d, 1) |> int.wrap_add(int.wrap_add(chosen(w64(regs, m, 1), w64(regs, n, 0), w64(regs, n, 1)), sha512_sum1(w64(regs, m, 1))))
+    let t = int.wrap_add(high, w64(regs, m, 0))
+    simd.set_pair(regs, d, int.wrap_add(int.wrap_add(chosen(t, w64(regs, m, 1), w64(regs, n, 0)), sha512_sum1(t)), w64(regs, d, 0)), high)
+    flags
+  }
+  else if three == 3462431744 then {
+    let high = int.wrap_add(int.wrap_add(majority(w64(regs, n, 0), w64(regs, m, 1), w64(regs, m, 0)), sha512_sum0(w64(regs, m, 0))), w64(regs, d, 1))
+    simd.set_pair(regs, d, int.wrap_add(int.wrap_add(majority(high, w64(regs, m, 0), w64(regs, m, 1)), sha512_sum0(high)), w64(regs, d, 0)), high)
+    flags
+  }
+  else if two == 3468722176 then {
+    simd.set_pair(regs, d, int.wrap_add(w64(regs, d, 0), sha512_near0(w64(regs, d, 1))), int.wrap_add(w64(regs, d, 1), sha512_near0(w64(regs, n, 0))))
+    flags
+  }
+  else if three == 3462432768 then {
+    simd.set_pair(regs, d, int.wrap_add(int.wrap_add(w64(regs, d, 0), sha512_near1(w64(regs, n, 0))), w64(regs, m, 0)), int.wrap_add(int.wrap_add(w64(regs, d, 1), sha512_near1(w64(regs, n, 1))), w64(regs, m, 1)))
+    flags
+  }
+  else if three == 3462433792 then {
+    simd.set_pair(regs, d, int.bxor(w64(regs, n, 0), ror64(w64(regs, m, 0), 63)), int.bxor(w64(regs, n, 1), ror64(w64(regs, m, 1), 63)))
+    flags
+  }
+  else if int.band(i, 4292870144) == 3464495104 then {
+    let r = bits.field(i, 10, 6)
+    simd.set_pair(regs, d, ror64(int.bxor(w64(regs, n, 0), w64(regs, m, 0)), r), ror64(int.bxor(w64(regs, n, 1), w64(regs, m, 1)), r))
+    flags
+  }
+  else if four == 3456106496 then {
+    simd.set_pair(regs, d, xor3(w64(regs, n, 0), w64(regs, m, 0), w64(regs, a, 0)), xor3(w64(regs, n, 1), w64(regs, m, 1), w64(regs, a, 1)))
+    flags
+  }
+  else if four == 3458203648 then {
+    simd.set_pair(regs, d, int.bxor(w64(regs, n, 0), int.band(w64(regs, m, 0), int.bnot(w64(regs, a, 0)))), int.bxor(w64(regs, n, 1), int.band(w64(regs, m, 1), int.bnot(w64(regs, a, 1)))))
+    flags
+  }
+  else if four == 3460300800 then {
+    put4(regs, d, 0, 0, 0, rol32(bits.lo32(rol32(n3, 12) + w32(regs, m, 3) + w32(regs, a, 3)), 7))
+    flags
+  }
+  else if int.band(i, 4292919296) == 3460333568 then {
+    let word = w32(regs, m, bits.field(i, 12, 2))
+    let kind = bits.field(i, 10, 2)
+    let f = match kind {
+      1 => majority(d3, d1, d2),
+      3 => bits.lo32(chosen(d3, d2, d1)),
+      _ => xor3(d1, d2, d3),
+    }
+    let t = bits.lo32(f + d0 + word + (if kind < 2 then int.bxor(n3, rol32(d3, 12)) else n3))
+    put4(regs, d, d1, rol32(d2, if kind < 2 then 9 else 19), d3, if kind < 2 then t else xor3(t, rol32(t, 9), rol32(t, 17)))
+    flags
+  }
+  else if three == 3462447104 then {
+    let r0 = sm3_mixed(xor3(d0, n0, rol32(w32(regs, m, 1), 15)))
+    let r1 = sm3_mixed(xor3(d1, n1, rol32(w32(regs, m, 2), 15)))
+    let r2 = sm3_mixed(xor3(d2, n2, rol32(w32(regs, m, 3), 15)))
+    put4(regs, d, r0, r1, r2, sm3_mixed(xor3(d3, n3, rol32(r0, 15))))
+    flags
+  }
+  else if three == 3462448128 then {
+    let last = sm3_mixed(rol32(keyed(regs, n, m, 0), 15))
+    put4(regs, d, int.bxor(d0, keyed(regs, n, m, 0)), int.bxor(d1, keyed(regs, n, m, 1)), int.bxor(d2, keyed(regs, n, m, 2)), xor3(d3, keyed(regs, n, m, 3), last))
+    flags
+  }
+  else if three == 3462449152 or two == 3468723200 then {
+    let keys = three == 3462449152
+    var (r0, r1, r2, r3) = if keys then (n0, n1, n2, n3) else (d0, d1, d2, d3)
+    for k in 0..<4 {
+      let b = sm4_bytes(int.bxor(xor3(r1, r2, r3), w32(regs, if keys then m else n, k)))
+      let mixed = if keys then xor3(b, rol32(b, 13), rol32(b, 23)) else xor3(xor3(b, rol32(b, 2), rol32(b, 10)), rol32(b, 18), rol32(b, 24))
+      let next = int.bxor(r0, mixed)
+      r0 = r1
+      r1 = r2
+      r2 = r3
+      r3 = next
+    }
+    put4(regs, d, r0, r1, r2, r3)
+    flags
+  }
+  else -1
+}
+
+fn doubled_high(acc: Int, a: Int, b: Int, eb: Int, minus: Bool) -> Int = {
+  let w = eb * 8
+  let p = neon.signed(a, eb) * neon.signed(b, eb)
+  int.clamp(neon.signed(acc, eb) + int.bshr((if minus then 0 - p else p) + int.bshl(1, w - 2), w - 1), neon.lowest(eb), neon.widest(eb))
+}
+
+// Products of small whole numbers and of numbers of 16 bits with the range of
+// 32 (bfloat16), added up.
+fn products(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let (d, n, m) = (bits.field(i, 0, 5), bits.field(i, 5, 5), bits.field(i, 16, 5))
+  let size = bits.field(i, 22, 2)
+  let three = int.band(i, 3219192832)
+  let full = int.band(i, 4292934656)
+  let element = int.band(i, 3217093632)
+  let index = bits.bit(i, 11) * 2 + bits.bit(i, 21)
+  let rdm = int.band(i, 3206607872) == 771785728
+  let rdm_alone = int.band(i, 4280349696) == 2113963008
+  var out = bytes.buf(16)
+  if (rdm or rdm_alone) and (size == 1 or size == 2) then {
+    let eb = int.bshl(1, size)
+    for k in 0..<(if rdm_alone then 1 else simd.lanes(eb, q)) {
+      let v = doubled_high(simd.lane(regs, d, eb, k), simd.lane(regs, n, eb, k), simd.lane(regs, m, eb, k), eb, bits.bit(i, 11) == 1)
+      simd.put_lane(out, eb, k, v)
+    }
+    simd.set_vec(regs, d, out, if rdm_alone then 0 else q)
+    flags
+  }
+  else if three == 243307520 or three == 780178432 or three == 243309568 or element == 260108288 or element == 251719680 then {
+    let lane = element == 260108288 or element == 251719680
+    let n_plain = if lane then element == 260108288 else three != 243307520
+    let m_plain = if lane then element == 251719680 else three == 780178432
+    for k in 0..<simd.lanes(4, q) {
+      var total = simd.lane(regs, d, 4, k)
+      for j in 0..<4 {
+        let x = simd.lane(regs, n, 1, k * 4 + j)
+        let y = simd.lane(regs, m, 1, (if lane then index else k) * 4 + j)
+        total = total + (if n_plain then x else bits.sx(x, 8)) * (if m_plain then y else bits.sx(y, 8))
+      }
+      simd.put_lane(out, 4, k, total)
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+  else if full == 1317053440 or full == 1853924352 or full == 1317055488 then {
+    for k in 0..<4 {
+      var total = simd.lane(regs, d, 4, k)
+      for j in 0..<8 {
+        let x = simd.lane(regs, n, 1, (k / 2) * 8 + j)
+        let y = simd.lane(regs, m, 1, (k % 2) * 8 + j)
+        total = total + (if full != 1317053440 then x else bits.sx(x, 8)) * (if full == 1853924352 then y else bits.sx(y, 8))
+      }
+      simd.put_lane(out, 4, k, total)
+    }
+    simd.set_vec(regs, d, out, 1)
+    flags
+  }
+  else if three == 776010752 or element == 255913984 then {
+    for k in 0..<simd.lanes(4, q) {
+      let j = if element == 255913984 then index else k
+      simd.put_lane(out, 4, k, brain_dot(simd.lane(regs, d, 4, k), simd.lane(regs, n, 2, k * 2), simd.lane(regs, m, 2, j * 2), simd.lane(regs, n, 2, k * 2 + 1), simd.lane(regs, m, 2, j * 2 + 1)))
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+  else if full == 1849748480 then {
+    for k in 0..<4 {
+      let (x, y) = ((k / 2) * 4, (k % 2) * 4)
+      let first = brain_dot(simd.lane(regs, d, 4, k), simd.lane(regs, n, 2, x), simd.lane(regs, m, 2, y), simd.lane(regs, n, 2, x + 1), simd.lane(regs, m, 2, y + 1))
+      simd.put_lane(out, 4, k, brain_dot(first, simd.lane(regs, n, 2, x + 2), simd.lane(regs, m, 2, y + 2), simd.lane(regs, n, 2, x + 3), simd.lane(regs, m, 2, y + 3)))
+    }
+    simd.set_vec(regs, d, out, 1)
+    flags
+  }
+  else if three == 784399360 or element == 264302592 then {
+    let by_lane = element == 264302592
+    let y = simd.lane(regs, bits.field(i, 16, 4), 2, index * 2 + bits.bit(i, 20))
+    for k in 0..<4 {
+      let z = if by_lane then y else simd.lane(regs, m, 2, k * 2 + q)
+      simd.put_lane(out, 4, k, simd.accumulate(simd.lane(regs, d, 4, k), int.bshl(simd.lane(regs, n, 2, k * 2 + q), 16), int.bshl(z, 16), false))
+    }
+    simd.set_vec(regs, d, out, 1)
+    flags
+  }
+  else if int.band(i, 3221224448) == 245458944 then {
+    if q == 1 then bytes.copy_from(out, regs, 0, simd.vat(d), 8)
+    for k in 0..<4 {
+      simd.put_lane(out, 2, q * 4 + k, brain(simd.lane(regs, n, 4, k)))
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+  else if int.band(i, 4294966272) == 509820928 then {
+    simd.set_pair(regs, d, brain(simd.lane(regs, n, 4, 0)), 0)
+    flags
+  }
+  else -1
+}
+
+// A number of 32 bits rounded to the nearest with 16.
+fn brain(b: Int) -> Int =
+  if simd.is_nan(b, false) then int.bor(int.bshr_logical(b, 16), 64)
+  else int.bshr_logical(b + 32767 + bits.bit(b, 16), 16)
+
+// a * b + c * d + acc as BFDOT does it: too small is zero, and what does not
+// fit is cut off with the last bit set.
+fn brain_dot(acc: Int, a: Int, b: Int, c: Int, d: Int) -> Int = {
+  let p = to_odd(brain_float(int.bshl(a, 16)) * brain_float(int.bshl(b, 16)))
+  let r = to_odd(brain_float(int.bshl(c, 16)) * brain_float(int.bshl(d, 16)))
+  let s = brain_sum(p, r)
+  brain_sum(acc, s)
+}
+
+fn brain_sum(a: Int, b: Int) -> Int = {
+  let (x, y) = (brain_float(a), brain_float(b))
+  let plain = x + y
+  to_odd(if float.is_nan(plain) or float.is_infinite(plain) or x == 0.0 or y == 0.0 then plain else simd.odd_sum(x, y))
+}
+
+fn brain_float(b: Int) -> Float = simd.as_float(if bits.field(b, 23, 8) == 0 then int.band(b, 2147483648) else b, false)
+
+fn to_odd(v: Float) -> Int = {
+  let b = float.to_bits(v)
+  let sign = int.bshl(bits.bit(b, 63), 31)
+  let e = bits.field(b, 52, 11) - 1023 + 127
+  if float.is_nan(v) then simd.default_nan(false)
+  else if v == 0.0 or e <= 0 then sign
+  else if e >= 255 then int.bor(sign, simd.exponent_mask(false))
+  else int.bor(int.bor(sign, int.bshl(e, 23)), int.bor(bits.field(b, 29, 23), if bits.field(b, 0, 29) != 0 then 1 else 0))
+}
+
+fn fitted(b: Int, double: Bool, places: Int, exact: Bool) -> Int = {
+  let v = simd.as_float(b, double)
+  let r = if exact then simd.round_plain(v, 0) else float.trunc(v)
+  let limit = simd.power(places - 1)
+  if float.is_nan(v) or float.is_infinite(v) or r >= limit or r < simd.negate(limit) then simd.fp_bits(simd.negate(limit), double)
+  else int.bor(int.band(b, simd.sign_mask(double)), simd.fp_bits(float.abs(r), double))
+}
+
+// FRINT32X, FRINT32Z, FRINT64X and FRINT64Z, and FJCVTZS.
+fn rounds(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let (d, n) = (bits.field(i, 0, 5), bits.field(i, 5, 5))
+  let double = bits.bit(i, 22) == 1
+  let eb = if double then 8 else 4
+  if int.band(i, 4290673664) == 505954304 then {
+    let v = fitted(simd.lane(regs, n, eb, 0), double, if bits.bit(i, 16) == 1 then 64 else 32, bits.bit(i, 15) == 1)
+    simd.set_pair(regs, d, v, 0)
+    flags
+  }
+  else if int.band(i, 2680155136) == 237103104 and (not double or bits.bit(i, 30) == 1) then {
+    let q = bits.bit(i, 30)
+    var out = bytes.buf(16)
+    for k in 0..<simd.lanes(eb, q) {
+      simd.put_lane(out, eb, k, fitted(simd.lane(regs, n, eb, k), double, if bits.bit(i, 12) == 1 then 64 else 32, bits.bit(i, 29) == 1))
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+  else if int.band(i, 4294966272) == 511574016 then {
+    let b = simd.lane(regs, n, 8, 0)
+    let v = float.from_bits(b)
+    let e = bits.field(b, 52, 11) - 1023
+    let f = int.bor(bits.field(b, 0, 52), int.bshl(1, 52))
+    let size = if e < 0 or e > 83 then 0 else if e <= 52 then int.bshr_logical(f, 52 - e) else int.bshl(f, e - 52)
+    simd.set_gx(regs, d, bits.lo32(if b < 0 then int.wrap_sub(0, size) else size))
+    if b != simd.sign_mask(true) and v >= -2147483648.0 and v <= 2147483647.0 and float.trunc(v) == v then 4 else 0
+  }
+  else -1
+}
+
+// What a processor adds to its check of 32 bits for four more, one table for
+// each of the two polynomials.
+fn crc_table(castagnoli: Bool) -> List[Int] = if castagnoli then [0, 274646895, 549293790, 820201905, 1098587580, 1361435347, 1640403810, 1905808397, 2197175160, 2460548119, 2722870694, 2987750089, 3280807620, 3553878443, 3811616794, 4084100981] else [0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108]
+
+fn crc(start: Int, v: Int, steps: Int, castagnoli: Bool) -> Int = {
+  let t = crc_table(castagnoli)
+  var c = bits.lo32(start)
+  for k in 0..<steps {
+    let low = int.band(int.bxor(c, int.bshr_logical(v, k * 4)), 15)
+    c = int.bxor(int.bshr_logical(c, 4), list.get(t, low) ?? 0)
+  }
+  c
+}
+
+// The ones on the general registers: the flags after, or below 0.
+fn whole(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let (d, n, m) = (bits.field(i, 0, 5), bits.field(i, 5, 5), bits.field(i, 16, 5))
+  let sf = bits.bit(i, 31)
+  let a = bits.fit(simd.gx(regs, n), sf)
+  let two = int.band(i, 2145386496) == 448790528
+  let one = int.band(i, 2147418112) == 1522532352
+  let op = bits.field(i, 10, 6)
+  if two and op >= 16 and op < 24 and sf == (if op % 4 == 3 then 1 else 0) then {
+    simd.set_gx(regs, d, crc(a, simd.gx(regs, m), int.bshl(2, op % 4), op >= 20))
+    flags
+  }
+  // PACGA. No key is set here, so any mix of the two will do.
+  else if two and op == 12 and sf == 1 then {
+    simd.set_gx(regs, d, int.bshl(crc(crc(4294967295, a, 16, true), int.bxor(simd.gx(regs, m), if m == 31 then simd.gx(regs, 31) else 0), 16, true), 32))
+    flags
+  }
+  // Signing a pointer and checking it leave it as it is.
+  else if int.band(i, 4294901760) == 3670081536 and op < 18 then flags
+  else if (two and op >= 24 and op < 28) or int.band(i, 2146435072) == 297795584 then {
+    let constant = not two
+    let kind = if constant then bits.field(i, 18, 2) else op - 24
+    let plain = kind % 2 == 1
+    let b = if constant then (if plain then bits.field(i, 10, 8) else bits.sx(bits.field(i, 10, 8), 8)) else bits.fit(simd.gx(regs, m), sf)
+    let (x, y) = if sf == 1 or plain then (a, bits.fit(b, sf)) else (bits.sx(a, 32), bits.sx(b, 32))
+    let less = if plain then bits.ult(x, y) else x < y
+    simd.set_gx(regs, d, bits.fit(if less == (kind >= 2) then x else y, sf))
+    flags
+  }
+  else if one and op == 6 then {
+    simd.set_gx(regs, d, if a == 0 then bits.width(sf) else int.count_trailing_zeros(a))
+    flags
+  }
+  else if one and op == 7 then {
+    simd.set_gx(regs, d, int.count_ones(a))
+    flags
+  }
+  else if one and op == 8 then {
+    let s = if sf == 1 then a else bits.sx(a, 32)
+    simd.set_gx(regs, d, bits.fit(if s < 0 then int.wrap_sub(0, s) else s, sf))
+    flags
+  }
+  // RMIF, SETF8 and SETF16.
+  else if int.band(i, 4292901904) == 3120563200 then {
+    let mask = bits.field(i, 0, 4)
+    int.bor(int.band(flags, 15 - mask), int.band(ror64(a, bits.field(i, 15, 6)), mask))
+  }
+  else if int.band(i, 4294949919) == 973080589 then {
+    let w = if bits.bit(i, 14) == 1 then 16 else 8
+    int.band(flags, 2) + bits.bit(a, w - 1) * 8 + (if bits.field(a, 0, w) == 0 then 4 else 0) + int.bxor(bits.bit(a, w), bits.bit(a, w - 1))
+  }
+  else -1
+}
+
+// CFINV, XAFLAG and AXFLAG: the flags after, or below 0.
+fn turned(i: Int, flags: Int) -> Int = {
+  let (n, z, c, v) = (bits.bit(flags, 3), bits.bit(flags, 2), bits.bit(flags, 1), bits.bit(flags, 0))
+  match int.band(i, 4294963455) {
+    3573563423 => int.bxor(flags, 2),
+    3573563455 => (1 - c) * (1 - z) * 8 + z * c * 4 + int.bor(c, z) * 2 + (1 - c) * z,
+    3573563487 => int.bor(z, v) * 4 + c * (1 - v) * 2,
+    _ => -1,
+  }
+}
+
+// Runs one instruction with registers put in: d, n and m from the word itself.
+fn ran(mut regs: Buf, word: Int, d: Int, n: Int, m: Int, a: Int) -> Int = vector(regs, word + d + n * 32 + m * 65536 + a * 1024, 0)
+
+fn put_words(mut regs: Buf, v: Int, w: List[Int]) -> Unit = put4(regs, v, list.get(w, 0) ?? 0, list.get(w, 1) ?? 0, list.get(w, 2) ?? 0, list.get(w, 3) ?? 0)
+
+fn words_of(regs: Span, v: Int) -> List[Int] = [w32(regs, v, 0), w32(regs, v, 1), w32(regs, v, 2), w32(regs, v, 3)]
+
+test "SM4 encrypts the standard's example" {
+  var r = bytes.buf(1024)
+  let key = [19088743, 2309737967, 4275878552, 1985229328]
+  put_words(r, 0, list.zip(key, [2746333894, 1453994832, 1736282519, 2993693404]) |> list.map(((a, b)) => int.bxor(a, b)))
+  put_words(r, 1, key)
+  for k in 0..<8 {
+    put_words(r, 2, list.range(k * 4, k * 4 + 4) |> list.map((i) => list.fold(list.range(0, 4), 0, (acc, j) => acc * 256 + ((4 * i + j) * 7) % 256)))
+    assert_eq(ran(r, 3462449152, 0, 0, 2, 0), 0)
+    assert_eq(ran(r, 3468723200, 1, 0, 0, 0), 0)
+  }
+  assert_eq(list.reverse(words_of(r, 1)), [1746853684, 3523647070, 2259937615, 1399734854])
+}
+
+test "SM3 hashes the standard's example" {
+  var r = bytes.buf(1024)
+  var w = [1633837952] + list.repeat(0, 14) + [24]
+  while list.len(w) < 68 {
+    let at = list.len(w) - 16
+    let four = (from: Int) => list.take(list.drop(w, at + from), 4)
+    put_words(r, 0, four(7))
+    put_words(r, 1, four(0))
+    put_words(r, 2, four(12) |> list.take(4))
+    assert_eq(ran(r, 3462447104, 0, 1, 2, 0), 0)
+    put_words(r, 1, four(10))
+    put_words(r, 2, four(3))
+    assert_eq(ran(r, 3462448128, 0, 1, 2, 0), 0)
+    w = w + words_of(r, 0)
+  }
+  let first = [1937774191, 1226093241, 388252375, 3666478592, 2842636476, 372324522, 3817729613, 2969243214]
+  put_words(r, 8, list.reverse(list.take(first, 4)))
+  put_words(r, 9, list.reverse(list.drop(first, 4)))
+  for j in 0..<64 {
+    put_words(r, 3, [0, 0, 0, rol32(if j < 16 then 2043430169 else 2055708042, j % 32)])
+    let wj = list.get(w, j) ?? 0
+    put_words(r, 4, [wj, 0, 0, 0])
+    put_words(r, 10, [int.bxor(wj, list.get(w, j + 4) ?? 0), 0, 0, 0])
+    assert_eq(ran(r, 3460300800, 5, 8, 3, 9), 0)
+    assert_eq(ran(r, if j < 16 then 3460333568 else 3460334592, 8, 5, 10, 0), 0)
+    assert_eq(ran(r, if j < 16 then 3460335616 else 3460336640, 9, 5, 4, 0), 0)
+  }
+  let out = list.reverse(words_of(r, 8)) + list.reverse(words_of(r, 9))
+  assert_eq(list.zip(out, first) |> list.map(((a, b)) => int.bxor(a, b)), [1724379380, 1659825625, 3522352235, 3692094690, 1097319559, 1559426978, 696098859, 2404100320])
+}
+
+test "CRC32 and CRC32C of the digits" {
+  let nine = "123456789"
+  let over = (castagnoli: Bool) => int.bxor(list.fold(bytes.to_list(bytes.from_string(nine)), 4294967295, (c, b) => crc(c, b, 2, castagnoli)), 4294967295)
+  assert_eq(over(false), 3421780262)
+  assert_eq(over(true), 3808858755)
+}
+
+test "SMAX, UMIN, CTZ, CNT and ABS" {
+  var r = bytes.buf(1024)
+  simd.set_gx(r, 1, -5)
+  simd.set_gx(r, 2, 48)
+  for (word, want) in [(2596429856, 48), (2596430880, -5), (2596431904, -5), (2596432928, 48), (3670022208, 4), (3670023232, 2), (3670024224, 5), (2445286432, 7)] {
+    assert_eq(whole(r, word, 0), 0)
+    assert_eq(simd.gx(r, 0), want)
+  }
+}
