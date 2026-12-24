@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// How a thread asks to be scheduled. One runs at a time here and each gets the
+// same slice, so what is asked is remembered and told back, with the errors
+// Linux gives a container without the right to go before others.
+import self.aside
+import self.state
+import self.user
+
+fn real(who: Int) -> Int = if who == 0 then state.tid() else if state.thread(who).tid != 0 then who else 0
+
+fn of(t: Int) -> List[Int] = {
+  let v = aside.row(aside.turn(), t)
+  if v == [] then [0, 0, 0, 0] else v
+}
+
+fn part(t: Int, k: Int) -> Int = list.get(of(t), k) ?? 0
+
+fn put(t: Int, policy: Int, priority: Int, nice: Int, reset: Int) -> Unit = aside.put(aside.turn(), t, [policy, priority, nice, reset])
+
+fn chosen(t: Int, policy: Int, priority: Int, nice: Int, reset: Int) -> Int = {
+  let had = if policy < 0 then part(t, 0) else policy
+  let timed = had == 1 or had == 2
+  if not list.contains([0, 1, 2, 3, 5, 6], had) then -22
+  else if had == 6 then -1
+  else if timed and (priority < 1 or priority > 99) or (not timed and priority != 0) then -22
+  else if timed or nice < part(t, 2) then -1
+  else {
+    put(t, had, priority, nice, reset)
+    0
+  }
+}
+
+fn scheduler(m: Span, who: Int, policy: Int, at: Int) -> Int = {
+  let bare = int.band(policy, int.bnot(1073741824))
+  if at == 0 or who < 0 or policy < 0 then -22
+  else if not user.fits(m, at, 4) then -14
+  else if real(who) == 0 then -3
+  else chosen(real(who), bare, user.int32(m, at), part(real(who), 2), if policy != bare then 1 else 0)
+}
+
+fn parameter(m: Span, who: Int, at: Int) -> Int =
+  if at == 0 or who < 0 then -22
+  else if not user.fits(m, at, 4) then -14
+  else if real(who) == 0 then -3
+  else chosen(real(who), -1, user.int32(m, at), part(real(who), 2), part(real(who), 3))
+
+fn policy_of(who: Int) -> Int =
+  if who < 0 then -22 else if real(who) == 0 then -3 else part(real(who), 0) + part(real(who), 3) * 1073741824
+
+fn parameter_of(mut m: Buf, who: Int, at: Int) -> Int =
+  if at == 0 or who < 0 then -22 else if real(who) == 0 then -3 else if user.give_word(m, at, part(real(who), 1)) then 0 else -14
+
+fn attributes(m: Span, who: Int, at: Int, flags: Int) -> Int =
+  if at == 0 or who < 0 or flags != 0 then -22
+  else if not user.fits(m, at, 4) then -14
+  else {
+    let size = if user.word(m, at) == 0 then 48 else user.word(m, at)
+    if size < 48 or size > 4096 then -7
+    else if not user.fits(m, at, size) then -14
+    else if real(who) == 0 then -3
+    else {
+      let asked = user.long(m, at + 8)
+      let policy = if int.band(asked, 8) != 0 then -1 else user.int32(m, at + 4)
+      if int.band(asked, int.bnot(127)) != 0 or (policy < 0 and int.band(asked, 8) == 0) then -22
+      else chosen(real(who), policy, user.int32(m, at + 20), int.max(-20, int.min(19, user.int32(m, at + 16))), int.band(asked, 1))
+    }
+  }
+
+fn attributes_of(mut m: Buf, who: Int, at: Int, size: Int, flags: Int) -> Int =
+  if at == 0 or who < 0 or size < 48 or size > 4096 or flags != 0 then -22
+  else if real(who) == 0 then -3
+  else {
+    let t = real(who)
+    let n = int.min(size, 56)
+    let all = user.words([n, part(t, 0), part(t, 3), 0, part(t, 2), part(t, 1), 0, 0, 0, 0, 0, 0, 0, 1024])
+    if user.give(m, at, bytes.slice(all, 0, n)) then 0 else -14
+  }
+
+// Whom PRIO_PROCESS, PRIO_PGRP and PRIO_USER name.
+fn named(which: Int, who: Int) -> List[Int] = match which {
+  0 => if real(who) == 0 then [] else [real(who)],
+  1 => state.all_threads() |> list.filter((t) => state.proc(state.thread(t).pid).pgid == (if who == 0 then state.us().pgid else who)),
+  _ => state.all_threads() |> list.filter((t) => state.proc(state.thread(t).pid).uid == (if who == 0 then state.us().uid else who)),
+}
+
+fn set_nice(which: Int, who: Int, nice: Int) -> Int = {
+  let all = named(which, who)
+  let want = int.max(-20, int.min(19, nice))
+  if which < 0 or which > 2 then -22
+  else if all == [] then -3
+  else if list.any(all, (t) => want < part(t, 2)) then -13
+  else {
+    for t in all {
+      put(t, part(t, 0), part(t, 1), want, part(t, 3))
+    }
+    0
+  }
+}
+
+fn nice_of(which: Int, who: Int) -> Int = {
+  let all = named(which, who)
+  if which < 0 or which > 2 then -22 else if all == [] then -3 else 20 - list.fold(all, 19, (acc, t) => int.min(acc, part(t, 2)))
+}
+
+fn set_input(which: Int, who: Int, v: Int) -> Int = {
+  let class = int.band(int.bshr(v, 13), 7)
+  let level = int.band(v, 7)
+  if which < 1 or which > 3 or class > 3 or (class == 0 and level != 0) or v < 0 or v > 65535 then -22
+  else if class == 1 then -1
+  else {
+    let all = named(which - 1, who)
+    for t in all {
+      aside.put(aside.input_turn(), t, [v])
+    }
+    if all == [] then -3 else 0
+  }
+}
+
+fn input_of(which: Int, who: Int) -> Int = {
+  let all = named(which - 1, who)
+  if which < 1 or which > 3 then -22 else if all == [] then -3 else aside.first(aside.input_turn(), list.first(all) ?? 0)
+}

@@ -1,3 +1,4 @@
+import self.aside
 import self.bits
 import self.nodes
 import self.pages
@@ -14,7 +15,10 @@ fn stack_room() -> Int = 8388608
 
 fn heap_room(cap: Int) -> Int = int.min(33554432, cap / 8)
 
-fn restorer() -> Int = 8192
+// Where the two instructions are that end a signal's handler, for a program
+// that names none of its own: the page above the stack. The lowest pages stay
+// empty, as a program may ask that they be.
+fn restorer(stack: Int) -> Int = stack + stack_room()
 
 fn head_of(ino: Int) -> Bytes = nodes.read(ino, 0, 4096)
 
@@ -92,10 +96,10 @@ fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
     let top = at + high - low
     let room = if top <= cap then cap else 0
     let main = place_elf(m, ino, head, all, base, int.min(room, stack))
-    pages.mark(m, restorer(), restorer() + 8)
+    pages.mark(m, restorer(stack), restorer(stack) + 8)
     pages.mark(m, stack, stack + stack_room())
-    user.set_u32(m, restorer(), 3531608424)
-    user.set_u32(m, restorer() + 4, 3556769793)
+    user.set_u32(m, restorer(stack), 3531608424)
+    user.set_u32(m, restorer(stack) + 4, 3556769793)
     if main.bad != "" then failed(main.bad)
     else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "" }
     else {
@@ -136,6 +140,7 @@ fn prepare_stack(mut m: Buf, img: Image, args: List[Bytes], envs: List[Bytes], e
   user.copy_in(m, at, seed16, 0, 16)
   let secure = if p.uid != p.euid or p.gid != p.egid then 1 else 0
   let aux = [3, img.phdr, 4, 56, 5, img.phnum, 6, 4096, 7, img.base, 8, 0, 9, img.start, 11, p.uid, 12, p.euid, 13, p.gid, 14, p.egid, 15, platform, 16, 1, 17, 100, 23, secure, 25, at, 31, execfn, 51, 4720, 0, 0]
+  aside.put(aside.started_with(), p.pid, aux)
   let values = [list.len(args)] + arg_at + [0] + env_at + [0] + aux
   let sp = int.band(at - list.len(values) * 8, int.bnot(15))
   for (k, w) in list.enumerate(values) {
