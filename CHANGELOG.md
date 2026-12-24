@@ -47,6 +47,10 @@ Releases before this file was started are described on the
   file, a socket or another pipe (`splice`, `tee`, `vmsplice`), and make timers
   that tell it by a signal (`timer_create` and its calls). Before, these said
   they were not implemented.
+- `strace` and `gdb` work in a Linux guest (`ptrace`): following children and
+  threads, attaching to what runs, breakpoints, steps, watched variables and
+  where a program crashed. `/proc/PID/auxv` is there, which `gdb` needs to find
+  a program in memory.
 - Every system call arm64 Linux had up to number 456 is answered to a Linux
   guest. New ones that do their work: System V shared memory, semaphores and
   message queues; POSIX message queues; processes as descriptors (`pidfd_open`,
@@ -57,8 +61,7 @@ Releases before this file was started are described on the
   words (`futex_waitv`); scheduling policies, nice values and resource limits,
   which are now kept and told back. What Docker's default settings refuse a
   container (mounting, `bpf`, `io_uring`, `userfaultfd`, setting the clock) is
-  refused with the same error. `ptrace` is still refused where Docker allows
-  it, and Landlock says it is switched off. `kernel/check/posix.py` compares
+  refused with the same error, and Landlock says it is switched off. `kernel/check/posix.py` compares
   what the calls do with Linux in CI.
 
 ### Changed
