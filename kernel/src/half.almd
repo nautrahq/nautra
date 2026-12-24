@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: Apache-2.0
+// Arithmetic on numbers of 16 bits (FEAT_FP16), products of them added to
+// numbers of 32 bits (FEAT_FHM), and complex numbers (FEAT_FCMA).
+//
+// An instruction on halves is done lane by lane as the same instruction on
+// doubles, whose result is then rounded once to a half. That is the result of
+// rounding the exact one: a double has more than twice the bits of a half and
+// two more, enough for a sum, a product, a quotient and a root, and a product
+// added to a third number (fused) is rounded to odd before.
+import self.bits
+import self.simd
+import self.fpvector
+
+fn is_nan(h: Int) -> Bool = int.band(h, 31744) == 31744 and int.band(h, 1023) != 0
+
+// A half as the bits of a double, and back; a NaN keeps what it says.
+fn wide(h: Int) -> Int = {
+  let sign = int.bshl(bits.bit(h, 15), 63)
+  if is_nan(h) then int.bor(int.bor(sign, simd.exponent_mask(true)), int.bshl(bits.field(h, 0, 10), 42)) else simd.from_half(h)
+}
+
+fn narrow(b: Int) -> Int =
+  if simd.is_nan(b, true) then int.bor(int.bor(int.bshl(bits.bit(b, 63), 15), 31744), bits.field(b, 42, 10)) else simd.to_half(b)
+
+// The instruction word, one on doubles, with these in v0, v1 and v2 (and gpr in
+// x0): what is then in v2, in x2, and the flags; below 0 when it is not known.
+fn doubles(word: Int, a: Int, a2: Int, b: Int, c: Int, gpr: Int, flags: Int) -> (Int, Int, Int) = {
+  var t = bytes.buf(1024)
+  simd.set_pair(t, 0, a, a2)
+  simd.set_pair(t, 1, b, b)
+  simd.set_pair(t, 2, c, 0)
+  simd.set_gx(t, 0, gpr)
+  let done = fpvector.execute(t, word, flags)
+  (simd.lane(t, 2, 8, 0), simd.gx(t, 2), done)
+}
+
+// a * b + c of halves, rounded once.
+fn fused(a: Int, b: Int, c: Int) -> Int = {
+  let (wa, wb, wc) = (wide(a), wide(b), wide(c))
+  let v = simd.accumulate(wc, wa, wb, true)
+  let r = float.from_bits(v)
+  if float.is_nan(r) or float.is_infinite(r) then narrow(v)
+  else {
+    let p = float.from_bits(wa) * float.from_bits(wb)
+    let sum = float.from_bits(wc)
+    narrow(float.to_bits(if p == 0.0 or sum == 0.0 then p + sum else simd.odd_sum(p, sum)))
+  }
+}
+
+fn negated(h: Int) -> Int = int.bxor(h, 32768)
+
+fn execute(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let class = bits.field(i, 24, 5)
+  let lone = bits.field(i, 30, 2) == 1
+  let vector = bits.bit(i, 31) == 0
+  if class == 30 and int.band(bits.field(i, 29, 3), 3) == 0 and bits.field(i, 22, 2) == 3 then scalar(regs, i, flags)
+  else if class == 31 and bits.field(i, 29, 3) == 0 and bits.field(i, 22, 2) == 3 then {
+    let (n, m, a) = (simd.lane(regs, bits.field(i, 5, 5), 2, 0), simd.lane(regs, bits.field(i, 16, 5), 2, 0), simd.lane(regs, bits.field(i, 10, 5), 2, 0))
+    let minus = bits.bit(i, 21) != bits.bit(i, 15)
+    simd.set_pair(regs, bits.field(i, 0, 5), fused(if minus then negated(n) else n, m, if bits.bit(i, 21) == 1 then negated(a) else a), 0)
+    flags
+  }
+  else if not vector then -1
+  else if (class == 14 or (class == 30 and lone)) and bits.bit(i, 22) == 1 and bits.bit(i, 21) == 0 and bits.field(i, 14, 2) == 0 and bits.bit(i, 10) == 1 then same(regs, i, flags, class == 30)
+  else if (class == 14 or (class == 30 and lone)) and bits.field(i, 17, 6) == 60 and bits.field(i, 10, 2) == 2 then misc(regs, i, flags, class == 30)
+  else if class == 14 and bits.bit(i, 29) == 0 and bits.field(i, 17, 6) == 24 and bits.field(i, 10, 2) == 2 then across(regs, i, flags)
+  else if class == 30 and lone and bits.bit(i, 29) == 0 and bits.field(i, 17, 6) == 24 and bits.field(i, 10, 2) == 2 then pair(regs, i, flags)
+  else if (class == 15 or (class == 31 and lone)) and bits.field(i, 22, 2) == 0 and bits.bit(i, 10) == 0 then by_element(regs, i, flags, class == 31)
+  else if (class == 15 or (class == 31 and lone)) and bits.field(i, 20, 4) == 1 and bits.bit(i, 10) == 1 then fixed(regs, i, flags, class == 31)
+  else if class == 15 and bits.bit(i, 29) == 0 and bits.field(i, 19, 5) == 0 and bits.field(i, 10, 6) == 63 then {
+    let (v, _, _) = doubles(509612034 + int.bshl(bits.field(i, 16, 3) * 32 + bits.field(i, 5, 5), 13), 0, 0, 0, 0, 0, flags)
+    let h = bits.replicate(narrow(v), 16, 64)
+    simd.set_pair(regs, bits.field(i, 0, 5), h, if bits.bit(i, 30) == 1 then h else 0)
+    flags
+  }
+  else if class == 14 or class == 15 then {
+    let done = long(regs, i, flags)
+    if done >= 0 then done else complex(regs, i, flags)
+  }
+  else -1
+}
+
+// The scalar instructions, of type 3, as those of type 1.
+fn scalar(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let word = int.bxor(i, 8388608)
+  let n = simd.lane(regs, bits.field(i, 5, 5), 2, 0)
+  let m = simd.lane(regs, bits.field(i, 16, 5), 2, 0)
+  let d = bits.field(i, 0, 5)
+  let sf = bits.bit(i, 31)
+  let own = int.band(word, int.bnot(1023))
+  if bits.bit(i, 21) == 0 or bits.field(i, 10, 6) == 0 then {
+    let opcode = bits.field(i, 16, 3)
+    let rmode = bits.field(i, 19, 2)
+    let gpr = simd.gx(regs, bits.field(i, 5, 5))
+    if bits.bit(i, 21) == 1 and rmode == 0 and opcode == 6 then {
+      simd.set_gx(regs, d, n)
+      flags
+    }
+    else if bits.bit(i, 21) == 1 and rmode == 0 and opcode == 7 then {
+      simd.set_pair(regs, d, int.band(gpr, 65535), 0)
+      flags
+    }
+    else if opcode >= 6 then -1
+    else {
+      let whole = if sf == 1 and int.count_leading_zeros(if gpr < 0 and opcode == 2 then int.bnot(gpr) else gpr) < 11 and int.band(gpr, 2047) != 0 then int.bor(int.band(gpr, int.bnot(2047)), 2048) else gpr
+      let (v, x, done) = doubles(int.bor(own, 2), wide(n), 0, 0, 0, whole, flags)
+      if done < 0 then -1
+      else {
+        if opcode == 2 or opcode == 3 then simd.set_pair(regs, d, narrow(v), 0) else simd.set_gx(regs, d, x)
+        flags
+      }
+    }
+  }
+  else if bits.bit(i, 31) == 1 then -1
+  else if bits.field(i, 10, 4) == 8 then {
+    let (_, _, done) = doubles(int.bor(int.band(word, int.bnot(2032608)), 65536), wide(n), 0, wide(m), 0, 0, flags)
+    done
+  }
+  else if bits.field(i, 10, 2) == 1 then {
+    let (_, _, done) = doubles(int.bor(int.band(word, int.bnot(2032608)), 65536), wide(n), 0, wide(m), 0, 0, flags)
+    done
+  }
+  else {
+    let one = bits.field(i, 10, 5) == 16
+    let constant = bits.field(i, 10, 3) == 4
+    if (one and bits.field(i, 15, 6) >= 16) or (one and (bits.field(i, 15, 6) == 4 or bits.field(i, 15, 6) == 5)) then -1
+    else {
+      let own_word = if constant then int.bor(int.band(word, int.bnot(31)), 2) else if one then int.bor(own, 2) else int.bor(int.band(word, int.bnot(2032639)), 65538)
+      let (v, _, done) = doubles(own_word, wide(n), 0, wide(m), 0, 0, flags)
+      if done < 0 then -1
+      else {
+        simd.set_pair(regs, d, narrow(v), 0)
+        flags
+      }
+    }
+  }
+}
+
+fn put(mut regs: Buf, d: Int, out: Span, q: Int, alone: Bool) -> Unit =
+  if alone then {
+    let first = bytes.try_get_int(out, 0, U16Le) ?? 0
+    simd.set_pair(regs, d, first, 0)
+  } else simd.set_vec(regs, d, out, q)
+
+fn count(q: Int, alone: Bool) -> Int = if alone then 1 else simd.lanes(2, q)
+
+fn same(mut regs: Buf, i: Int, flags: Int, alone: Bool) -> Int = {
+  let q = bits.bit(i, 30)
+  let u = bits.bit(i, 29)
+  let a = bits.bit(i, 23)
+  let opcode = bits.field(i, 11, 3)
+  let (d, n, m) = (bits.field(i, 0, 5), bits.field(i, 5, 5), bits.field(i, 16, 5))
+  let pairs = u == 1 and (opcode == 0 or opcode == 6 or (opcode == 2 and a == 0))
+  let compares = opcode == 4 or (opcode == 5 and u == 1)
+  let adds = opcode == 1 and u == 0
+  let fits = if alone then (match (u, a) {
+    (0, 0) => opcode == 3 or opcode == 4 or opcode == 7,
+    (0, _) => opcode == 7,
+    (_, 0) => opcode == 4 or opcode == 5,
+    _ => opcode == 2 or opcode == 4 or opcode == 5,
+  }) else fpvector.same_known(u, a, opcode + 24)
+  let word = 1315030018 + int.bshl(u, 29) + int.bshl(a, 23) + int.bshl(opcode, 11)
+  if not fits then -1
+  else {
+    let lanes = count(q, alone)
+    var out = bytes.buf(16)
+    for k in 0..<lanes {
+      let v = if pairs then {
+        let from = if k < lanes / 2 then n else m
+        let j = (k % (lanes / 2)) * 2
+        let (r, _, _) = doubles(word, wide(simd.lane(regs, from, 2, j)), wide(simd.lane(regs, from, 2, j + 1)), 0, 0, 0, flags)
+        narrow(r)
+      } else {
+        let x = simd.lane(regs, n, 2, k)
+        let y = simd.lane(regs, m, 2, k)
+        let acc = simd.lane(regs, d, 2, k)
+        if adds then fused(if a == 1 then negated(x) else x, y, acc)
+        else {
+          let (r, _, _) = doubles(word, wide(x), 0, wide(y), wide(acc), 0, flags)
+          if compares then r else narrow(r)
+        }
+      }
+      simd.put_lane(out, 2, k, v)
+    }
+    put(regs, d, out, q, alone)
+    flags
+  }
+}
+
+// FRECPX: the exponent turned over, without the fraction.
+fn turned_over(h: Int) -> Int =
+  if is_nan(h) then int.bor(h, 512)
+  else {
+    let e = bits.field(h, 10, 5)
+    int.bor(int.band(h, 32768), int.bshl(if e == 0 then 30 else 31 - e, 10))
+  }
+
+fn misc(mut regs: Buf, i: Int, flags: Int, alone: Bool) -> Int = {
+  let q = bits.bit(i, 30)
+  let u = bits.bit(i, 29)
+  let a = bits.bit(i, 23)
+  let opcode = bits.field(i, 12, 5)
+  let (d, n) = (bits.field(i, 0, 5), bits.field(i, 5, 5))
+  let compares = a == 1 and (opcode == 12 or opcode == 13 or (opcode == 14 and u == 0))
+  let wholes = opcode == 26 or opcode == 27 or (opcode == 28 and a == 0)
+  let from_whole = opcode == 29 and a == 0
+  let estimates = opcode == 29 and a == 1
+  let turns = opcode == 31 and a == 1 and u == 0 and alone
+  let shapes = not alone and ((opcode == 15 and a == 1) or opcode == 24 or opcode == 25 or (opcode == 31 and a == 1 and u == 1))
+  let word = 1314916354 + int.bshl(u, 29) + int.bshl(a, 23) + int.bshl(opcode, 12)
+  if not (compares or wholes or from_whole or estimates or turns or shapes) or (opcode == 24 and u == 1 and a == 1) then -1
+  else {
+    var out = bytes.buf(16)
+    var bad = false
+    for k in 0..<count(q, alone) {
+      let x = simd.lane(regs, n, 2, k)
+      let v = if turns then turned_over(x)
+        else if from_whole then narrow(float.to_bits(float.from(if u == 1 then x else bits.sx(x, 16))))
+        else {
+          let (r, _, done) = doubles(word, wide(x), 0, 0, 0, 0, flags)
+          if done < 0 then bad = true
+          if compares then r
+          else if wholes then (if u == 1 then (if r < 0 or r > 65535 then 65535 else r) else int.clamp(r, -32768, 32767))
+          else narrow(r)
+        }
+      simd.put_lane(out, 2, k, v)
+    }
+    if bad then -1
+    else {
+      put(regs, d, out, q, alone)
+      flags
+    }
+  }
+}
+
+fn most(regs: Span, n: Int, from: Int, lanes: Int, greater: Bool, numeric: Bool) -> Int =
+  if lanes == 1 then wide(simd.lane(regs, n, 2, from))
+  else simd.extreme(most(regs, n, from, lanes / 2, greater, numeric), most(regs, n, from + lanes / 2, lanes / 2, greater, numeric), true, greater, numeric)
+
+fn across(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let opcode = bits.field(i, 12, 5)
+  if opcode != 12 and opcode != 15 then -1
+  else {
+    let v = narrow(most(regs, bits.field(i, 5, 5), 0, simd.lanes(2, bits.bit(i, 30)), bits.bit(i, 23) == 0, opcode == 12))
+    simd.set_pair(regs, bits.field(i, 0, 5), v, 0)
+    flags
+  }
+}
+
+fn pair(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let opcode = bits.field(i, 12, 5)
+  let a = bits.bit(i, 23)
+  let n = bits.field(i, 5, 5)
+  if not (opcode == 12 or opcode == 15 or (opcode == 13 and a == 0)) then -1
+  else {
+    let v = narrow(fpvector.paired(if opcode == 12 then 24 else if opcode == 13 then 26 else 30, a, wide(simd.lane(regs, n, 2, 0)), wide(simd.lane(regs, n, 2, 1)), true))
+    simd.set_pair(regs, bits.field(i, 0, 5), v, 0)
+    flags
+  }
+}
+
+fn by_element(mut regs: Buf, i: Int, flags: Int, alone: Bool) -> Int = {
+  let q = bits.bit(i, 30)
+  let u = bits.bit(i, 29)
+  let opcode = bits.field(i, 12, 4)
+  let (d, n) = (bits.field(i, 0, 5), bits.field(i, 5, 5))
+  if not (opcode == 9 or (u == 0 and (opcode == 1 or opcode == 5))) then -1
+  else {
+    let y = simd.lane(regs, bits.field(i, 16, 4), 2, bits.bit(i, 11) * 4 + bits.bit(i, 21) * 2 + bits.bit(i, 20))
+    var out = bytes.buf(16)
+    for k in 0..<count(q, alone) {
+      let x = simd.lane(regs, n, 2, k)
+      let v = if opcode == 9 then {
+        let (r, _, _) = doubles(if u == 1 then 1315036162 else 1851907074, wide(x), 0, wide(y), 0, 0, flags)
+        narrow(r)
+      } else fused(if opcode == 5 then negated(x) else x, y, simd.lane(regs, d, 2, k))
+      simd.put_lane(out, 2, k, v)
+    }
+    put(regs, d, out, q, alone)
+    flags
+  }
+}
+
+// SCVTF, UCVTF, FCVTZS and FCVTZU between halves and numbers of 16 bits with a
+// fraction.
+fn fixed(mut regs: Buf, i: Int, flags: Int, alone: Bool) -> Int = {
+  let q = bits.bit(i, 30)
+  let u = bits.bit(i, 29)
+  let opcode = bits.field(i, 11, 5)
+  let places = 32 - bits.field(i, 16, 7)
+  let (d, n) = (bits.field(i, 0, 5), bits.field(i, 5, 5))
+  if opcode != 28 and opcode != 31 then -1
+  else {
+    var out = bytes.buf(16)
+    for k in 0..<count(q, alone) {
+      let x = simd.lane(regs, n, 2, k)
+      let v = if opcode == 28 then narrow(float.to_bits(float.from(if u == 1 then x else bits.sx(x, 16)) * simd.power(0 - places)))
+        else {
+          let f = float.from_bits(wide(x)) * simd.power(places)
+          if float.is_nan(f) then 0
+          else if u == 1 then (if f <= 0.0 then 0 else if f >= 65535.0 then 65535 else int.from_saturating(float.trunc(f)))
+          else if f >= 32767.0 then 32767
+          else if f <= -32768.0 then -32768
+          else int.from_saturating(float.trunc(f))
+        }
+      simd.put_lane(out, 2, k, v)
+    }
+    put(regs, d, out, q, alone)
+    flags
+  }
+}
+
+fn single(h: Int) -> Int = simd.halved(wide(h))
+
+fn single_kept(h: Int) -> Int = if is_nan(h) then int.bor(int.bor(int.bshl(bits.bit(h, 15), 31), 2139095040), int.bshl(bits.field(h, 0, 10), 13)) else single(h)
+
+// FMLAL, FMLSL, FMLAL2 and FMLSL2.
+fn long(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let (d, n) = (bits.field(i, 0, 5), bits.field(i, 5, 5))
+  let shape = int.band(i, 3219192832)
+  let element = int.band(i, 3217093632)
+  let whole = list.contains([237038592, 245427200, 773901312, 782289920], shape)
+  let lane = list.contains([260046848, 260063232, 796950528, 796966912], element)
+  if not whole and not lane then -1
+  else {
+    let second = bits.bit(i, 29)
+    let minus = if whole then bits.bit(i, 23) == 1 else bits.bit(i, 14) == 1
+    let lanes = simd.lanes(4, q)
+    let y = simd.lane(regs, bits.field(i, 16, 4), 2, bits.bit(i, 11) * 4 + bits.bit(i, 21) * 2 + bits.bit(i, 20))
+    var out = bytes.buf(16)
+    for k in 0..<lanes {
+      let x = simd.lane(regs, n, 2, second * lanes + k)
+      let z = if whole then simd.lane(regs, bits.field(i, 16, 5), 2, second * lanes + k) else y
+      simd.put_lane(out, 4, k, simd.accumulate(simd.lane(regs, d, 4, k), single_kept(if minus then negated(x) else x), single_kept(z), false))
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+}
+
+fn added(eb: Int, c: Int, a: Int, b: Int) -> Int = if eb == 2 then fused(a, b, c) else simd.accumulate(c, a, b, eb == 8)
+
+fn sum(eb: Int, a: Int, b: Int) -> Int =
+  if eb == 2 then narrow(simd.result_bits(float.from_bits(wide(a)) + float.from_bits(wide(b)), true, [wide(a), wide(b)]))
+  else simd.result_bits(simd.as_float(a, eb == 8) + simd.as_float(b, eb == 8), eb == 8, [a, b])
+
+fn opposite(eb: Int, a: Int, turn: Bool) -> Int = if turn then int.bxor(a, if eb == 2 then 32768 else simd.sign_mask(eb == 8)) else a
+
+// FCADD and FCMLA: pairs of lanes as complex numbers, one turned by a quarter.
+fn complex(mut regs: Buf, i: Int, flags: Int) -> Int = {
+  let q = bits.bit(i, 30)
+  let size = bits.field(i, 22, 2)
+  let (d, n, m) = (bits.field(i, 0, 5), bits.field(i, 5, 5), bits.field(i, 16, 5))
+  let eb = int.bshl(1, size)
+  let adds = int.band(i, 3206605824) == 771810304
+  let multiplies = int.band(i, 3206603776) == 771802112
+  let by_lane = int.band(i, 3204486144) == 788533248
+  let high = bits.bit(i, 11)
+  let low = bits.bit(i, 21)
+  let fits = if by_lane then (size == 1 and (q == 1 or high == 0)) or (size == 2 and q == 1 and low == 0) else (adds or multiplies) and size > 0 and (size < 3 or q == 1)
+  if not fits then -1
+  else {
+    let turn = if adds then bits.bit(i, 12) else if by_lane then bits.field(i, 13, 2) else high + bits.bit(i, 12) * 2
+    let index = if size == 1 then high * 2 + low else high
+    let odd = turn % 2
+    var out = bytes.buf(16)
+    for e in 0..<(simd.lanes(eb, q) / 2) {
+      let j = if by_lane then index else e
+      let (y0, y1) = (simd.lane(regs, m, eb, j * 2), simd.lane(regs, m, eb, j * 2 + 1))
+      if adds then {
+        simd.put_lane(out, eb, e * 2, sum(eb, simd.lane(regs, n, eb, e * 2), opposite(eb, y1, turn == 0)))
+        simd.put_lane(out, eb, e * 2 + 1, sum(eb, simd.lane(regs, n, eb, e * 2 + 1), opposite(eb, y0, turn == 1)))
+      } else {
+        let x = simd.lane(regs, n, eb, e * 2 + odd)
+        let (first, second) = if odd == 1 then (y1, y0) else (y0, y1)
+        simd.put_lane(out, eb, e * 2, added(eb, simd.lane(regs, d, eb, e * 2), x, opposite(eb, first, turn == 1 or turn == 2)))
+        simd.put_lane(out, eb, e * 2 + 1, added(eb, simd.lane(regs, d, eb, e * 2 + 1), x, opposite(eb, second, turn >= 2)))
+      }
+    }
+    simd.set_vec(regs, d, out, q)
+    flags
+  }
+}

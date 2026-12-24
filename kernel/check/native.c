@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +80,15 @@ static void build(uint32_t word) {
   emit(0xD65F03C0);
 }
 
+// An instruction this processor lacks: the line says so and the next goes on.
+static sigjmp_buf lacking;
+static void illegal(int signal) {
+  (void)signal;
+  siglongjmp(lacking, 1);
+}
+
 int main(void) {
+  signal(SIGILL, illegal);
 #ifdef __APPLE__
   code = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
 #else
@@ -104,6 +114,10 @@ int main(void) {
 #else
     __builtin___clear_cache((char *)code, (char *)(code + at));
 #endif
+    if (sigsetjmp(lacking, 1)) {
+      printf("%u illegal\n", word);
+      continue;
+    }
     enter(&s, code);
     printf("%u", word);
     for (int k = 0; k < 31; k++) printf(" %llu", (unsigned long long)s.x[k]);

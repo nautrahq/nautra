@@ -295,7 +295,7 @@ fn widest(wide: Int) -> Int = match wide {
 }
 
 fn doubled(a: Int, b: Int, eb: Int) -> Int =
-  if eb == 4 and a == -2147483648 and b == -2147483648 then 9223372036854775807
+  if a == lowest(eb) and b == a then widest(eb * 2)
   else 2 * a * b
 
 fn saturated_sum(x: Int, y: Int, wide: Int) -> Int =
