@@ -19,11 +19,12 @@ env = ["*"]
 # a background run from another process that later got its pid), signal a
 # background run to stop it, and start itself again for `run -d` (`.`).
 proc = ["ps", "kill", "."]
-# Stores that last as long as the process (src/reach.almd, src/host.almd):
-# what this process has already said once on stderr, how often the test
-# hook has answered for each name, and how many requests each `--only` rule
-# has let out.
-kv = ["nautra-asked", "nautra-only-spent", "nautra-told", "nautra-told-listen", "nautra-told-udp"]
+# Stores that last as long as the process (src/reach.almd, src/host.almd,
+# src/serve.almd): what this process has already said once on stderr, how
+# often the test hook has answered for each name, how many requests each
+# `--only` rule has let out and how many calls a service's tools have made,
+# and the service (`[invoke]`, `-p`, `[mcp]`) its server's handler reads.
+kv = ["nautra-asked", "nautra-invoke", "nautra-only-spent", "nautra-told", "nautra-told-listen", "nautra-told-udp"]
 # Porta's native sandbox, built in: what confines a tool or a check that is a
 # native command. Its native code is the kernel-facing half of nautra's
 # sister project. "." is nautra's own native code, the engine.
@@ -37,9 +38,10 @@ allow = ["IO.stderr", "Env.read"]
 env = ["*"]
 
 [dependencies]
-# Almide's wasm host, on wasmtime: a Wasm run that ends (ADR-0006 step 3,
-# src/host.almd).
-wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.2.0" }
+# Almide's wasm host, on wasmtime: a Wasm run that ends, `[invoke]`, and a
+# component served with -p on wasmhost's own server (ADR-0006 steps 3 to 5,
+# src/host.almd, src/serve.almd).
+wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.3.0" }
 # Porta's develop branch, pinned to a commit by almide.lock; a tag once Porta
 # releases with the package.
 porta_sandbox = { git = "https://github.com/almide/porta", branch = "develop", subdir = "sandbox" }
@@ -52,27 +54,26 @@ sigv4 = { git = "https://github.com/O6lvl4/sigv4", tag = "v0.1.0" }
 # version that does (almide/zstd#3) has no tag yet.
 zstd = { git = "https://github.com/almide/zstd", branch = "main" }
 
-# Almide's wasm host runs a guest, and calls the policy src/host.almd hands
-# it for each of the guest's sockets, lookups and requests; what that policy
-# does is reached through wasmhost, so it is granted here as well: the
-# audit, the record and the guest's directories (FS), the requests it sends
-# on (Net.fetch), the test hook and the stderr notices, a native tool
-# (Proc), the time of an audit line, and the counts kept in `kv`.
+# Almide's wasm host runs a guest, and src/host.almd takes each question of
+# the guest's network from it and answers it, so what the answers do (the
+# audit, the record, the test hook, a tool's run) is the program's own. What
+# wasmhost itself reaches: the guest's directories and its kept code (FS),
+# what this program wrote before a guest that shares its stdout (IO.stdout),
+# the guest's run (Wasm), the requests the program forwards, to the
+# addresses it gives (Net.fetch), and the address -p serves a component on
+# (Net.listen).
 [permissions.of.wasmhost]
-allow = ["IO.stdout", "IO.stderr", "Wasm", "FS.read", "FS.write", "Net.fetch", "Env.read", "Proc", "Time", "KV"]
+allow = ["FS.read", "FS.write", "IO.stdout", "Net.fetch", "Net.listen", "Wasm"]
 fs = { read = ["*"], write = ["*"] }
 net = ["*"]
-env = ["*"]
-proc = []
-kv = []
 
 # Almide builds a dependency from outside github.com/almide only when its
 # owner is named here.
 [trust]
 owners = ["github.com/o6lvl4", "github.com/aid-on"]
 
-# The only native code besides wasmhost's is the engine of a run that serves
-# and of a Linux image's run: wasmtime, and the parser it needs
+# The only native code besides wasmhost's is the engine of a Linux image's
+# run and of the tools it calls: wasmtime, and the parser it needs
 # (the wasm binary format, for `inspect`). mimalloc is the allocator of a
 # statically linked build and of no other (native/engine.rs).
 # rustls, tokio-rustls and webpki-roots are the TLS wasmtime-wasi-http already
