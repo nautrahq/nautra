@@ -264,7 +264,7 @@ effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int =
   let v = state.desc(d)
   if v.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, v.ino)
   let n = files.read_some(d, m, buf, int.min(count, 2147479552), at)!
-  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then blocked()
+  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else blocked())
   else {
     if n > 0 then maps.touched(buf, buf + n)
     n
@@ -1010,7 +1010,7 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   else {
     let fd_room = state.free_fd(0)
     let r = if fd_room < 0 then fd_room else socks.accept(v.id)
-    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then blocked()
+    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20)
     else if r < 0 then r
     else {
       let new = files.added({ ...state.no_desc(), kind: state.socket_kind(), id: r, flags: int.bor(2, int.band(flags, 2048)), name: "socket" }, int.band(flags, state.cloexec()) != 0)
@@ -1083,7 +1083,20 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if wide then (if user.at_u16(m, at + 8) != 2 then -99 else socks.membership(id, big_word(m, at + 12), user.word(m, at), joins))
     else socks.membership(id, big_word(m, at), if len >= 12 then user.word(m, at + 8) else 0, joins)
   }
+  else if level == 1 and (name == 20 or name == 21) then {
+    let (s, us) = (user.long(m, at), user.long(m, at + 8))
+    if len < 16 then -22
+    else if not user.fits(m, at, 16) then -14
+    else if us < 0 or us >= 1000000 then -33
+    else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
+  }
   else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
+}
+
+// Waits on a socket for as long as it was told to: -11 once that is over.
+fn socket_waits(id: Int, name: Int) -> Int = {
+  let r = pause(socks.patience(id, name))
+  if r == 0 then -11 else r
 }
 
 // Four bytes as the network has them, the highest first.
@@ -1117,7 +1130,10 @@ fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds:
     else -1000000
   while id > 0 and answer == -1000000 {
     let n = socks.send(id, src, at + done, count - done, dest, key, if done == 0 then fds else [])
-    if n == -11 then answer = if waits then blocked() else if done > 0 then done else -11
+    if n == -11 then {
+      let r = if waits then socket_waits(id, 21) else -11
+      answer = if r == -11 and done > 0 then done else r
+    }
     else if n < 0 then {
       if n == -32 and done == 0 and int.band(flags, 16384) == 0 then state.raise_on(state.tid(), 13, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
       answer = if done > 0 then done else n
@@ -1218,7 +1234,8 @@ effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int
     let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
     if got.count == -11 and waits then {
       if all then state.put_thread({ ...state.me(), done: done })
-      (blocked(), got)
+      let r = socket_waits(id, 20)
+      (if r == -11 and done > 0 then done else r, got)
     }
     else if got.count < 0 and done == 0 then (got.count, got)
     else {
@@ -1251,7 +1268,7 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
           let waits = int.band(state.file(fd).flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
           let g = if id < 0 then socks.nothing_got(id) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
           if g.count > 0 then scattered(m, all, b, g.count)
-          (if g.count == -11 and waits then blocked() else g.count, g)
+          (if g.count == -11 and waits then socket_waits(id, 20) else g.count, g)
         },
       }
       if n >= 0 then {

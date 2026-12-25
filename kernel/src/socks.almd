@@ -33,6 +33,7 @@ fn start() -> Unit = {
   PORTS = map.new()
   DOORS = []
   PORT = 32768
+  CORKS = map.new()
 }
 
 fn nothing() -> Sock = { family: 0, kind: 0, proto: 0, stage: 0, name: bytes.new(), peer: bytes.new(), key: "", other: 0, host: 0, door: 0, buf: bytes.new(), head: 0, ended: false, shut: false, backlog: [], limit: 0, trouble: 0, options: map.new(), packets: [], fds: [], cred: (0, 0, 0), their: (0, 0, 0) }
@@ -718,6 +719,15 @@ fn queued(id: Int) -> Int = {
   else 0
 }
 
+fn as_time(ns: Int) -> List[Int] = [ns / 1000000000, 0, ns % 1000000000 / 1000, 0]
+
+// How long a call on a socket waits to receive (20, SO_RCVTIMEO) or to send
+// (21, SO_SNDTIMEO), below 0 for as long as it takes.
+fn patience(id: Int, name: Int) -> Int = {
+  let ns = map.get(get(id).options, 65536 + name) ?? 0
+  if ns == 0 then -1 else ns
+}
+
 // Why a socket has no such option to set or to read, or 0.
 fn optionless(id: Int, level: Int, name: Int, setting: Bool) -> Int = {
   let s = get(id)
@@ -790,8 +800,8 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
       let (p, u, g) = s.their
       [p, u, g]
     },
-    20 => [0, 0, 0, 0],
-    21 => [0, 0, 0, 0],
+    20 => as_time(kept ?? 0),
+    21 => as_time(kept ?? 0),
     30 => [if s.stage == listening() then 1 else 0],
     38 => [if s.family == 1 then 0 else if s.kind == 1 then 6 else 17],
     39 => [s.family],
@@ -808,4 +818,60 @@ test "an address is shown as the audit record writes it" {
   assert_eq(shown(mapped), "8.8.4.4")
   let six = bytes.from_list([10, 0, 1, 187, 0, 0, 0, 0, 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
   assert_eq(shown(six), "2001:db8:0:0:0:0:0:1")
+}
+
+fn begun() -> Unit = {
+  start()
+  state.start()
+  state.put_proc({ ...state.no_one(), pid: 1 })
+  state.put_thread({ ...state.no_thread(), tid: 1, pid: 1 })
+  state.become(1)
+}
+
+// A listening socket at 127.0.0.1, one connected to it, and the other end.
+fn met() -> (Int, Int, Int) = {
+  let there = made(2, 1, 6)
+  let _ = bind(there, inet(2130706433, 4000), "")
+  let _ = listen(there, 5)
+  let mine = made(2, 1, 6)
+  let _ = connect(mine, inet(2130706433, 4000), "")
+  (there, mine, accept(there))
+}
+
+test "what is sent with more to come arrives with the rest, or when it has waited long enough" {
+  begun()
+  let (_, mine, theirs) = met()
+  assert_eq(corked(mine, bytes.from_string("half "), bytes.new(), ""), 5)
+  assert_eq(queued(theirs), 0)
+  assert(let_out(mine))
+  assert_eq(queued(theirs), 5)
+  assert_eq(corked(mine, bytes.from_string("later"), bytes.new(), ""), 5)
+  assert_eq(earliest(), 200000000)
+  state.timed(0, 200000000)
+  corks_due()
+  assert_eq(queued(theirs), 10)
+  assert_eq(earliest(), 0)
+}
+
+test "a socket taken off its connection may be used again, and its other end is told" {
+  begun()
+  let (there, mine, theirs) = met()
+  assert_eq(connect(theirs, bytes.zeros(16), ""), 0)
+  assert_eq(get(mine).trouble, 104)
+  assert_eq(bind(theirs, inet(2130706433, 4001), ""), 0)
+  assert_eq(listen(theirs, 1), 0)
+  assert_eq(accept(there), -11)
+}
+
+test "an option is refused where its level or its name is not known" {
+  begun()
+  let id = made(2, 1, 6)
+  assert_eq(optionless(id, 1, 10, true), 0)
+  assert_eq(optionless(id, 500, 10, true), -92)
+  assert_eq(optionless(id, 500, 10, false), -95)
+  assert_eq(optionless(id, 6, -1, false), -92)
+  assert_eq(membership(id, 3758096385, 1, true), 0)
+  assert_eq(membership(id, 3758096385, 1, true), -98)
+  assert_eq(membership(id, 3758096385, 0, false), 0)
+  assert_eq(membership(id, 3758096385, 0, false), -99)
 }

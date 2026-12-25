@@ -173,3 +173,26 @@ fn earliest() -> Int =
     let then_at = int.max(state.mono() + t.next - read(t), 1)
     if at == 0 or then_at < at then then_at else at
   })
+
+test "a timer of time spent goes by it, and is told of once however late" {
+  state.start()
+  aside.start()
+  WORK = map.new()
+  state.put_proc({ ...state.no_one(), pid: 1, state: state.running(), spent: 100 })
+  state.put_thread({ ...state.no_thread(), tid: 1, pid: 1 })
+  state.become(1)
+  set_work_timer(1, 50, 20)
+  due()
+  assert_eq(state.us().pending, 0)
+  state.put_proc({ ...state.us(), spent: 195 })
+  due()
+  assert_eq(state.us().pending, state.sig_bit(26))
+  assert_eq(work_timer(1, 1).next, 210)
+  aside.put(aside.limits(), 1, [1, 2])
+  state.put_proc({ ...state.us(), pending: 0, spent: 200, served: 1000000000 })
+  due()
+  assert_eq(state.us().pending, state.sig_bit(24))
+  state.put_proc({ ...state.us(), pending: 0, served: 2000000000 })
+  due()
+  assert_eq(state.us().pending, state.sig_bit(9))
+}

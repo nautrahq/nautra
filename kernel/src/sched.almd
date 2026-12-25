@@ -934,6 +934,10 @@ fn unframed(m: Span, mut regs: Buf) -> Bool = {
 
 fn always_interrupted(nr: Int) -> Bool = list.contains([72, 73, 22, 441, 101, 115, 133, 137, 98, 27, 4, 292, 188, 189, 192, 193], nr)
 
+// The calls that wait on a socket, which are not made again where the socket
+// was told how long to wait.
+fn on_a_socket(nr: Int) -> Bool = list.contains([63, 65, 202, 206, 207, 211, 212, 242, 243, 269], nr)
+
 fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
   let t = state.me()
   var answer = -4
@@ -948,7 +952,7 @@ fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
       cpu.set_x(regs, 0, t.done)
       cpu.set_pc(regs, cpu.pc(regs) + 4)
     }
-    else if restarts and not always_interrupted(t.inside) then ()
+    else if restarts and not always_interrupted(t.inside) and not (t.deadline > 0 and on_a_socket(t.inside)) then ()
     else {
       if (t.inside == 101 or (t.inside == 115 and int.band(cpu.x(regs, 1), 1) == 0)) and t.deadline > 0 then {
         let at = if t.inside == 101 then cpu.x(regs, 1) else cpu.x(regs, 3)
@@ -1456,7 +1460,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if died != 0 then {
         let one = state.pid() == 1
         let was = state.space(held)
-        if end_process(m, if dump.left(m, died) then died + 128 else died)! then {
+        let ends = if dump.left(m, died) then died + 128 else died
+        if end_process(m, ends)! then {
           pages.given_back(m)
           m = bytes.new_buf()
         }
