@@ -2085,7 +2085,8 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   169 => {
     let ns = state.now()
-    if a0 == 0 or user.give(m, a0, user.longs([ns / 1000000000, ns % 1000000000 / 1000])) then 0 else -14
+    let told = a0 == 0 or user.give(m, a0, user.longs([ns / 1000000000, ns % 1000000000 / 1000]))
+    if told and (a1 == 0 or user.give(m, a1, bytes.zeros(8))) then 0 else -14
   },
   172 => state.pid(),
   173 => state.us().ppid,
