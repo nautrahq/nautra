@@ -138,11 +138,35 @@ Kept translations are found by the guest's code alone, not by the kernel that ma
 
 Timers around the calls into translated code and around each system call (measurement builds, not merged) split a warm run of `scripts/rails.py` on pd-arm. Before #209, `mmap` alone took 936 s of 2,548 s, because counting the bytes in use grew with the square of the number of ranges. After #209 the first answer came after 1,527 s, and 1,125 s of it (74%) was inside translated code; the loop in the host that enters it took 50 s, and the rest of the time between system calls, the interpreter included, 189 s. With 107 million entries from the host, entering less often can save at most those 50 s (3%); the code inside units is what is left to make faster.
 
+### Measured on a large C file, on macOS
+
+The work so far was held to Python programs. Most of making a Rails application is `cc1` on C files that take 10 to 40 s each, so one of them (`missing.c` of bigdecimal, preprocessed) became the measure: 6.7 billion guest instructions, 310 million switches from unit to unit, 355 million ways back through a unit's dispatch and 2.2 billion accesses, at 22.5 machine instructions for each of the guest's. 29% of the samples fell on a unit's way in and way out.
+
+Each step on top of the one before, a Mac M4 Pro, whole process, billions:
+
+| Step | instructions | cycles |
+| --- | --- | --- |
+| Before | 156 | 45 to 49 |
+| Carried registers go as f64s, the way out is written where it is taken, a unit that never goes back is no loop | 151 | 44.5 to 45 |
+| Rare branches are said to be rare (`metadata.code.branch_hint`) | 151 | 42.6 to 44 |
+| Flags nothing reads are not made | 145 | 41 to 42 |
+| A guest's call is a Wasm call, its return a Wasm return | 125 | 37 to 41 |
+| A page in reach costs no jump, a branch on a condition is one | 125 | 34 to 36 |
+| A block goes on past a forward branch | 120 | 33 |
+
+Calls as Wasm calls gave nothing when tried alone, above. They do here because the caller goes on in the block after the call, without the cache, the way in and the dispatch, and because the eight registers come back in registers.
+
+What the compiler does with a unit that is one loop: everything that does not change in it is worked out on the way in, for whichever block then runs, constants handed to an exit included. Stopping that everywhere made real loops slower (153 to 157), so only a unit that never goes back is no longer a loop.
+
+Leaving flags out was tried above and gave little. Of 408,785 states of one instruction none can show whether it is right, so `kernel/check/programs.py` makes short programs that `runcheck` runs both ways.
+
+Rails (`scripts/rails.py`), three pairs run at the same time on a busy machine, seconds to the first answer: 761 and 626 with nothing translated before, 741 and 541, 787 and 621 with what was kept.
+
 ## What is kept
 
 - The interpreter stays the reference: every step is held to `kernel/check/translated.sh` (jitcheck, `differ 0`) on the `cpu.py` and `memory.py` lines, and to the CI jobs `kernel` and `kernel-cpu`.
 - The state block stays the guest's state between units and at every exit to the kernel; only what happens inside a unit changes.
-- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-7` since #197), so code of an older layout is never loaded.
+- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-11` since the carried registers went as f64s), so code of an older layout is never loaded.
 
 ## What it costs
 

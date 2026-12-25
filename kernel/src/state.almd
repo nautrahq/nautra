@@ -45,6 +45,8 @@ fn master_kind() -> Int = 18
 fn slave_kind() -> Int = 19
 fn path_kind() -> Int = 20
 fn signal_kind() -> Int = 21
+fn mail_kind() -> Int = 22
+fn process_kind() -> Int = 23
 
 fn nonblock() -> Int = 2048
 fn append() -> Int = 1024
@@ -59,6 +61,21 @@ fn zombie() -> Int = 4
 fn blocked() -> Int = -512
 
 fn errno(e: Int) -> Int = 0 - e
+
+// Waits for what a call waits for, at most ns, or without an end when it is
+// below 0; 0 once the time is up.
+fn pause(ns: Int) -> Int = {
+  let t = me()
+  if ns < 0 then blocked()
+  else {
+    let until = if t.deadline > 0 then t.deadline else mono() + ns
+    if mono() >= until then 0
+    else {
+      put_thread({ ...t, deadline: until })
+      blocked()
+    }
+  }
+}
 
 fn no_one() -> Proc = { pid: 0, ppid: 0, pgid: 0, sid: 0, space: 0, cwd: 1, exe: "", args: bytes.new(), uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, groups: [], caps: 0, umask: 18, handlers: map.new(), pending: 0, low: 0, high: 0, files: 1024, hard: 1048576, state: zombie(), code: 0, told: false, lender: 0, born: 0, spent: 0 }
 

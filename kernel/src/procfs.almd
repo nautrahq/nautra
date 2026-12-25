@@ -1,6 +1,8 @@
 import self.abi
+import self.aside
 import self.nodes
 import self.state
+import self.trace
 import self.user
 import datetime
 import random
@@ -81,6 +83,7 @@ fn own() -> List[Entry] = [
   { id: 18, up: 1, name: "cgroup", kind: 32768 },
   { id: 19, up: 1, name: "loginuid", kind: 32768 },
   { id: 20, up: 1, name: "smaps", kind: 32768 },
+  { id: 21, up: 1, name: "auxv", kind: 32768 },
 ]
 
 fn table(pid: Int) -> List[Entry] = if pid == 0 then common() else own()
@@ -200,11 +203,11 @@ fn status(p: state.Proc) -> String = {
     "R" => "R (running)",
     _ => "S (sleeping)",
   }
-  line("Name", short(p)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${p.pid}") + line("PPid", "${p.ppid}") + line("TracerPid", "0")
+  line("Name", short(p)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${p.pid}") + line("PPid", "${p.ppid}") + line("TracerPid", "${trace.of(p.pid).by}")
     + line("Uid", "${p.uid}\t${p.euid}\t${p.suid}\t${p.euid}") + line("Gid", "${p.gid}\t${p.egid}\t${p.sgid}\t${p.egid}") + line("FDSize", "256") + line("Groups", (p.groups |> list.map(int.to_string) |> list.join(" ")) + " ")
     + line("VmPeak", "${rss + 4096} kB") + line("VmSize", "${rss + 4096} kB") + line("VmLck", "0 kB") + line("VmPin", "0 kB") + line("VmHWM", "${rss} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB")
     + line("Threads", "${int.max(list.len(state.threads_of(p.pid)), 1)}") + line("SigQ", "0/31000") + line("SigPnd", hex(state.thread(p.pid).pending, 16)) + line("ShdPnd", hex(p.pending, 16)) + line("SigBlk", hex(state.thread(p.pid).mask, 16)) + line("SigIgn", hex(ignored, 16)) + line("SigCgt", hex(caught, 16))
-    + line("CapInh", "0000000000000000") + line("CapPrm", caps) + line("CapEff", caps) + line("CapBnd", "00000000a80425fb") + line("CapAmb", "0000000000000000") + line("NoNewPrivs", "0") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
+    + line("CapInh", "0000000000000000") + line("CapPrm", caps) + line("CapEff", caps) + line("CapBnd", "00000000a80425fb") + line("CapAmb", "0000000000000000") + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), p.pid)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
 }
 
 fn stat_line(p: state.Proc) -> String = {
@@ -305,6 +308,7 @@ effect fn text(ino: Int) -> Bytes = {
   let e = entry_of(ino)
   if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
   else if e == 5 then p.args
+  else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))
   else bytes.from_string(match e {
     2 => status(p),
     3 => stat_line(p),

@@ -1,4 +1,5 @@
 import self.abi
+import self.aside
 import self.bits
 import self.nodes
 import self.pages
@@ -116,7 +117,7 @@ fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
     let main = place_elf(m, ino, head, all, base, int.min(room, stack))
     pages.mark(m, stack, restorer(stack) + 2 * INSTRUCTION)
     user.set_u32(m, restorer(stack), MOV_X8_RT_SIGRETURN)
-    user.set_u32(m, restorer(stack) + 4, SVC_0)
+    user.set_u32(m, restorer(stack) + INSTRUCTION, SVC_0)
     if main.bad != "" then failed(main.bad)
     else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "" }
     else {
@@ -163,6 +164,7 @@ fn prepare_stack(mut m: Buf, img: Image, args: List[Bytes], envs: List[Bytes], e
     abi.AT_PLATFORM, platform, abi.AT_HWCAP, HWCAP, abi.AT_CLKTCK, CLOCK_TICKS, abi.AT_SECURE, secure,
     abi.AT_RANDOM, at, abi.AT_EXECFN, execfn, abi.AT_MINSIGSTKSZ, SIGNAL_FRAME, abi.AT_NULL, 0,
   ]
+  aside.put(aside.started_with(), p.pid, aux)
   let values = [list.len(args)] + arg_at + [0] + env_at + [0] + aux
   let sp = int.band(at - list.len(values) * 8, int.bnot(15))
   for (k, w) in list.enumerate(values) {

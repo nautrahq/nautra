@@ -47,9 +47,32 @@ Releases before this file was started are described on the
   file, a socket or another pipe (`splice`, `tee`, `vmsplice`), and make timers
   that tell it by a signal (`timer_create` and its calls). Before, these said
   they were not implemented.
+- `strace` and `gdb` work in a Linux guest (`ptrace`): following children and
+  threads, attaching to what runs, breakpoints, steps, watched variables and
+  where a program crashed. `/proc/PID/auxv` is there, which `gdb` needs to find
+  a program in memory.
+- Every system call arm64 Linux had up to number 456 is answered to a Linux
+  guest. New ones that do their work: System V shared memory, semaphores and
+  message queues; POSIX message queues; processes as descriptors (`pidfd_open`,
+  `pidfd_send_signal`, `waitid` on one); filters on a program's own calls
+  (`seccomp`); extended attributes; `chroot`; `openat2` with its limits on
+  where a path may lead; `io_submit` and its kin; `rseq`; locks with owners and
+  locks whose owner died (`FUTEX_LOCK_PI`, `set_robust_list`); waits at several
+  words (`futex_waitv`); scheduling policies, nice values and resource limits,
+  which are now kept and told back. What Docker's default settings refuse a
+  container (mounting, `bpf`, `io_uring`, `userfaultfd`, setting the clock) is
+  refused with the same error, and Landlock says it is switched off. `kernel/check/posix.py` compares
+  what the calls do with Linux in CI.
 
 ### Changed
 
+- Linux programs run faster: making and serving a Rails application takes
+  about a fifth less time, and compiling one large C file with GCC a quarter
+  less. A guest's function call is now a call in the translated code too, and
+  its return a return
+  ([ADR-0015](docs/adr/0015-translated-code-enters-rarely.md)). Translations
+  kept by an earlier version are not used, so the first run of an image after
+  the upgrade translates it again.
 - A Linux guest's memory is a table of 64 KiB pages for each process, as
   Linux keeps it ([ADR-0013](docs/adr/0013-nautra-is-the-kernel.md) §3): a
   program may map anywhere below 2^47, a page holds memory only once it is
@@ -78,20 +101,19 @@ Releases before this file was started are described on the
 
 ### Fixed
 
-- A program built on Bun, Claude Code among them, starts and answers on a
-  Linux guest given enough memory (`-m`). What kept it from it were these,
-  now answered as Linux answers them:
-  - `madvise`, `msync` and `mincore` on memory that is not mapped say
-    `ENOMEM`; before, they said it was done.
-  - Nothing is mapped below 64 KiB: a mapping placed there (`MAP_FIXED`) is
-    refused with `EPERM`, and `/proc/sys/vm/mmap_min_addr` says so. The
-    kernel's own code that a signal handler returns by was there, and is now
-    above the stack.
-  - The standard streams of a run are pipes, as they are under Docker without
-    `-t`, and without `-i` the input is `/dev/null`; before, they were
-    character devices that no program knows. Input that arrives is told to a
-    program that waits for a change with `EPOLLET`, once for each arrival.
-    `epoll_ctl` refuses `/dev/null`, `/dev/zero` and `/dev/full` with `EPERM`.
+- The standard streams of a Linux run are pipes, as they are under Docker
+  without `-t`, and without `-i` the input is `/dev/null`; before, they were
+  character devices that no program knows. Input that arrives is told to a
+  program that waits for a change with `EPOLLET`, once for each arrival.
+  `epoll_ctl` refuses `/dev/null`, `/dev/zero` and `/dev/full` with `EPERM`,
+  and `/proc/sys/vm/mmap_min_addr` says 65536.
+- Claude Code, a program compiled with Bun, starts in a Linux
+  guest. It asks that nothing be mapped at the lowest addresses, and nautra
+  kept two instructions of its own there and said yes to `madvise` and `msync`
+  where nothing is.
+- What a Linux guest wrote through one of two shared mappings of the same file
+  in a process could be lost. Python's `multiprocessing.shared_memory` met it: a
+  child that opened by name what its parent had made wrote to it in vain.
 - `FMOV` of a constant to lanes of 16 bits put the constant of 32 bits there,
   and `SQDMULL`, `SQDMLAL` and `SQDMLSL` of two lanes of -32768 gave a result
   one too large.

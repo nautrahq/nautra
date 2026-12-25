@@ -9,7 +9,6 @@ let EPERM = -1
 let EBADF = -9
 let ENOMEM = -12
 let EACCES = -13
-let EFAULT = -14
 let EEXIST = -17
 let ENODEV = -19
 let EINVAL = -22
@@ -87,7 +86,7 @@ fn has(flags: Int, flag: Int) -> Bool = int.band(flags, flag) != 0
 fn aligned(at: Int) -> Bool = int.band(at, PAGE_SIZE - 1) == 0
 
 test "the numbers are the ones of Linux's headers" {
-  assert_eq([EPERM, EBADF, ENOMEM, EACCES, EFAULT, EEXIST, ENODEV, EINVAL], [-1, -9, -12, -13, -14, -17, -19, -22])
+  assert_eq([EPERM, EBADF, ENOMEM, EACCES, EEXIST, ENODEV, EINVAL], [-1, -9, -12, -13, -17, -19, -22])
   assert_eq(MAP_FIXED_NOREPLACE, int.bshl(1, 20))
   assert_eq(TASK_SIZE, int.bshl(1, 47))
   assert(aligned(0) and aligned(8192) and not aligned(4097))

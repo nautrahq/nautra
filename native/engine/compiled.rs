@@ -84,7 +84,7 @@ fn thinned(module: Module) -> Small {
 impl Code for Small {
     const KIND: &'static str = "module";
     fn compile(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<Self> {
-        Module::from_binary(engine, bytes).map(thinned)
+        Module::from_binary(engine, &super::translated::hinted(bytes)).map(thinned)
     }
     fn serialize(&self) -> wasmtime::Result<Vec<u8>> {
         self.0.serialize()
@@ -101,7 +101,7 @@ impl Code for Sealed {
     const KIND: &'static str = "sealed";
     const SEALED: bool = true;
     fn compile(engine: &Engine, bytes: &[u8]) -> wasmtime::Result<Self> {
-        Module::from_binary(engine, bytes).map(|module| Sealed(thinned(module).0))
+        Module::from_binary(engine, &super::translated::hinted(bytes)).map(|module| Sealed(thinned(module).0))
     }
     fn serialize(&self) -> wasmtime::Result<Vec<u8>> {
         self.0.serialize()

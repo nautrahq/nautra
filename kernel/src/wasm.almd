@@ -99,7 +99,7 @@ fn access_in(mut out: Buf, code: Int, align: Int, memory: Int, offset: Int) -> U
 fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
-  section(out, 1, bytes.from_list([4, 96, 14, 127, 126, 127, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 126, 1, 126, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
+  section(out, 1, bytes.from_list([4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
   var imports = bytes.new_buf()
   uleb(imports, if wide then 5 else 4)
   name(imports, "env")

@@ -98,6 +98,9 @@ webpki-roots = "1"
 # the binary and for kept code (native/engine.rs, native/engine/compiled.rs).
 # rustls carries it already.
 ring = "0.17"
+# The operators of a translated unit, to say which of its branches are rare
+# (native/engine/hints.rs). wasmtime carries it already.
+wasmparser = "0.263"
 # The certificates a Linux guest is answered with, made for one run
 # (native/engine/gate.rs).
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

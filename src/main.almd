@@ -104,7 +104,7 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
   let ahead_request = value.merge(request, value.object([("compiled", value.string(making)), ("bundle_in_place", value.bool(true))]))
   let _ = engine.run(ahead_request)
   let _ = engine.run(ahead_request)
-  let _ = engine.nt_bundle("${path.join(making, "translated-9")}\n0\n0")
+  let _ = engine.nt_bundle("${path.join(making, "translated-11")}\n0\n0")
   fs.rename(making, dir)!
   0
 }

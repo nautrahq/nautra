@@ -333,36 +333,6 @@ def memory_given_back_and_moved():
 
 
 @check
-def asked_about_memory_that_is_not_there():
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.mmap.restype = ctypes.c_void_p
-    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    libc.madvise.argtypes = libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
-    page, private = 65536, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-
-    def asked(at, size):
-        told = []
-        for call, last in ((libc.madvise, 0), (libc.msync, 1), (libc.mincore, ctypes.create_string_buffer(64))):
-            ctypes.set_errno(0)
-            told.append((call(at, size, last), errno.errorcode.get(ctypes.get_errno())))
-        return told
-
-    held = libc.mmap(None, 3 * page, 3, private, -1, 0)
-    ctypes.memset(held, 1, 3 * page)
-    seen = [asked(0, 4096), asked(held, 3 * page), asked(held + 1, 4096)]
-    libc.munmap(held + page, page)
-    seen += [asked(held, page), asked(held + page, page), asked(held, 3 * page), asked(held + 2 * page, page)]
-    for low in (4096, 8192, 61440):
-        seen.append(asked(low, 4096))
-    ctypes.set_errno(0)
-    seen.append((libc.mmap(8192, 4096, 3, private | 16, -1, 0) == 2**64 - 1, errno.errorcode.get(ctypes.get_errno())))
-    kept = libc.mmap(None, page, 0, private, -1, 0)
-    return seen + [asked(kept, page), libc.madvise(held, page, 4), ctypes.string_at(held, 2)]
-
-
-@check
 def standard_streams_of_a_run_given_no_input():
     told = [(oct(stat.S_IFMT(os.fstat(fd).st_mode)), os.isatty(fd)) for fd in (0, 1, 2)]
     found = [told, os.fstat(0).st_rdev, os.readlink("/proc/self/fd/0"), os.read(0, 10), os.lseek(0, 0, 1)]
@@ -922,6 +892,570 @@ def a_child_is_its_parents():
         os._exit(3)
     _, status = os.waitpid(pid, 0)
     return os.waitstatus_to_exitcode(status), os.read(r, 9), named(lambda: os.waitpid(-1, 0))
+
+
+def apart(work):
+    """What work gives in a process of its own, or how that process ended."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            said = repr(work())
+        except BaseException as error:
+            said = f"! {type(error).__name__}: {error}"
+        os.write(w, said.encode())
+        os._exit(0)
+    os.close(w)
+    said = b""
+    while chunk := os.read(r, 65536):
+        said += chunk
+    os.close(r)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    return said.decode() if code == 0 else (code, said.decode())
+
+
+def slept(work, seconds):
+    start = time.monotonic()
+    said = work()
+    return said, near(time.monotonic() - start, seconds)
+
+
+@check
+def memory_by_number():
+    get, attach, control, detach = (194, 29), (196, 30), (195, 31), (197, 67)
+    key = 0x4E000000 + os.getpid()
+    one = raw(*get, key, 10000, 0o1600)
+    wrong = [raw(*get, key, 10000, 0o3600), raw(*get, key, 20000, 0), raw(*get, key + 1, 1, 0), raw(*get, 0, 0, 0o600), raw(*attach, one, 4097, 0), raw(*attach, 1 << 30, 0, 0), raw(*detach, 4096)]
+    same = raw(*get, key, 100, 0) == one
+    at = raw(*attach, one, 0, 0)
+    ctypes.memmove(at, b"from the parent", 15)
+
+    def attached():
+        about = ctypes.create_string_buffer(112)
+        raw(*control, one, 2, about)
+        return struct.unpack_from("<Q", about, 48)[0], struct.unpack_from("<Q", about, 88)[0], struct.unpack_from("<I", about, 20)[0]
+
+    def child():
+        had = ctypes.string_at(at, 15)
+        again = raw(*attach, one, 0, 0)
+        ctypes.memmove(again + 9000, b"from the child", 14)
+        return had, attached(), raw(*detach, again), attached()
+
+    told = apart(child)
+    back = ctypes.string_at(at + 9000, 14)
+    marked = raw(*control, one, 0, 0), attached(), raw(*get, key, 100, 0)
+    return wrong, same, told, back, marked, raw(*detach, at), raw(*control, one, 2, ctypes.create_string_buffer(112))
+
+
+@check
+def a_file_mapped_twice():
+    fd = os.open("f", os.O_RDWR | os.O_CREAT)
+    os.ftruncate(fd, 70000)
+    here = mmap.mmap(fd, 70000)
+    here[:4] = b"here"
+
+    def child():
+        there = mmap.mmap(fd, 70000)
+        had = there[:4]
+        there[4:9] = b"there"
+        there[69990:69995] = b"there"
+        here[9:13] = b"here"
+        os.write(1, b"")
+        there.close()
+        return had, here[:13]
+
+    return apart(child), here[:13], here[69990:69995], pathlib.Path("f").read_bytes()[:13]
+
+
+@check
+def semaphores():
+    get, operate, control, timed = (190, 64), (193, 65), (191, 66), (192, 220)
+    ops = lambda *all: ctypes.create_string_buffer(b"".join(struct.pack("<Hhh", *x) for x in all), 6 * len(all))
+    do = lambda *all: raw(*operate, one, ops(*all), len(all))
+    value = lambda n: raw(*control, one, n, 12)
+    one = raw(*get, 0, 3, 0o600)
+    first = raw(*control, one, 1, 16, 2), value(1), do((1, -1, 0), (0, 5, 0)), value(0), value(1), raw(*control, one, 0, 11) == os.getpid()
+    whole = do((0, 1, 0), (1, -9, 2048)), value(0)
+    wrong = [do((3, 1, 0)), do((0, 32767, 0)), raw(*control, one, 0, 16, 40000), raw(*control, one, 7, 12), raw(*get, 0, 0, 0o600), raw(*operate, one, ops((0, 0, 0)), 0), raw(*operate, 1 << 30, ops((0, 1, 0)), 1)]
+    late = slept(lambda: raw(*timed, one, ops((2, -1, 0)), 1, ctypes.create_string_buffer(struct.pack("<QQ", 0, 200000000))), 0.2)
+
+    def waits():
+        return do((2, -2, 0)), value(2)
+
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.write(w, repr(waits()).encode())
+        os._exit(0)
+    while raw(*control, one, 2, 14) != 1:
+        time.sleep(0.01)
+    woken = do((2, 3, 0)), os.read(r, 99), os.waitpid(pid, 0)[1]
+    undone = apart(lambda: (do((0, -4, 4096)), value(0))), value(0)
+    pid = os.fork()
+    if pid == 0:
+        os.write(w, repr(do((2, -9, 0))).encode())
+        os._exit(0)
+    while raw(*control, one, 2, 14) != 1:
+        time.sleep(0.01)
+    removed = raw(*control, one, 0, 0), os.read(r, 99), os.waitpid(pid, 0)[1], raw(*control, one, 0, 12)
+    return first, whole, wrong, late, woken, undone, removed
+
+
+@check
+def messages():
+    get, send, receive, control = (186, 68), (189, 69), (188, 70), (187, 71)
+    one = raw(*get, 0, 0o600)
+    put = lambda kind, text, flags=2048: raw(*send, one, ctypes.create_string_buffer(struct.pack("<q", kind) + text), len(text), flags)
+
+    def take(kind, size=100, flags=2048):
+        into = ctypes.create_string_buffer(8 + size)
+        n = raw(*receive, one, into, size, kind, flags)
+        return n if isinstance(n, str) else (struct.unpack_from("<q", into)[0], into.raw[8:8 + n])
+
+    sent = [put(3, b"three"), put(1, b"one"), put(2, b"two"), put(2, b"again"), put(5, b""), put(0, b"x"), put(1, bytes(8193))]
+    taken = [take(2), take(-2), take(-2), take(3, flags=2048 + 8192), take(9), take(0, 2), take(0, 2, 2048 + 4096), take(0)]
+    full = [put(1, bytes(8000)), put(1, bytes(8000)), put(1, bytes(8000)), put(1, bytes(384)), put(1, b"x")]
+    for _ in range(3):
+        take(0, flags=2048 + 4096)
+    r, w = os.pipe()
+
+    def wait():
+        os.write(w, repr(take(7, flags=0)).encode())
+        os._exit(0)
+
+    pid = os.fork()
+    if pid == 0:
+        wait()
+    time.sleep(0.1)
+    woken = put(7, b"at last"), os.read(r, 99), os.waitpid(pid, 0)[1]
+    pid = os.fork()
+    if pid == 0:
+        wait()
+    time.sleep(0.1)
+    return sent, taken, full, woken, raw(*control, one, 0, 0), os.read(r, 99), os.waitpid(pid, 0)[1], put(1, b"x")
+
+
+@check
+def named_queues():
+    make, unlink, send, receive, tell, about = (180, 240), (181, 241), (182, 242), (183, 243), (184, 244), (185, 245)
+    name = ctypes.create_string_buffer(b"nautra-%d" % os.getpid())
+    size = ctypes.create_string_buffer(struct.pack("<8q", 0, 3, 16, 0, 0, 0, 0, 0))
+    absent = raw(*make, name, os.O_RDWR, 0, 0)
+    q = raw(*make, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, size)
+    put = lambda text, order, until=0: raw(*send, q, text, len(text), order, until)
+
+    def take(until=0, room=16):
+        into, order = ctypes.create_string_buffer(room), ctypes.create_string_buffer(4)
+        n = raw(*receive, q, into, room, order, until)
+        return n if isinstance(n, str) else (into.raw[:n], struct.unpack("<I", order)[0])
+
+    def shown(new=0):
+        now = ctypes.create_string_buffer(64)
+        return raw(*about, q, new, now), struct.unpack_from("<4q", now)
+
+    ready = lambda: select.select([q], [q], [], 0) and [len(x) for x in select.select([q], [q], [], 0)[:2]]
+    wrong = [absent, raw(*make, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, size), raw(*make, b"a/b", os.O_RDWR | os.O_CREAT, 0o600, 0), put(bytes(17), 0), take(room=15), put(b"x", 32768)]
+    order = [ready(), put(b"low", 1), put(b"high", 9), put(b"low too", 1), ready(), shown(), take(), take(), take(), ready()]
+    soon = lambda: ctypes.create_string_buffer(struct.pack("<QQ", int(time.time()), 0))
+    late = take(soon())
+    quiet = shown(ctypes.create_string_buffer(struct.pack("<8q", 2048, *[0] * 7))), take()
+    told = []
+    signal.signal(signal.SIGUSR1, lambda *_: told.append("told"))
+    asks = ctypes.create_string_buffer(struct.pack("<qii", 5, signal.SIGUSR1, 0), 64)
+    notes = raw(*tell, q, asks), raw(*tell, q, asks), put(b"x", 0), put(b"y", 0), told, raw(*tell, q, asks), raw(*tell, q, 0)
+    return wrong, order, late, quiet, notes, raw(*unlink, name), raw(*unlink, name), take()
+
+
+@check
+def processes_as_descriptors():
+    wrong = [raw(434, 434, 0, 0), raw(434, 434, 4000000, 0), raw(434, 434, os.getpid(), 1), raw(424, 424, 0, 0, 0, 0)]
+    child = os.fork()
+    if child == 0:
+        time.sleep(60)
+        os._exit(1)
+    fd = os.pidfd_open(child)
+    waits = select.poll()
+    waits.register(fd, select.POLLIN)
+    many = select.epoll()
+    many.register(fd, select.EPOLLIN)
+    before = waits.poll(0), many.poll(0), os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG), fcntl.fcntl(fd, fcntl.F_GETFD)
+    signal.pidfd_send_signal(fd, 0)
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    after = [e for _, e in waits.poll(5000)], [e for _, e in many.poll(5)]
+    ended = os.waitid(os.P_PIDFD, fd, os.WEXITED)
+    gone = named(lambda: signal.pidfd_send_signal(fd, 0)), named(lambda: os.waitid(os.P_PIDFD, fd, os.WEXITED))
+    return wrong, before, after, (ended.si_pid == child, ended.si_status, ended.si_code), gone, len(waits.poll(0))
+
+
+@check
+def names_beside_a_file():
+    pathlib.Path("f").write_bytes(b"x")
+    os.mkdir("d")
+    os.symlink("f", "l")
+    os.setxattr("f", "user.one", b"1")
+    os.setxattr("l", "user.two", b"second")
+    fd = os.open("f", os.O_RDWR)
+    os.setxattr(fd, "user.one", b"first", os.XATTR_REPLACE)
+    os.setxattr("d", "user.d", b"")
+    had = sorted(os.listxattr("f")), os.getxattr(fd, "user.one"), os.getxattr("f", "user.two"), os.listxattr("d"), os.getxattr("d", "user.d"), os.listxattr("l", follow_symlinks=False)
+    wrong = [named(w) for w in (
+        lambda: os.setxattr("f", "user.one", b"", os.XATTR_CREATE), lambda: os.setxattr("f", "user.new", b"", os.XATTR_REPLACE), lambda: os.getxattr("f", "user.none"),
+        lambda: os.setxattr("f", "strange", b""), lambda: os.setxattr("l", "user.l", b"", follow_symlinks=False), lambda: os.getxattr("none", "user.a"), lambda: os.setxattr("f", "trusted.a", b""),
+        lambda: os.getxattr("f", "trusted.a"), lambda: os.setxattr("f", "user.", b""), lambda: os.removexattr("f", "user.none"))]
+    os.removexattr("f", "user.one")
+    small = raw(8, 191, b"f", b"user.two", ctypes.create_string_buffer(3), 3), raw(8, 191, b"f", b"user.two", 0, 0)
+    os.rename("f", "g")
+    return had, wrong, small, os.listxattr("g")
+
+
+@check
+def asking_to_be_scheduled():
+    choose, chosen, ask, asked, top = (119, 144), (120, 145), (274, 314), (275, 315), (125, 146)
+    param = lambda n: ctypes.create_string_buffer(struct.pack("<i", n))
+
+    def about(who=0):
+        got = ctypes.create_string_buffer(56)
+        return raw(*asked, who, got, 56, 0), struct.unpack_from("<IIQiI", got)[1:]
+
+    def work():
+        before = os.getpriority(os.PRIO_PROCESS, 0), raw(*chosen, 0), about(), raw(31, 252, 1, 0)
+        os.nice(5)
+        after = raw(*choose, 0, 3, param(0)), raw(*chosen, 0), about(), raw(30, 251, 1, 0, (2 << 13) + 6), raw(31, 252, 1, 0), raw(30, 251, 1, 0, 1 << 13)
+        nicer = ctypes.create_string_buffer(struct.pack("<IIQiIQQQ", 48, 0, 0, 9, 0, 0, 0, 0))
+        wrong = [named(lambda: os.setpriority(os.PRIO_PROCESS, 0, 1)), raw(*choose, 0, 1, param(5)), raw(*choose, 0, 1, param(0)), raw(*choose, 0, 0, param(3)), named(lambda: os.getpriority(9, 0)), raw(*chosen, 4000000), raw(*top, 77), raw(*top, 1)]
+        return before, after, wrong, raw(*ask, 0, nicer, 0), apart(about)
+
+    return apart(work)
+
+
+@check
+def limits_are_kept():
+    def attempt(work):
+        try:
+            return work()
+        except (OSError, ValueError) as error:
+            return type(error).__name__
+
+    def work():
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 4096))
+        resource.setrlimit(resource.RLIMIT_CPU, (100, 200))
+        child = apart(lambda: (resource.getrlimit(resource.RLIMIT_CORE), resource.getrlimit(resource.RLIMIT_CPU)))
+        return child, attempt(lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 8192))), attempt(lambda: resource.setrlimit(resource.RLIMIT_CPU, (300, 200))), resource.getrlimit(resource.RLIMIT_CPU), sh("ulimit -H -c")[1]
+
+    return apart(work)
+
+
+@check
+def filters_on_its_own_calls():
+    import platform
+    uid = 174 if platform.machine() == "aarch64" else 102
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+
+    def filtered(answer, number=uid, bare=False):
+        steps = [(0x20, 0, 0, 0), (0x15, 0, 1, number), (6, 0, 0, answer), (6, 0, 0, 0x7FFF0000)]
+        code = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *s) for s in steps))
+        if not bare:
+            prctl(38, 1, 0, 0, 0)
+        return raw(277, 317, 1, 0, ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", len(steps), ctypes.addressof(code))))
+
+    def refusing():
+        said = filtered(0x50000 + errno.ENOTTY), raw(uid, uid), raw(173, 110) > 0, prctl(39, 0, 0, 0, 0)
+        return said, apart(lambda: raw(uid, uid)), filtered(0x50000 + errno.EXDEV), raw(uid, uid), sh("id -u >/dev/null && echo passed")[0] != 99
+
+    def trapped():
+        came = []
+        signal.signal(signal.SIGSYS, lambda n, _: came.append(n))
+        filtered(0x30000)
+        raw(uid, uid)
+        return came
+
+    unsound = ctypes.create_string_buffer(struct.pack("<HBBI", 0x20, 0, 0, 0))
+    known = [raw(277, 317, 2, 0, ctypes.create_string_buffer(struct.pack("<I", v))) for v in (0x50000, 0x80000000, 5)]
+    return apart(refusing), apart(trapped), apart(lambda: (filtered(0x80000000), raw(uid, uid))), known, raw(277, 317, 9, 0, 0), raw(277, 317, 1, 0, ctypes.create_string_buffer(struct.pack("<HxxxxxxQ", 0, ctypes.addressof(unsound))))
+
+
+@check
+def reads_and_writes_submitted():
+    setup, destroy, submit, events, cancel = (0, 206), (1, 207), (2, 209), (4, 208), (3, 210)
+    held = ctypes.create_string_buffer(8)
+    made = raw(*setup, 8, held)
+    ctx = struct.unpack("<Q", held)[0]
+    fd = os.open("f", os.O_RDWR | os.O_CREAT)
+    told = os.eventfd(0, os.EFD_NONBLOCK)
+    text, into = ctypes.create_string_buffer(b"written this way"), ctypes.create_string_buffer(16)
+    r, w = os.pipe()
+
+    def block(data, op, on, buf, n, off, tell=None):
+        return ctypes.create_string_buffer(struct.pack("<QIIHhIQQqQII", data, 0, 0, op, 0, on, buf, n, off, 0, 0 if tell is None else 1, tell or 0))
+
+    all = [block(7, 1, fd, ctypes.addressof(text), 16, 4, told), block(8, 0, fd, ctypes.addressof(into), 16, 4, told), block(9, 5, r, 1, 0, 0), block(1, 77, fd, 0, 0, 0)]
+    wants = ctypes.create_string_buffer(b"".join(struct.pack("<Q", ctypes.addressof(b)) for b in all))
+    sent = raw(*submit, ctx, 4, wants)
+    out = ctypes.create_string_buffer(32 * 8)
+    got = raw(*events, ctx, 2, 8, out, 0)
+    first = [(struct.unpack_from("<Q", out, 32 * k)[0], struct.unpack_from("<q", out, 32 * k + 16)[0]) for k in range(got)]
+    late = slept(lambda: raw(*events, ctx, 1, 8, out, ctypes.create_string_buffer(struct.pack("<QQ", 0, 100000000))), 0.1)
+    os.write(w, b"x")
+    then = raw(*events, ctx, 1, 8, out, 0), out.raw[0], out.raw[16] & 1
+    return made, sent, sorted(first), into.raw, os.eventfd_read(told), late, then, pathlib.Path("f").stat().st_size, raw(*submit, ctx, 1, ctypes.create_string_buffer(struct.pack("<Q", ctypes.addressof(all[3])))), raw(*destroy, ctx), raw(*destroy, ctx), raw(*setup, 0, ctypes.create_string_buffer(8))
+
+
+@check
+def opened_no_further_than_asked():
+    os.makedirs("top/in")
+    pathlib.Path("top/in/f").write_text("inside")
+    pathlib.Path("out").write_text("outside")
+    for link, to in (("in/up", "../../out"), ("in/near", "f"), ("root", "/in/f"), ("self", "self")):
+        os.symlink(to, f"top/{link}")
+    top = os.open("top", os.O_PATH)
+
+    def tried(path, resolve, flags=os.O_RDONLY, mode=0, on=top):
+        fd = raw(437, 437, on, path.encode(), ctypes.create_string_buffer(struct.pack("<QQQ", flags, mode, resolve)), 24)
+        if isinstance(fd, str):
+            return fd
+        said = os.read(fd, 20) if flags == os.O_RDONLY else "open"
+        os.close(fd)
+        return said
+
+    walks = [(path, [tried(path, how) for how in (0, 4, 8, 16)]) for path in ("in/f", "in/near", "in/up", "../out", "in/../in/f", "root", "self", "none")]
+    made = tried("in/new", 8, os.O_CREAT | os.O_WRONLY, 0o640), oct(os.stat("top/in/new").st_mode)
+    wrong = [tried("in/f", 64), tried("in/f", 24), tried("in/f", 0, os.O_RDONLY, 0o600), tried("in/f", 0, 1 << 40), raw(437, 437, top, b"in/f", ctypes.create_string_buffer(struct.pack("<QQ", 0, 0)), 16), raw(437, 437, top, b"in/f", ctypes.create_string_buffer(struct.pack("<QQQQ", 0, 0, 0, 1)), 32), raw(437, 437, top, b"in/f", ctypes.create_string_buffer(struct.pack("<QQQQ", 0, 0, 0, 0)), 32) > 2, tried("/proc/self/exe", 2, on=-100), tried("/proc/version", 1, on=-100)]
+    return walks, made, wrong
+
+
+@check
+def another_root():
+    raw(172, 39)
+    os.makedirs("new/in")
+    pathlib.Path("new/in/f").write_text("in the new root")
+    os.symlink("/in/f", "new/link")
+
+    def work():
+        os.chroot("new")
+        outside = ctypes.create_string_buffer(4096)
+        raw(17, 79, outside, 4096)
+        os.chdir("/in")
+        return outside.value[:13], os.getcwd(), pathlib.Path("/link").read_text(), sorted(os.listdir("/../..")), os.path.exists("/usr"), named(lambda: os.chroot("/in/f")), apart(lambda: sorted(os.listdir("/")))
+
+    def another():
+        os.setuid(1000)
+        return named(lambda: os.chroot("/"))
+
+    return apart(work), apart(another), os.path.exists("/usr")
+
+
+@check
+def locks_of_the_dead_and_locks_with_owners():
+    futex = 98, 202
+    room = mmap.mmap(-1, 65536)
+    at = ctypes.addressof(ctypes.c_char.from_buffer(room))
+    word = lambda k: struct.unpack_from("<I", room, k)[0]
+
+    def dies():
+        struct.pack_into("<QqQ", room, 0, at + 64, 16, 0)
+        struct.pack_into("<Q", room, 64, at + 128)
+        struct.pack_into("<Q", room, 128, at)
+        struct.pack_into("<I", room, 80, os.getpid() | 1 << 31)
+        struct.pack_into("<I", room, 144, 12345)
+        return raw(99, 273, at, 24), raw(99, 273, at, 25)
+
+    ready, tell = os.pipe()
+    waiter = os.fork()
+    if waiter == 0:
+        os.read(ready, 1)
+        said = raw(*futex, at + 80, 0, word(80), 0, 0, 0) if word(80) >> 31 and not word(80) >> 30 & 1 else 0
+        os._exit(7 if said in (0, "EAGAIN") else 8)
+    dead = apart(dies)
+    os.write(tell, b"x")
+    robust = dead, hex(word(80)), word(144), os.waitpid(waiter, 0)[1]
+    lock, unlock, tries = 6, 7, 8
+    mine = raw(*futex, at + 200, lock, 0, 0), word(200) == threading.get_native_id(), raw(*futex, at + 200, lock, 0, 0), apart(lambda: raw(*futex, at + 200, tries, 0, 0)), apart(lambda: raw(*futex, at + 200, unlock, 0, 0))
+    child = os.fork()
+    if child == 0:
+        got = raw(*futex, at + 200, lock, 0, 0)
+        os._exit(20 + (got == 0 and word(200) & 0x3FFFFFFF == os.getpid()) + 2 * (raw(*futex, at + 200, unlock, 0, 0) == 0))
+    while not word(200) >> 31:
+        time.sleep(0.01)
+    return robust, mine, raw(*futex, at + 200, unlock, 0, 0), os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), word(200)
+
+
+@check
+def waits_at_several_words():
+    words = (ctypes.c_uint32 * 4)(5, 6, 7, 8)
+    at = ctypes.addressof(words)
+    row = lambda *all: ctypes.create_string_buffer(b"".join(struct.pack("<QQII", v, at + 4 * k, 2 | 128, 0) for k, v in all))
+    soon = ctypes.create_string_buffer(struct.pack("<QQ", int(time.monotonic()), 0))
+    wrong = [raw(449, 449, row((0, 5), (1, 0)), 2, 0, 0, 0), raw(449, 449, row((0, 5)), 0, 0, 0, 0), raw(449, 449, row((0, 5)), 1, 1, 0, 0), raw(449, 449, row((0, 5)), 1, 0, soon, 1)]
+    said = []
+    waits = threading.Thread(target=lambda: said.append(raw(449, 449, row((0, 5), (1, 6), (2, 7)), 3, 0, 0, 0)))
+    waits.start()
+    time.sleep(0.1)
+    woke = [raw(98, 202, at + 12, 1 | 128, 9, 0, 0, 0), raw(98, 202, at + 8, 1 | 128, 9, 0, 0, 0)]
+    waits.join(10)
+    return wrong, woke, said
+
+
+@check
+def the_newer_of_the_old():
+    pathlib.Path("f").write_bytes(b"x" * 9000)
+    os.symlink("f", "l")
+    fd = os.open("f", os.O_RDWR)
+    modes = raw(452, 452, -100, b"f", 0o640, 0), oct(os.stat("f").st_mode), raw(452, 452, -100, b"l", 0o600, 256), raw(452, 452, fd, b"", 0o600, 4096), oct(os.stat("f").st_mode), raw(452, 452, -100, b"f", 0, 1)
+    pages = ctypes.create_string_buffer(40)
+    held = raw(451, 451, fd, ctypes.create_string_buffer(struct.pack("<QQ", 0, 0)), pages, 0), raw(451, 451, fd, ctypes.create_string_buffer(16), pages, 1), raw(451, 451, 999, 0, 0, 0)
+    barrier = raw(283, 324, 0, 0, 0) > 0, raw(283, 324, 8, 0, 0), raw(283, 324, 16, 0, 0), raw(283, 324, 8, 0, 0), raw(283, 324, 1 << 20, 0, 0)
+    clock = ctypes.create_string_buffer(208)
+    asks = isinstance(raw(171, 159, clock), int), raw(171, 159, ctypes.create_string_buffer(struct.pack("<I", 1), 208))
+    room = mmap.mmap(fd, 8192)
+    at = ctypes.addressof(ctypes.c_char.from_buffer(room))
+    locks = raw(284, 325, at, 4096, 1), raw(284, 325, at, 4096, 2), raw(228, 149, 1 << 40, 4096), raw(227, 26, at, 4096, 5), raw(233, 28, at, 4096, 77)
+    keys = raw(288, 329, at, 4096, 3, -1), raw(290, 331, 9)
+    return modes, held, barrier, asks, locks, keys
+
+
+def ptrace(op, pid, at=0, data=0):
+    return raw(117, 101, op, pid, at, data)
+
+
+def standing(pid):
+    """What a watched process stands at: before a call, after one, or neither."""
+    into = ctypes.create_string_buffer(88)
+    ptrace(0x420E, pid, 88, into)
+    op, args = into.raw[0], struct.unpack_from("<q6Q", into, 24)
+    return ("enters", args) if op == 1 else ("leaves", args[0], into.raw[32]) if op == 2 else ("stands",)
+
+
+def said_of(pid, flags=0x40000000):
+    _, word = os.waitpid(pid, flags)
+    return hex(word)
+
+
+@check
+def one_process_watches_another():
+    CONT, STEP, SYSCALL, OPTIONS, MESSAGE, SIGINFO, PEEK, POKE = 7, 9, 24, 0x4200, 0x4201, 0x4202, 2, 5
+    word = ctypes.c_long(1234)
+    at = ctypes.addressof(word)
+    kills = 129 if os.uname().machine == "aarch64" else 62
+    child = os.fork()
+    if child == 0:
+        first = ptrace(0, 0)
+        os.kill(os.getpid(), signal.SIGSTOP)
+        raw(129, 62, os.getpid(), 77)
+        raw(129, 62, os.getpid(), 0)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        os._exit(word.value % 200 + (first != 0))
+    began = said_of(child), ptrace(OPTIONS, child, 0, 1), ptrace(OPTIONS, child, 0, 1 << 30)
+    seen = ctypes.c_long()
+    memory = ptrace(PEEK, child, at, ctypes.byref(seen)), seen.value, ptrace(POKE, child, at, 1307), ptrace(PEEK, child, 8, ctypes.byref(seen)), ptrace(PEEK, child, at, ctypes.byref(seen)), seen.value, word.value
+    calls = []
+    while len(calls) < 4:
+        ptrace(SYSCALL, child)
+        stop = said_of(child)
+        now = standing(child)
+        if now[0] == "enters" and now[1][0] == kills:
+            calls.append((stop, now[1][1] == child, now[1][2]))
+            ptrace(SYSCALL, child)
+            calls.append((said_of(child), standing(child)))
+    ptrace(CONT, child)
+    info = ctypes.create_string_buffer(128)
+    told = said_of(child), ptrace(SIGINFO, child, 0, info), struct.unpack_from("<iii", info), standing(child)
+    steps = [(ptrace(STEP, child), said_of(child)) for _ in range(3)]
+    return began, memory, calls, told, steps, ptrace(CONT, child), said_of(child), ptrace(CONT, child), ptrace(CONT, os.getpid())
+
+
+@check
+def what_a_watched_process_starts():
+    child = os.fork()
+    if child == 0:
+        os.kill(os.getpid(), signal.SIGSTOP)
+        grandchild = os.fork()
+        if grandchild == 0:
+            os._exit(4)
+        os.waitpid(grandchild, 0)
+        os.execv("/bin/sh", ["sh", "-c", "exit 9"])
+    os.waitpid(child, os.WUNTRACED)
+    # Told of a fork, of another program and of an end, and watching children too.
+    seized = ptrace(0x4206, child, 0, 1 | 1 << 1 | 1 << 4 | 1 << 6), ptrace(0x4206, child, 0, 0), ptrace(0x4207, child)
+    stops, message = [], ctypes.c_ulong()
+    stops.append(said_of(child))
+    os.kill(child, signal.SIGCONT)
+    ptrace(7, child)
+    left, other = {child}, None
+    while left:
+        pid, status = os.waitpid(-1, 0x40000000)
+        if pid not in left:
+            left.add(pid)
+        who = "child" if pid == child else "grandchild"
+        if os.WIFEXITED(status):
+            left.discard(pid)
+            stops.append((who, "ended", os.WEXITSTATUS(status)))
+            continue
+        event, sig = status >> 16, os.WSTOPSIG(status)
+        if event in (1, 6):
+            ptrace(0x4201, pid, 0, ctypes.byref(message))
+        stops.append((who, event, sig, message.value if event == 6 else None))
+        ptrace(7, pid, 0, sig if event == 0 else 0)
+    alone = [s for s in stops if s[0] == "child"], [s for s in stops if s[0] == "grandchild"]
+    return seized, stops[0], alone
+
+
+@check
+def watched_while_it_runs():
+    child = os.fork()
+    if child == 0:
+        while True:
+            time.sleep(0.01)
+    time.sleep(0.05)
+    got = ptrace(16, child), said_of(child), ptrace(16, child), ptrace(17, child)
+    time.sleep(0.05)
+    free = ptrace(7, child), os.waitpid(child, os.WNOHANG)
+    again = ptrace(16, child), said_of(child), ptrace(8, child), said_of(child)
+    return got, free, again, ptrace(16, os.getpid()), ptrace(16, 4000000)
+
+
+@check
+def where_nothing_is():
+    """What the calls on memory say of the lowest pages, of a hole, and of a
+    range set aside with no rights."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    place = lambda at, size, flags: libc.mmap(ctypes.c_void_p(at), ctypes.c_size_t(size), 0, flags, -1, ctypes.c_long(0))
+    whole = place(5 << 32, 1 << 20, 0x100022)
+    libc.munmap(ctypes.c_void_p(whole + (1 << 19)), ctypes.c_size_t(1 << 18))
+    into = ctypes.create_string_buffer(256)
+    asks = lambda at, size: [raw(233, 28, at, size, 0), raw(233, 28, at, size, 4), raw(227, 26, at, size, 1), raw(232, 27, at, size, into)]
+    low = [asks(at, 4096) for at in (0, 4096, 32768, 65536)]
+    lowest = [errno.errorcode[ctypes.get_errno()] if place(at, 4096, 0x32) == ctypes.c_void_p(-1).value else "placed" for at in (0, 4096)]
+    return low, lowest, asks(whole, 1 << 19), asks(whole + (1 << 19), 4096), asks(whole, 1 << 20)
+
+
+@check
+def every_call_is_answered():
+    """The numbers from 0 to 456 a container's kernel says it does not have: on
+    arm64, one that needs an argument to be known and the one Docker hides."""
+    import platform
+    skipped = {93, 94, 139, 220, *range(244, 260), *range(295, 424)}
+    if platform.machine() != "aarch64":
+        return [98, 435]
+    said = []
+    for n in range(457):
+        r, w = os.pipe()
+        pid = 0 if n in skipped else os.fork()
+        if n in skipped:
+            continue
+        if pid == 0:
+            os.setpgid(0, 0)
+            signal.alarm(1)
+            if raw(n, n, *[-1] * 6) == "ENOSYS":
+                os.write(w, b"x")
+            os._exit(0)
+        os.close(w)
+        if os.read(r, 1):
+            said.append(n)
+        os.close(r)
+        os.waitpid(pid, 0)
+    return said
 
 
 only = sys.argv[1:]
