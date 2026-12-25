@@ -161,6 +161,7 @@ fn start() -> Unit = {
   WATCHES = map.new()
   STIRS = map.new()
   INFOS = map.new()
+  LINE = []
   FLOCKS = map.new()
   RANGES = map.new()
   NOTICES = map.new()
@@ -513,9 +514,25 @@ fn sig_bit(sig: Int) -> Int = int.bshl(1, sig - 1)
 
 fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { code: 0, pid: 0, uid: 0, value: 0 }
 
+// A signal of the later kind (32 and on) that came while one like it was waiting
+// waits behind it, with what it says; the earlier kind are one, however many came.
+var LINE: List[(Int, Int, Info)] = []
+
+fn is_waiting(who: Int, sig: Int) -> Bool = int.band(if who < 0 then thread(0 - who).pending else proc(who).pending, sig_bit(sig)) != 0
+
+fn next_in_line() -> Unit =
+  if LINE != [] then {
+    let all = LINE
+    LINE = []
+    for (who, sig, what) in all {
+      if who < 0 then raise_on(0 - who, sig, what) else raise_at(who, sig, what)
+    }
+  }
+
 fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
   let q = proc(p)
-  if q.pid != 0 and q.state != zombie() then {
+  if q.pid != 0 and q.state != zombie() and sig >= 32 and is_waiting(p, sig) then LINE = LINE + [(p, sig, what)]
+  else if q.pid != 0 and q.state != zombie() then {
     let cleared = if sig == 18 then int.band(q.pending, int.bnot(int.bor(sig_bit(19), int.bor(sig_bit(20), int.bor(sig_bit(21), sig_bit(22)))))) else q.pending
     PROCS[p] = { ...q, pending: int.bor(cleared, sig_bit(sig)) }
     INFOS[p * 64 + sig] = what
@@ -525,7 +542,8 @@ fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
 
 fn raise_on(t: Int, sig: Int, what: Info) -> Unit = {
   let q = thread(t)
-  if q.tid != 0 then {
+  if q.tid != 0 and sig >= 32 and is_waiting(0 - t, sig) then LINE = LINE + [(0 - t, sig, what)]
+  else if q.tid != 0 then {
     THREADS[t] = { ...q, pending: int.bor(q.pending, sig_bit(sig)) }
     INFOS[t * 64 + sig] = what
     stir()

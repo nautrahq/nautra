@@ -354,6 +354,7 @@ fn signal_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
 }
 
 fn noticed() -> Unit = {
+  state.next_in_line()
   notices.due()
   owners.due()
 }

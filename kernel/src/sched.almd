@@ -310,6 +310,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
     state.drop_thread(t)
   }
   files.close_all(me)
+  locks.runs_no_more(me)
   let gone = leave_space(m)
   let_parent_go()
   let p = state.us()
@@ -640,6 +641,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
       nodes.hold(p.cwd)
       state.put_proc({ ...p, pid: id, ppid: if int.band(flags, 32768) != 0 then p.ppid else p.pid, space: space, pending: 0, lender: if vfork then t.tid else 0, born: state.mono(), spent: 0, told: false, low: 0, high: 0 })
       files.share_all(p.pid, id)
+      locks.runs_too(p.pid, id)
       aside.new_process(p.pid, t.tid, id, shares)
       if int.band(flags, 4096) != 0 then {
         let _ = user.give_word(m, parent_at, kernel.process_open(id, 0))
@@ -666,7 +668,7 @@ fn short_name(path: String) -> String = string.slice(vfs.base(path), 0, int.min(
 fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes, code: Int, heat: Int) -> String = {
   let n = nodes.get(ex.ino)
   let p0 = state.us()
-  aside.put(aside.program(), p0.pid, [ex.ino])
+  locks.runs(p0.pid, ex.ino)
   let bound = aside.first(aside.no_new_rights(), state.tid()) != 0
   let user_id = if int.band(n.mode, 2048) != 0 and not bound then n.uid else p0.euid
   let group_id = if int.band(n.mode, 1032) == 1032 and not bound then n.gid else p0.egid
@@ -1288,6 +1290,7 @@ effect fn resumed() -> Int = {
     state.put_code(s, jit.fresh(if turning then state.new_code() else 0, heat))
   }
   for p in state.all_procs() {
+    locks.runs(p, vfs.at(state.proc(p).exe))
     if map.contains(state.proc(p).handlers, 63) then state.raise_at(p, 63, { code: 128, pid: 0, uid: 0, value: 0 })
   }
   going(state.me().regs, "")!

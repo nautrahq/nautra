@@ -206,7 +206,7 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
   else if n.kind == nodes.fifo() then open_fifo(ino, blank, flags, closing)
   else if n.kind != nodes.regular() then -6
   else if wanted(flags) != 4 and vfs.frozen(dir) then -30
-  else if int.band(flags, 3) != 0 and run_by_someone(ino) then -26
+  else if int.band(flags, 3) != 0 and locks.is_run(ino) then -26
   else {
     let given = locks.breaks(ino, int.band(flags, 3) != 0, int.band(flags, state.nonblock()) == 0)
     if given != 0 then given
@@ -226,9 +226,6 @@ fn opened(fd: Int) -> Int = {
   if fd >= 0 then files.told(state.file(fd), 32)
   fd
 }
-
-// Whether a file is the program some process runs, which nobody may write to.
-fn run_by_someone(ino: Int) -> Bool = list.any(state.all_procs(), (p) => aside.first(aside.program(), p) == ino)
 
 fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
   259 => files.added({ ...v, kind: state.null_kind(), name: "/dev/null" }, closing),
@@ -1657,7 +1654,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   44 => if not state.is_open(a0) then -9 else if user.give(m, a1, fs_stats(state.file(a0).ino)) then 0 else -14,
   45 => if a1 < 0 then -22 else match found(m, -100, a0, true) {
     err(e) => state.errno(e),
-    ok(ino) => if vfs.is_dir(ino) then -21 else if vfs.node(ino).kind != nodes.regular() then -22 else if frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 2) then -13 else if run_by_someone(ino) then -26 else {
+    ok(ino) => if vfs.is_dir(ino) then -21 else if vfs.node(ino).kind != nodes.regular() then -22 else if frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 2) then -13 else if locks.is_run(ino) then -26 else {
       let given = locks.breaks(ino, true, true)
       if given != 0 then given else cut_to(ino, a1)
     },
@@ -1763,7 +1760,10 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     n
   },
   285 => if state.file(a0).kind != state.file_kind() or state.file(a2).kind != state.file_kind() then (if state.is_open(a0) and state.is_open(a2) then -22 else -9) else {
-    let n = copy_between(a0, a2, if a1 == 0 then -1 else user.long(m, a1), if a3 == 0 then -1 else user.long(m, a3), a4)!
+    let from = if a1 == 0 then state.file(a0).at else user.long(m, a1)
+    let to = if a3 == 0 then state.file(a2).at else user.long(m, a3)
+    let over = state.file(a0).ino == state.file(a2).ino and int.max(from, to) < int.min(from, to) + a4
+    let n = if over then -22 else copy_between(a0, a2, if a1 == 0 then -1 else from, if a3 == 0 then -1 else to, a4)!
     if n > 0 and a1 != 0 then moved_on(m, a1, n)
     if n > 0 and a3 != 0 then moved_on(m, a3, n)
     n

@@ -15,15 +15,33 @@ type Lease = { desc: Int, fd: Int, writes: Bool, told: Int, until: Int }
 
 var LEASES: Map[Int, List[Lease]] = map.new()
 
+// The inode of the program each process runs, which nobody may write to.
+var PROGRAMS: Map[Int, Int] = map.new()
+
 // What each thread that waits for a range waits for.
 var WAITING: Map[Int, (Int, state.Lock)] = map.new()
 
 fn start() -> Unit = {
   LEASES = map.new()
+  PROGRAMS = map.new()
   WAITING = map.new()
 }
 
 fn any() -> Bool = state.any_locks() or map.len(LEASES) > 0
+
+fn runs(p: Int, ino: Int) -> Unit = {
+  PROGRAMS[p] = ino
+}
+
+fn runs_too(from: Int, to: Int) -> Unit = {
+  PROGRAMS[to] = map.get(PROGRAMS, from) ?? 0
+}
+
+fn runs_no_more(p: Int) -> Unit = {
+  PROGRAMS = map.remove(PROGRAMS, p)
+}
+
+fn is_run(ino: Int) -> Bool = list.any(map.values(PROGRAMS), (x) => x == ino)
 
 // What the locks of an open file are kept under: its inode, or what stands for
 // it when it is a pipe or the like.
