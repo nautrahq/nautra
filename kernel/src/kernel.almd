@@ -251,6 +251,22 @@ fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
     else -6,
 }
 
+// How often each FIFO was opened to be read (by its pipe's number twice) and to
+// be written to (one more). Who waits for the other end goes on once it was
+// opened, though it may be closed again before the one that waited runs.
+var OPENED: Map[Int, Int] = map.new()
+
+fn times_opened(id: Int, to_write: Bool) -> Int = map.get(OPENED, id * 2 + (if to_write then 1 else 0)) ?? 0
+
+fn fifo_added(id: Int, wants: Int, v: state.Desc, closing: Bool) -> Int = {
+  let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+  if fd >= 0 then {
+    if wants != 1 then OPENED[id * 2] = times_opened(id, false) + 1
+    if wants != 0 then OPENED[id * 2 + 1] = times_opened(id, true) + 1
+  }
+  fd
+}
+
 fn open_fifo(ino: Int, v: state.Desc, flags: Int, closing: Bool) -> Int = {
   let n = nodes.get(ino)
   let id = if n.rdev != 0 then n.rdev else state.new_id()
@@ -261,18 +277,18 @@ fn open_fifo(ino: Int, v: state.Desc, flags: Int, closing: Bool) -> Int = {
   if int.band(flags, 2048) != 0 and wants == 1 and p.readers <= 0 then -6
   else if t.done == 0 and int.band(flags, 2048) == 0 and wants != 2 then {
     nodes.hold(ino)
-    let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+    let fd = fifo_added(id, wants, v, closing)
     if fd < 0 then fd
     else if (wants == 0 and p.writers > 0) or (wants == 1 and p.readers > 0) then fd
     else {
-      state.put_thread({ ...t, done: fd + 1 })
+      state.put_thread({ ...t, done: times_opened(id, wants == 0) * 1048576 + fd + 1 })
       blocked()
     }
   }
-  else if t.done > 0 then (if (wants == 0 and p.writers <= 0) or (wants == 1 and p.readers <= 0) then blocked() else t.done - 1)
+  else if t.done > 0 then (if times_opened(id, wants == 0) == t.done / 1048576 then blocked() else t.done % 1048576 - 1)
   else {
     nodes.hold(ino)
-    files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+    fifo_added(id, wants, v, closing)
   }
 }
 
@@ -1110,6 +1126,12 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if not user.fits(m, at, 16) then -14
     else if us < 0 or us >= 1000000 then -33
     else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
+  }
+  // SO_LINGER: whether to, and for how long, kept as one number.
+  else if level == 1 and name == 13 then {
+    if len < 8 then -22
+    else if not user.fits(m, at, 8) then -14
+    else socks.set_option(id, level, name, if user.word(m, at) == 0 then 0 else 1 + 2 * user.word(m, at + 4))
   }
   else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
 }

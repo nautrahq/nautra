@@ -505,9 +505,10 @@ fn seen(w: state.Watch) -> Int =
     if r == 0 or int.band(w.events, 2147483648) == 0 then r
     else {
       let (came, went) = state.stirred(state.object(state.desc(w.desc)))
-      let input = if came != w.came then int.band(r, int.bnot(260)) else 0
-      let output = if went != w.went then int.band(r, 260) else 0
-      int.bor(input, output)
+      // A change of either kind has all that is so now told, as Linux does.
+      let input = came != w.came and int.band(r, int.bnot(260)) != 0
+      let output = went != w.went and int.band(r, 260) != 0
+      if input or output then r else 0
     }
   }
 

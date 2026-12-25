@@ -25,6 +25,8 @@ fn fresh() -> Int = 0
 fn bound() -> Int = 1
 fn listening() -> Int = 2
 fn connected() -> Int = 3
+// The other end of a connection broke it off: what came before that may still be read.
+fn reset() -> Int = 4
 
 fn window() -> Int = 262144
 
@@ -407,7 +409,7 @@ fn parted(id: Int) -> Int = {
       let _ = net.close(s.host)
     }
     if s.other != 0 and get(s.other).other == id then {
-      SOCKS[s.other] = { ...get(s.other), ended: true, other: 0, trouble: 104 }
+      SOCKS[s.other] = { ...get(s.other), ended: true, other: 0, trouble: 104, stage: reset() }
       state.came(object(s.other))
       state.went(object(s.other))
     }
@@ -492,7 +494,7 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
   }
   else if s.shut then -32
   else if s.kind == 2 then datagram(id, s, bytes.slice(m, at, at + count), dest, path_key, said)
-  else if s.stage != connected() then (if s.family != 1 or (s.stage == fresh() and s.other == 0 and s.host == 0 and bytes.len(s.peer) > 0) then -32 else -107)
+  else if s.stage != connected() then (if s.stage == reset() or s.family != 1 or (s.stage == fresh() and s.other == 0 and s.host == 0 and bytes.len(s.peer) > 0) then -32 else -107)
   else if s.host != 0 then {
     let n = net.send(s.host, m, at, count)
     if n == -11 then state.rearm(object(id), false)
@@ -504,7 +506,7 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
       // The other end of a connection answers what comes after it is gone, so
       // that is found out by what is sent next.
       if s.family == 1 or s.proto == 132 then -32 else {
-        SOCKS[id] = { ...s, shut: true, ended: true }
+        if count > 0 then SOCKS[id] = { ...s, shut: true, ended: true }
         count
       }
     }
@@ -614,7 +616,7 @@ fn class_of(s: Sock) -> Int = int.max(map.get(s.options, if s.family == 10 then 
 
 fn recv(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
   let s = get(id)
-  if s.trouble != 0 then {
+  if s.trouble != 0 and (s.kind != 1 or waiting(s) == 0) then {
     SOCKS[id] = { ...s, trouble: 0 }
     nothing_got(0 - s.trouble)
   }
@@ -640,7 +642,7 @@ fn recv(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
       nothing_got(n)
     }
   }
-  else if s.stage != connected() then nothing_got(-107)
+  else if s.stage != connected() and s.stage != reset() then nothing_got(-107)
   else if waiting(s) > 0 then from_buffer(id, m, at, count, peek)
   else if s.ended or s.other == 0 then nothing_got(0)
   else nothing_got(-11)
@@ -730,7 +732,9 @@ fn close(id: Int) -> List[Int] = {
   }
   if s.other != 0 and get(s.other).other == id then {
     let o = get(s.other)
-    SOCKS[s.other] = { ...o, ended: true, other: 0, trouble: if s.kind == 1 and s.family != 1 and waiting(s) > 0 then 104 else o.trouble }
+    // What was not read breaks the connection off, and so does closing with no time to linger (SO_LINGER).
+    let breaks = s.kind == 1 and s.family != 1 and (waiting(s) > 0 or map.get(s.options, 65549) == some(1))
+    SOCKS[s.other] = { ...o, ended: true, other: 0, trouble: if breaks then 104 else o.trouble, stage: if breaks then reset() else o.stage }
     state.came(object(s.other))
     state.went(object(s.other))
   }
@@ -753,7 +757,7 @@ fn ready(id: Int) -> Int = {
     int.bor(readable, if full then 0 else 4)
   }
   else if s.host != 0 then int.bor(net.ready(s.host), if waiting(s) > 0 then 1 else 0)
-  else if s.stage != connected() then 20
+  else if s.stage != connected() and s.stage != reset() then 20
   else {
     let gone = s.other == 0
     let readable = if waiting(s) > 0 or s.ended or gone then 1 else 0
@@ -855,7 +859,7 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
     },
     7 => [kept ?? 212992],
     8 => [kept ?? 212992],
-    13 => [0, 0],
+    13 => [int.band(kept ?? 0, 1), (kept ?? 0) / 2],
     17 => {
       let (p, u, g) = s.their
       [p, u, g]

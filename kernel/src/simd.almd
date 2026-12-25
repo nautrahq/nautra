@@ -238,7 +238,9 @@ fn fma(a: Float, b: Float, c: Float) -> Float = {
       let ys = y * power(-150)
       if float.abs(xs * ys) > power(900) then p + c
       else {
-        let (th, tl) = tails(xs, ys, c * power(-300))
+        // Next to so large a product a small c only says to which side of a tie it is.
+        let least = power(-600)
+        let (th, tl) = tails(xs, ys, (if c == 0.0 or float.abs(c) >= least then c else if c > 0.0 then least else -least) * power(-300))
         (th + tl) * power(300)
       }
     }
