@@ -14,7 +14,7 @@ import zlib
 @extern(wasm, "nautra_kernel", "exit")
 fn host_exit(code: Int) -> Int
 
-type Setup = { command: List[String], envs: List[String], memory: Int, user: String, workdir: String, later: List[(String, String)], keep_to: String, resume: String, layers: List[String] }
+type Setup = { command: List[String], envs: List[String], memory: Int, user: String, workdir: String, later: List[(String, String)], keep_to: String, resume: String, layers: List[String], input: Bool }
 
 type Who = { uid: Int, gid: Int, home: String, name: String }
 
@@ -183,6 +183,8 @@ effect fn setup(args: List[String], c: Setup) -> Result[Setup, String] = {
       sched.end_when_idle()
       setup(list.drop(args, 1), c)
     },
+    // The run is given no input: its standard input is /dev/null, not a pipe.
+    "--no-input" => setup(list.drop(args, 1), { ...c, input: false }),
     "--resume" => setup(rest, { ...c, resume: value }),
     "--env" => setup(rest, { ...c, envs: c.envs + [value] }),
     "--user" => setup(rest, { ...c, user: value }),
@@ -228,7 +230,7 @@ effect fn ended(started: Result[Int, String]) -> Unit = match started {
 }
 
 effect fn main() -> Unit = {
-  let c = setup(env.args(), { command: [], envs: [], memory: 67108864, user: "", workdir: "", later: [], keep_to: "", resume: "", layers: [] })!
+  let c = setup(env.args(), { command: [], envs: [], memory: 67108864, user: "", workdir: "", later: [], keep_to: "", resume: "", layers: [], input: true })!
   vfs.start()
   state.start()
   state.put_proc({ ...state.no_one(), pid: 1, caps: 5 })
@@ -259,7 +261,7 @@ effect fn main() -> Unit = {
           let envs = if c.keep_to == "" then all_envs else python_path(all_envs)
           let (path, ino) = searched(envs, cwd, program)
           if ino == 0 then ended(err("${program}: not found in the image"))!
-          else ended(sched.run({ ino: ino, path: path, args: [vfs.base(program)] + list.drop(c.command, 1), envs: envs, memory: c.memory, uid: w.uid, gid: w.gid, groups: groups_of(w), cwd: cwd }, c.keep_to))!
+          else ended(sched.run({ ino: ino, path: path, args: [vfs.base(program)] + list.drop(c.command, 1), envs: envs, memory: c.memory, uid: w.uid, gid: w.gid, groups: groups_of(w), cwd: cwd, input: c.input }, c.keep_to))!
         },
       }
     },

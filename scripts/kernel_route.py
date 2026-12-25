@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-import atexit, os, pathlib, shutil, subprocess, sys, tempfile
+import atexit, os, pathlib, shutil, subprocess, sys, tempfile, time
 
 nautra = pathlib.Path(sys.argv[1]).resolve()
 work = pathlib.Path(tempfile.mkdtemp())
@@ -54,6 +54,25 @@ check("the changes are on this machine, and the read-only one is not changed",
       files == ["ro", "ro/k", "rw", "rw/c.txt", "rw/d", "rw/d/y", "rw/n.txt", "rw/s.sh", "rw/sub"]
       and (work / "rw" / "n.txt").read_text() == "new\n" and (work / "rw" / "c.txt").read_text() == "hello\n"
       and (work / "ro" / "k").read_text() == "keep\n", files)
+
+watched = """
+import os, select, stat
+print(stat.S_ISFIFO(os.fstat(0).st_mode), flush=True)
+watch = select.epoll()
+watch.register(0, select.EPOLLIN | select.EPOLLET)
+for _ in range(3):
+    print(watch.poll(60), watch.poll(0.2), os.read(0, 100), flush=True)
+"""
+going = subprocess.Popen([str(nautra), "run", "--linux", "-q", "-i", "mirror.gcr.io/library/python:3.13-alpine", "python3", "-c", watched], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+heard = [going.stdout.readline()]
+for line in ("one\n", "two\n"):
+    going.stdin.write(line)
+    going.stdin.flush()
+    heard.append(going.stdout.readline())
+going.stdin.close()
+heard.append(going.stdout.readline())
+check("with -i the input is a pipe, and each arrival on it is told once", going.wait(60) == 0 and heard == [
+    "True\n", "[(0, 1)] [] b'one\\n'\n", "[(0, 1)] [] b'two\\n'\n", heard[3]] and heard[3].endswith("[] b''\n"), heard)
 
 program = "import json, sys; print(json.load(sys.stdin)['a'] * 2)"
 answers = [run("--linux", "-q", "--warm", "-i", "mirror.gcr.io/library/python:3.13-alpine", "python3", "-c", program, stdin=f'{{"a": {k}}}') for k in [1, 2, 3]]
