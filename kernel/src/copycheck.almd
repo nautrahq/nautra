@@ -1,5 +1,5 @@
-import self.cpu
-import self.pages
+import arm64.cpu
+import arm64.pages
 import io
 
 effect fn tried(mut m: Buf, word: Int) -> Int = {

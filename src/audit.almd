@@ -10,7 +10,7 @@
 import env
 import fs
 import json
-import self.jsonschema
+import jsonschema.jsonschema
 
 // The version of the audit format. Raised only when a field is taken away or
 // changes its meaning; an added field or kind keeps it.

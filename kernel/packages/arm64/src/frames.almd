@@ -10,13 +10,13 @@
 //
 // Every read and write the kernel makes of a frame goes through this module.
 
-@extern(rs, "host", "nk_placed")
+@extern(rs, "guest_memory", "nk_placed")
 @extern(wasm, "nautra_kernel", "placed")
 fn host_placed(frames: Bytes) -> Int
 
 // The bytes of the frames from from up to to are given back to the host. It is not
 // pool.host_vacate, since the frames may be in a memory of their own.
-@extern(rs, "host", "nk_vacate")
+@extern(rs, "guest_memory", "nk_vacate")
 @extern(wasm, "nautra_kernel", "vacate_frames")
 fn host_vacate(frames: Bytes, from: Int, to: Int) -> Int
 

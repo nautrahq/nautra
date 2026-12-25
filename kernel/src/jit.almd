@@ -1,5 +1,5 @@
-import self.cpu
-import self.translate
+import arm64.cpu
+import arm64.translate
 
 @extern(rs, "host", "nk_load")
 @extern(wasm, "nautra_kernel", "load")

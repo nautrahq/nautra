@@ -19,7 +19,7 @@ import random
 import hex
 import self.engine
 import self.grants
-import self.store
+import oci.store
 
 //
 // `line` is what the run's process was started with, after `run --run-id ID`,

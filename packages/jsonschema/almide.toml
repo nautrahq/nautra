@@ -1,0 +1,11 @@
+# JSON Schema validation
+[package]
+name = "jsonschema"
+version = "0.1.0"
+edition = "2026"
+almide = "0.72.0-rc6"
+
+[permissions]
+allow = []
+
+[dependencies]

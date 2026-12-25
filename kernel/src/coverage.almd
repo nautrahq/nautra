@@ -1,4 +1,4 @@
-import self.cpu
+import arm64.cpu
 
 fn unknown_words(file: Bytes) -> List[Int] = {
   let shoff = bytes.try_get_int(file, 40, I64Le) ?? 0

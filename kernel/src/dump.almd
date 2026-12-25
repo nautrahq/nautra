@@ -5,8 +5,8 @@
 import self.aside
 import self.names
 import self.nodes
-import self.pages
-import self.pool
+import arm64.pages
+import arm64.pool
 import self.rights
 import self.state
 import self.trace

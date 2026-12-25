@@ -1,4 +1,4 @@
-import self.bits
+import arm64.bits
 
 @extern(rs, "host", "nk_net_open")
 @extern(wasm, "nautra_kernel", "net_open")

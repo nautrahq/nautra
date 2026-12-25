@@ -8,7 +8,7 @@
 // An object is a number: memory that is shared has a small one, a file its
 // inode's above FIRST_FILE. The object holds each of its frames once itself.
 
-import self.frames
+import arm64.frames
 
 let FIRST_FILE = 4398046511104
 

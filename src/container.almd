@@ -5,8 +5,8 @@ import json
 import path
 import zlib
 import self.compose
-import self.oci
-import self.store
+import oci.oci
+import oci.store
 import self.tar
 
 let OCI_CONFIG = "application/vnd.oci.image.config.v1+json"

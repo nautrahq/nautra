@@ -4,7 +4,7 @@ import { createShelf, PAST } from "./shelf.mjs";
 const SUCCESS = 0, BADF = 8, NOENT = 44, INVAL = 28, NOTDIR = 54, ROFS = 69;
 const PAYLOAD = 12;
 const AT_PC = 256, AT_STOP = 280, AT_CACHE = 400, CACHE_SLOTS = 65536;
-// The guest registers a translated region takes and passes on as arguments (kernel/src/translate.almd).
+// The guest registers a translated region takes and passes on as arguments (kernel/packages/arm64/src/translate.almd).
 const CARRIED = [0, 1, 2, 3, 19, 20, 21, 31];
 const enc = new TextEncoder();
 

@@ -1,0 +1,15 @@
+# OCI image references, credentials, store and registry
+[package]
+name = "oci"
+version = "0.1.0"
+edition = "2026"
+almide = "0.72.0-rc6"
+
+[permissions]
+allow = ["FS.read", "FS.write", "Net.fetch", "Env.read", "Proc", "Time"]
+fs = { read = ["*"], write = ["*"] }
+net = ["*"]
+env = ["*"]
+proc = ["*"]
+
+[dependencies]

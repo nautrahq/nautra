@@ -1,8 +1,8 @@
-import self.cpu
-import self.frames
-import self.pages
+import arm64.cpu
+import arm64.frames
+import arm64.pages
 import self.jit
-import self.translate
+import arm64.translate
 import io
 
 fn spot(k: Int) -> Int = 65536 + k * 8

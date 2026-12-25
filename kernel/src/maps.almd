@@ -1,10 +1,10 @@
 import self.abi
 import self.areas
 import self.aside
-import self.frames
+import arm64.frames
 import self.jit
 import self.nodes
-import self.pages
+import arm64.pages
 import self.room
 import self.shares
 import self.state

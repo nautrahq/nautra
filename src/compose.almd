@@ -10,7 +10,7 @@ import fs
 import path
 import toml
 import self.grants
-import self.jsonschema
+import jsonschema.jsonschema
 import self.native
 
 // A tool: an image started fresh for each call, with its own options. When

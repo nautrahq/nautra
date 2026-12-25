@@ -4,7 +4,7 @@
 // make all of it memory: it was given back to the host as zeros. A new block
 // comes from memory never used, whose zeros hold no memory.
 
-@extern(rs, "host", "nk_vacate")
+@extern(rs, "guest_memory", "nk_vacate")
 @extern(wasm, "nautra_kernel", "vacate")
 fn host_vacate(m: Bytes, from: Int, to: Int) -> Int
 

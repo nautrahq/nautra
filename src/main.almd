@@ -14,7 +14,7 @@ import self.audit
 import self.authenticator
 import self.compose
 import self.container
-import self.credentials
+import oci.credentials
 import self.declaration
 import self.docker
 import self.engine
@@ -23,12 +23,12 @@ import self.help
 import self.image
 import self.linux
 import self.native
-import self.oci
-import self.reference
-import self.registry
+import oci.oci
+import oci.reference
+import oci.registry
 import self.runs
 import self.staged
-import self.store
+import oci.store
 
 // A workload ready to run: the binary on disk, the name it sees itself run
 // as, and what its image says about running it.

@@ -6,7 +6,7 @@
 use wasmparser::{BinaryReader, FunctionBody, Operator};
 
 /// The function that looks a page up, a local of a unit
-/// (kernel/src/translate.almd: l_done), and where in the state it says how it
+/// (kernel/packages/arm64/src/translate.almd: l_done), and where in the state it says how it
 /// left (at_left).
 const LOOKUP: u32 = 2;
 const AT_LEFT: u64 = 408;

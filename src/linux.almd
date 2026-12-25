@@ -13,8 +13,8 @@ import self.authenticator
 import self.engine
 import self.grants
 import self.image
-import self.oci
-import self.store
+import oci.oci
+import oci.store
 
 let ARCHITECTURE = "arm64"
 
@@ -88,7 +88,7 @@ local let KEPT = "/nautra-kept"
 local let GUEST_MEMORY = 1073741824
 
 // The most a guest is given on the kernel that has everything in one memory
-// (kernel/src/frames.almd, most, is 64 KiB less).
+// (kernel/packages/arm64/src/frames.almd, most, is 64 KiB less).
 local let TOGETHER_MOST = 2147483648
 
 local let KERNEL_SETTINGS = ["NAUTRA_KERNEL_TRACE", "NAUTRA_KERNEL_JIT", "NAUTRA_KERNEL_HOT", "NAUTRA_KERNEL_STATS"]

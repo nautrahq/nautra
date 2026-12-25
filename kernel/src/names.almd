@@ -7,7 +7,7 @@
 // characters themselves, should a name have one, are held as their four bytes
 // each are. So every name of bytes is one text, and gives the same bytes back.
 
-import self.bits
+import arm64.bits
 
 // How many bytes the character of UTF-8 at k takes, or 0 when none is there or
 // it is one of those that stand for a byte.

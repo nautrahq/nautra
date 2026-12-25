@@ -10,8 +10,8 @@ import fs
 import json
 import self.engine
 import self.grants
-import self.oci
-import self.store
+import oci.oci
+import oci.store
 
 type EnvVar: Codec = { name: String, value: String }
 

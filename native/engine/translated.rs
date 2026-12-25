@@ -423,7 +423,7 @@ pub(super) fn memory(caller: &mut Caller<'_, ModuleCtx>) -> Result<Memory, Error
     }
 }
 
-/// Where the block the kernel keeps guests' frames in (kernel/src/frames.almd)
+/// Where the block the kernel keeps guests' frames in (kernel/packages/arm64/src/frames.almd)
 /// starts in its memory, and how long it is. The kernel says where the block
 /// is each time it is made or grows; until then there is none, and it is empty.
 ///
@@ -558,7 +558,7 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
 }
 
 /// Where guest address `at` is among the frames: the kernel's block for the
-/// space holds its tables (kernel/src/pages.almd), a top one at 16384 with an
+/// space holds its tables (kernel/packages/arm64/src/pages.almd), a top one at 16384 with an
 /// entry for every 256 GiB, each naming one with an entry for every 128 MiB,
 /// each naming one with an entry for every page of 64 KiB, which names the
 /// page's frame. None for a page with no frame.
@@ -695,7 +695,7 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-// The layout of kernel/src/wasm.almd's assemble: four types, the four
+// The layout of kernel/packages/arm64/src/wasm.almd's assemble: four types, the four
 // imports, the lookup of an address in the table of pages as function 2
 // (type 3, the first body), then the regions, exported by number.
 const TYPES: [u8; 46] = [4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];

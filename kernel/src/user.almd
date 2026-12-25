@@ -1,7 +1,7 @@
-import self.frames
+import arm64.frames
 import self.names
-import self.pages
-import self.pool
+import arm64.pages
+import arm64.pool
 
 fn page(n: Int) -> Int = (n + 4095) / 4096 * 4096
 

@@ -15,7 +15,7 @@ import process
 import self.engine
 import self.grants
 import self.runs
-import self.store
+import oci.store
 
 type Given: Codec = { host: String, written: String, guest: String }
 

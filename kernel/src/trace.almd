@@ -2,7 +2,7 @@
 // One process watching another run (ptrace): each thread watched is stopped as
 // it enters and leaves a system call, before a signal reaches it, and when it
 // makes a child, becomes another program or ends, and goes on when told to.
-import self.cpu
+import arm64.cpu
 import self.state
 import self.user
 

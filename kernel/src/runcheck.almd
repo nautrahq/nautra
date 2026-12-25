@@ -4,11 +4,11 @@
 // last word, one instruction at a time and translated, and what is left in the
 // registers and the memory is compared. jitcheck does one instruction at a time,
 // which cannot see what a block, or one block after another, leaves out.
-import self.cpu
-import self.frames
+import arm64.cpu
+import arm64.frames
 import self.jit
-import self.pages
-import self.translate
+import arm64.pages
+import arm64.translate
 import io
 
 fn start(k: Int) -> Int = 65536 + k * 1024

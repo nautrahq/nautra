@@ -26,19 +26,19 @@ word for it.
 | `src/main.almd`, `help.almd` | command dispatch, one function per command |
 | `src/grants.almd` | the `run` options: what a workload is given |
 | `src/docker.almd` | the words of `docker run` that are not grants: the ones every run already holds to, which change nothing, and the ones refused, each with its reason |
-| `src/reference.almd` | image names `[registry/]name[:tag][@digest]` |
-| `src/oci.almd` | OCI wire types, with their wire names |
-| `src/store.almd` | the local store, an OCI image layout |
+| `packages/oci/src/reference.almd` | image names `[registry/]name[:tag][@digest]` |
+| `packages/oci/src/oci.almd` | OCI wire types, with their wire names |
+| `packages/oci/src/store.almd` | the local store, an OCI image layout |
 | `src/image.almd` | Nautrafile, building an image, what an image asks for |
-| `src/registry.almd` | OCI Distribution: pull, push, authentication |
-| `src/credentials.almd` | registry logins: `auth.json`, one login to a registry, written readable by its owner alone |
+| `packages/oci/src/registry.almd` | OCI Distribution: pull, push, authentication |
+| `packages/oci/src/credentials.almd` | registry logins: `auth.json`, one login to a registry, written readable by its owner alone |
 | `src/compose.almd` | `nautra.toml`: a workload and its tools, read into `run` options; or, with `[mcp]`, tools published with no workload; `[invoke]`, a workload run once per request, as CGI with `cgi = true` |
 | `src/native.almd` | a native tool or check: nautra's grants turned into one request to Porta's sandbox (`porta_sandbox`, a dependency), and the hidden `__native` entry that applies it |
 | `src/auth.almd` | `--auth`: what a scheme is — the question it is asked about a request and the answer it gives |
 | `src/authenticator.almd` | the schemes there are, a grant resolved by its scheme, the answer a run that ends asks for directly, and the hidden `__auth` entry that answers the native engine |
 | `src/auth_sigv4.almd` | the `sigv4` scheme: its words, the host's credentials, what is signed (the signing is the `sigv4` library, a dependency). The only file that knows AWS |
 | `src/declaration.almd` | the permissions an Almide artifact declares (`almide.permissions`, ADR-0005): read, checked against the binary's imports, shown, and compared with a run's grants |
-| `src/jsonschema.almd` | JSON Schema (draft 2020-12): a tool's input schema checked, and a call's arguments, every error with its JSON Pointer. Nautra's own, not the standard library's |
+| `packages/jsonschema/src/jsonschema.almd` | JSON Schema (draft 2020-12): a tool's input schema checked, and a call's arguments, every error with its JSON Pointer. Nautra's own, not the standard library's |
 | `src/audit.almd` | the `--audit` record as a contract: the version every line carries, and the test that holds lines to `schemas/audit.v1.json` |
 | `schemas/` | the published formats: `audit.v1.json`, the JSON Schema of an `--audit` line |
 | `src/runs.almd` | background runs: the record (with the line a run is started again with), the log, signals, stop and remove |
@@ -46,7 +46,7 @@ word for it.
 | `src/host.almd` | a Wasm run that ends, on the `wasmhost` package (a dependency, ADR-0006 step 3): the guest's settings read from the request, and what wasmhost asks about each socket, name lookup and outgoing request — grants, published ports, secrets, `--auth`, `--only`, the tools endpoint at `tools.nautra`, call budgets, checks, the audit |
 | `src/reach.almd` | where a run may connect and where a granted name may lead: address ranges, the refused ranges, what a refusal says; the `NAUTRA_TEST_RESOLVE` test hook |
 | `src/journal.almd` | `--record` of a Wasm run that ends: the exchanges, replayed or resumed |
-| `src/jsontext.almd` | JSON written as the records always were: keys sorted, serde_json's escapes |
+| `packages/jsonschema/src/jsontext.almd` | JSON written as the records always were: keys sorted, serde_json's escapes |
 | `native/engine.rs` | a run that serves, and a Linux image's run, applied to wasmtime; the guest's view of the host, built from the request |
 | `native/engine/outbound.rs` | outbound `wasi:http` of a run the native engine applies: destinations, secrets, requests authenticated as the host, the audit record |
 | `native/engine/resolve.rs` | the checks of `src/reach.almd` for a run the native engine applies, and the connection made to a checked address |

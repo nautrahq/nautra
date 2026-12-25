@@ -1,0 +1,13 @@
+# arm64 instructions translated to WebAssembly
+[package]
+name = "arm64"
+version = "0.1.0"
+edition = "2026"
+almide = "0.72.0-rc6"
+
+[permissions]
+allow = []
+# Where a guest's memory is placed and given back (native/guest_memory.rs)
+native = ["."]
+
+[dependencies]

@@ -36,7 +36,18 @@ native = ["porta_sandbox", "wasmhost", "."]
 allow = ["IO.stderr", "Env.read"]
 env = ["*"]
 
+# An image store and the registries it speaks to (packages/oci): the store's
+# files and lock, the credentials a command gives, and HTTP.
+[permissions.of.oci]
+allow = ["FS.read", "FS.write", "Net.fetch", "Env.read", "Proc", "Time"]
+fs = { read = ["*"], write = ["*"] }
+net = ["*"]
+env = ["*"]
+proc = ["*"]
+
 [dependencies]
+oci = { path = "packages/oci" }
+jsonschema = { path = "packages/jsonschema" }
 # Almide's wasm host, on wasmtime: a Wasm run that ends (ADR-0006 step 3,
 # src/host.almd).
 wasmhost = { git = "https://github.com/almide/wasmhost", tag = "v0.2.0" }

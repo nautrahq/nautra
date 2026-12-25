@@ -20,7 +20,7 @@
 
 import fs
 import json
-import self.jsontext
+import jsonschema.jsontext
 
 // "record": every exchange is carried out and written down. "replay":
 // nothing is carried out, every exchange is answered from the record.

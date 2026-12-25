@@ -2,11 +2,11 @@ import self.abi
 import self.aio
 import self.areas
 import self.aside
-import self.cpu
+import arm64.cpu
 import self.dump
 import self.elf
 import self.files
-import self.frames
+import arm64.frames
 import self.jit
 import self.keep
 import self.kernel
@@ -18,8 +18,8 @@ import self.mq
 import self.nodes
 import self.notices
 import self.owners
-import self.pages
-import self.pool
+import arm64.pages
+import arm64.pool
 import self.procfs
 import self.rights
 import self.seccomp

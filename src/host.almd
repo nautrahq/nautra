@@ -44,8 +44,8 @@ import self.auth
 import self.authenticator
 import self.help
 import self.journal
-import self.jsonschema
-import self.jsontext
+import jsonschema.jsonschema
+import jsonschema.jsontext
 import self.reach
 
 // Exit codes for runs that did not end by the guest's own choice, after the
