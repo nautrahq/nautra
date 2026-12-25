@@ -3,15 +3,16 @@
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // two words at 2048 and 2056 (where the next table goes, and how many frames
 // the space holds), the pages translated code reached last (4096 to 16384,
-// remembered), the part of each lower table that names frames (from 16384),
-// the top table at 65536 (one word for each 4 GiB of the 48-bit
-// space), then lower tables (one word for each 64 KiB page of a 4 GiB) in
-// the order they were first needed. The frames themselves are not here: all
+// remembered), the top table at 16384 (one word for each 256 GiB of the 48-bit
+// space), then the others in the order they were first needed, 2048 words each:
+// middle tables (one word for each 128 MiB of 256 GiB) and lower ones (one for
+// each 64 KiB page of 128 MiB). So a small program's space takes about 150 KiB
+// here, and a fork copies no more. The frames themselves are not here: all
 // spaces' frames are in the block frames.almd keeps.
 //
-// A word of the top table is where a lower table starts in these bytes, or 0
-// for none. A word of a lower table is where the page's frame starts among
-// the frames, or 0 for none.
+// A word of the top table or a middle one is where the table below it starts in
+// these bytes, or 0 for none. A word of a lower table is where the page's frame
+// starts among the frames, or 0 for none.
 // A word of a lower table may also be -1: the page is the guest's (mapped,
 // with rights to read or write) but has no frame yet. It gets one, of zeros,
 // the first time it is touched; a page whose word is 0 is not the guest's, and
@@ -20,9 +21,11 @@
 // each with a code of two bits: 0 not the guest's, 1 the guest's but not to be
 // touched (PROT_NONE), 2 to read, 3 to read and write. The words above are for
 // a page whose pieces are all 3, or all 0. Any other page's word has its sign
-// bit set, the number of its frame in the 31 bits below (all ones for none),
-// and the codes in the low 32, the first piece's lowest: -1 is then what it
-// was, no frame and every piece to read and write. Translated code takes the
+// bit set, the number of its frame in bits 32 to 61 (all ones for none), and
+// the codes in the low 32, the first piece's lowest: -1 is then what it was, no
+// frame and every piece to read and write. With a frame, bit 62 says that other
+// spaces may hold the same one since a fork, so that it is copied before it is
+// written to (own); a word without that bit names a frame of this space alone. Translated code takes the
 // usual words as they are and looks the codes up for the others.
 // Addresses below 4096 are never the guest's, and nothing is mapped in the
 // rest of the first page either: maps.map_memory refuses it.
@@ -34,9 +37,14 @@ import self.pool
 
 fn size() -> Int = 65536
 
-fn top() -> Int = 65536
+fn top() -> Int = 16384
 
-fn first() -> Int = 589824
+fn first() -> Int = 24576
+
+// The bytes a middle or a lower table takes, and the words in it.
+fn table() -> Int = 16384
+
+fn wide() -> Int = 2048
 
 fn next_at() -> Int = 2048
 
@@ -48,8 +56,8 @@ fn limit() -> Int = 281474976710656
 // page is (its number mod 256) times 16, a word for its base with bit 15 set
 // and one for what takes its addresses to their place among the frames. An
 // entry names a frame, so it is forgotten when its page gives the frame back
-// (release) or its rights change (coded), and all are when the space is
-// copied (copied). The word for the base is kept twice, at remembered() when
+// (release, own) or its rights change (coded), and those to write to are when
+// the space is copied (copied). The word for the base is kept twice, at remembered() when
 // all of the page may be read and at remembered_to_write() when all of it may
 // be written.
 fn remembered() -> Int = 4096
@@ -82,7 +90,14 @@ fn mixed(w: Int) -> Bool = w < -1
 
 let ALL_PIECES = 4294967295
 
-let NO_FRAME = 2147483647
+let NO_FRAME = 1073741823
+
+let SHARED = 4611686018427387904
+
+// The frame the word names may be another space's too.
+fn shared(w: Int) -> Bool = w < -1 and int.band(w, SHARED) != 0 and frame_of(w) != 0
+
+fn as_shared(w: Int) -> Int = int.bor(int.bor(int.bnot(9223372036854775807), SHARED), int.bor(int.bshl(frame_of(w) / 65536, 32), codes_of(w)))
 
 // The frame a word names, or 0 for none.
 fn frame_of(w: Int) -> Int =
@@ -97,7 +112,7 @@ fn codes_of(w: Int) -> Int = if w > 0 then ALL_PIECES else if w == 0 then 0 else
 // The word of a page with frame f (0 for none) and these codes.
 fn word_of(f: Int, codes: Int) -> Int =
   if codes == ALL_PIECES then (if f == 0 then -1 else f)
-  else int.bor(int.bnot(9223372036854775807), int.bor(int.bshl(if f == 0 then NO_FRAME else f / 65536, 32), codes))
+  else int.bor(int.bnot(9223372036854775807), int.bor(if f == 0 then int.bor(SHARED, int.bshl(NO_FRAME, 32)) else int.bshl(f / 65536, 32), codes))
 
 // What a word lets the guest do at a: 0 to 3, as above.
 fn code_in(w: Int, a: Int) -> Int = if w > 0 or w == -1 then 3 else if w == 0 then 0 else int.band(int.bshr(w, int.band(int.bshr(a, 12), 15) * 2), 3)
@@ -106,35 +121,18 @@ fn code(m: Span, a: Int) -> Int = code_in(entry(m, a), a)
 
 fn word(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
 
-// Where the part of each lower table that names frames is kept: for table i
-// (the one that starts at first() + 524288 * i) a word for the first slot
-// that was given a frame and a word for the end of the last, both 0 while
-// none was. A slot outside names no frame, so what looks for a space's
-// frames (slots, copied, given_back) looks inside only: a lower table is
-// 65536 words, nearly all of them 0. A space with more tables than
-// part_most() has the rest looked at whole.
-fn parts_at() -> Int = 16384
-
-fn part_most() -> Int = 3072
-
-// The slot names a frame from now on.
-fn noted(mut m: Buf, slot: Int) -> Unit = {
-  let i = (slot - first()) / 524288
-  if i < part_most() then {
-    let at = parts_at() + i * 16
-    let lo = word(m, at)
-    if lo == 0 or slot < lo then bytes.put_int(m, at, slot, I64Le)
-    if slot + 8 > word(m, at + 8) then bytes.put_int(m, at + 8, slot + 8, I64Le)
+// The lower tables, each as (the first address it is for, where it starts).
+fn lowest(m: Span) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  for i in 0..<1024 {
+    let middle = word(m, top() + i * 8)
+    if middle != 0 then for j in 0..<wide() {
+      let t = word(m, middle + j * 8)
+      if t != 0 then out = out + [(int.bshl(i * wide() + j, 27), t)]
+    }
   }
+  out
 }
-
-// How many lower tables the space has.
-fn tables(m: Span) -> Int = (word(m, next_at()) - first()) / 524288
-
-// Where the part of lower table i that may name frames starts, and where it ends.
-fn part_from(m: Span, i: Int) -> Int = if i < part_most() then word(m, parts_at() + i * 16) else first() + i * 524288
-
-fn part_to(m: Span, i: Int) -> Int = if i < part_most() then word(m, parts_at() + i * 16 + 8) else first() + (i + 1) * 524288
 
 fn page_of(a: Int) -> Int = int.band(a, int.bnot(65535))
 
@@ -149,11 +147,12 @@ fn at(m: Span, a: Int) -> Int = {
   }
 }
 
-// The same, when the guest itself may read there (least 2) or write (3).
+// The same, when the guest itself may read there (least 2) or write (3) as the
+// page is now: a frame others may hold is not to be written to.
 fn at_for(m: Span, a: Int, least: Int) -> Int = {
   let w = entry(m, a)
   if w > 0 then w + int.band(a, 65535)
-  else if w == 0 or w == -1 or code_in(w, a) < least then -1
+  else if w == 0 or w == -1 or code_in(w, a) < least or (least > 2 and shared(w)) then -1
   else {
     let f = frame_of(w)
     if f == 0 then -1 else f + int.band(a, 65535)
@@ -164,8 +163,9 @@ fn at_for(m: Span, a: Int, least: Int) -> Int = {
 fn entry(m: Span, a: Int) -> Int =
   if a < 4096 or a >= limit() then 0
   else {
-    let t = word(m, top() + int.bshr(a, 32) * 8)
-    if t == 0 then 0 else word(m, t + int.band(int.bshr(a, 16), 65535) * 8)
+    let middle = word(m, top() + int.bshr(a, 38) * 8)
+    let t = if middle == 0 then 0 else word(m, middle + int.band(int.bshr(a, 27), 2047) * 8)
+    if t == 0 then 0 else word(m, t + int.band(int.bshr(a, 16), 2047) * 8)
   }
 
 // The piece of a is the guest's, with a frame or not.
@@ -195,16 +195,48 @@ fn ready(mut m: Buf, a: Int) -> Bool = ready_for(m, a, 1)
 // The same, when the guest may do there what least says.
 fn ready_for(mut m: Buf, a: Int, least: Int) -> Bool = {
   let w = entry(m, a)
-  if w > 0 then true else if w == 0 or code_in(w, a) < least then false else if frame_of(w) != 0 then true else place(m, a)
+  if w > 0 then true else if w == 0 or code_in(w, a) < least then false else if frame_of(w) != 0 then least < 3 or own(m, a) else place(m, a)
+}
+
+// The page of a has a frame the kernel may write to, whatever the guest may do there.
+fn ready_to_write(mut m: Buf, a: Int) -> Bool = entry(m, a) > 0 or (ready(m, a) and own(m, a))
+
+// The page of a, which has a frame, has one no other space holds: a copy, if it
+// was one others hold too. False when there is room for no more frames.
+fn own(mut m: Buf, a: Int) -> Bool = {
+  let w = entry(m, a)
+  if not shared(w) then true
+  else {
+    let f = frame_of(w)
+    let mine = if frames.more(f) == 0 then f else frames.taken_to_fill()
+    if mine == 0 then false
+    else {
+      if mine != f then {
+        frames.copy_run(f, mine, frames.size())
+        let _ = frames.let_go(f)
+      }
+      let slot = slot_of(m, a)
+      bytes.put_int(m, slot, word_of(mine, codes_of(w)), I64Le)
+      forget(m, a)
+      forget_pieces(m, a)
+      true
+    }
+  }
 }
 
 fn slot_of(mut m: Buf, a: Int) -> Int = {
-  let top_slot = top() + int.bshr(a, 32) * 8
-  if word(m, top_slot) == 0 then {
-    let t = taken(m, 524288)
-    bytes.put_int(m, top_slot, t, I64Le)
+  let middle = below(m, top() + int.bshr(a, 38) * 8)
+  let t = below(m, middle + int.band(int.bshr(a, 27), 2047) * 8)
+  t + int.band(int.bshr(a, 16), 2047) * 8
+}
+
+// Where the table the word at at names starts, made now if there is none.
+fn below(mut m: Buf, at: Int) -> Int = {
+  if word(m, at) == 0 then {
+    let t = taken(m, table())
+    bytes.put_int(m, at, t, I64Le)
   }
-  word(m, top_slot) + int.band(int.bshr(a, 16), 65535) * 8
+  word(m, at)
 }
 
 // The pieces from lo up to hi become the guest's, to read and write; what
@@ -235,7 +267,8 @@ fn coded(mut m: Buf, lo: Int, hi: Int, code: Int) -> Unit =
       }
     }
     else {
-      let now = word_of(frame_of(had), codes)
+      let mine = word_of(frame_of(had), codes)
+      let now = if shared(had) then as_shared(mine) else mine
       if now != had then {
         let slot = slot_of(m, a)
         bytes.put_int(m, slot, now, I64Le)
@@ -256,7 +289,7 @@ fn zero(mut m: Buf, lo: Int, hi: Int) -> Unit =
         let slot = slot_of(m, a)
         bytes.put_int(m, slot, word_of(0, codes_of(w)), I64Le)
       }
-      else frames.zero(f + int.band(a, 65535), end - a)
+      else if own(m, a) then frames.zero(frame_of(entry(m, a)) + int.band(a, 65535), end - a)
     }
   }
 
@@ -270,7 +303,7 @@ fn whole(m: Bytes, a: Int, n: Int) -> Bool = n >= 0 and int.band(a, 65535) + n <
 
 // A fresh space: no table but the top one, no frame.
 fn fresh(least: Int) -> Bytes = {
-  var m = bytes.thaw(pool.blank(int.max(least, first() + 16 * 65536)))
+  var m = bytes.thaw(pool.blank(int.max(least, first() + 9 * table())))
   bytes.put_int(m, next_at(), first(), I64Le)
   bytes.freeze(m)
 }
@@ -281,7 +314,7 @@ fn fresh(least: Int) -> Bytes = {
 fn roomy(mut m: Buf, n: Int) -> Unit = {
   let next = word(m, next_at())
   if next + n > bytes.len(m) then {
-    var wide = bytes.thaw(pool.blank(int.max(bytes.len(m) * 2, next + n + 16 * 65536)))
+    var wide = bytes.thaw(pool.blank(int.max(bytes.len(m) * 2, next + n)))
     var k = 0
     while k < next {
       let piece = int.min(1048576, next - k)
@@ -313,7 +346,6 @@ fn place(mut m: Buf, a: Int) -> Bool =
     if f == 0 then false
     else {
       bytes.put_int(m, slot, word_of(f, if codes == 0 then ALL_PIECES else codes), I64Le)
-      noted(m, slot)
       bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
       true
     }
@@ -338,14 +370,12 @@ fn used(m: Span) -> Int = word(m, next_at())
 // How many frames the space holds.
 fn held(m: Span) -> Int = word(m, held_at())
 
-// Where in the block each word that names a frame is. The lower tables are
-// all the block holds past first(), each 524288 bytes.
+// Where in the block each word that names a frame is.
 fn slots(m: Span) -> List[Int] = {
   var out: List[Int] = []
-  for i in 0..<tables(m) {
-    var at = part_from(m, i)
-    let end = part_to(m, i)
-    while at < end {
+  for (_, t) in lowest(m) {
+    var at = t
+    while at < t + table() {
       if frame_of(word(m, at)) != 0 then out = out + [at]
       at = at + 8
     }
@@ -353,46 +383,26 @@ fn slots(m: Span) -> List[Int] = {
   out
 }
 
-// A copy of the whole space, for fork: the same table, and a copy of every
-// frame. The copy remembers no pages: those name the frames of m.
-fn copied(m: Span) -> Bytes = {
-  let next = word(m, next_at())
-  var out = bytes.thaw(pool.blank(bytes.len(m)))
-  bytes.copy_from(out, m, 0, 0, next)
-  bytes.copy_from(out, bytes.zeros(4096), remembered(), 0, 4096)
-  bytes.copy_from(out, bytes.zeros(8192), remembered_to_write(), 0, 8192)
-  var kept = 0
-  // Frames that lie one after another, and whose copies do too, are copied
-  // in one piece: from is where such a run starts, to where its copy does.
-  var from = 0
-  var to = 0
-  var n = 0
-  for i in 0..<tables(m) {
-    var at = part_from(m, i)
-    let end = part_to(m, i)
-    while at < end {
+// A copy of the whole space, for fork: the same table, and the same frames,
+// which from now on are copied when either space writes to one. What m
+// remembers as to be written to it forgets; what may be read may be in both.
+fn copied(mut m: Buf) -> Bytes = {
+  for (_, t) in lowest(m) {
+    var at = t
+    while at < t + table() {
       let w = word(m, at)
       let f = frame_of(w)
       if f != 0 then {
-        let mine = frames.taken_to_fill()
-        if mine == 0 then bytes.put_int(out, at, word_of(0, codes_of(w)), I64Le)
-        else {
-          if n > 0 and f == from + n and mine == to + n then n = n + frames.size()
-          else {
-            if n > 0 then frames.copy_run(from, to, n)
-            from = f
-            to = mine
-            n = frames.size()
-          }
-          bytes.put_int(out, at, word_of(mine, codes_of(w)), I64Le)
-          kept = kept + 1
-        }
+        frames.shared(f)
+        if not shared(w) then bytes.put_int(m, at, as_shared(w), I64Le)
       }
       at = at + 8
     }
   }
-  if n > 0 then frames.copy_run(from, to, n)
-  bytes.put_int(out, held_at(), kept, I64Le)
+  bytes.copy_from(m, bytes.zeros(8192), remembered_to_write(), 0, 8192)
+  let next = word(m, next_at())
+  var out = bytes.thaw(pool.blank(bytes.len(m)))
+  bytes.copy_from(out, m, 0, 0, next)
   bytes.freeze(out)
 }
 
@@ -488,12 +498,11 @@ fn given_back(mut m: Buf) -> Unit =
     let n = word(m, next_at())
     var lo = 0
     var hi = 0
-    for i in 0..<tables(m) {
-      var at = part_from(m, i)
-      let end = part_to(m, i)
-      while at < end {
+    for (_, t) in lowest(m) {
+      var at = t
+      while at < t + table() {
         let f = frame_of(word(m, at))
-        if f != 0 then {
+        if f != 0 and frames.let_go(f) then {
           if hi > lo and f == hi then hi = hi + frames.size()
           else if hi > lo and f + frames.size() == lo then lo = f
           else {
@@ -512,22 +521,56 @@ fn given_back(mut m: Buf) -> Unit =
     pool.spare(bytes.freeze(out))
   }
 
-test "a copy of a space has frames of its own, and the space's are given back with it" {
+test "a copy of a space has the space's frames, and one of its own for a page either writes to" {
   var m = bytes.thaw(fresh(0))
-  assert(place(m, 131072))
+  assert(place(m, 131072) and place(m, 196608))
   frames.set_u8(at(m, 131072), 5)
   let before = frames.held()
   var c = bytes.thaw(copied(m))
+  assert_eq(frames.held(), before)
+  assert_eq(at(c, 131072), at(m, 131072))
+  // It may be read as it is, and written to once it is the space's own.
+  assert(at_for(c, 131072, 2) >= 0)
+  assert_eq(at_for(c, 131072, 3), -1)
+  assert(ready_for(c, 131072, 3))
   assert_eq(frames.held(), before + 1)
-  assert(at(c, 131072) != at(m, 131072))
-  assert_eq(frames.u8(at(c, 131072)), 5)
-  frames.set_u8(at(c, 131072), 6)
+  frames.set_u8(at_for(c, 131072, 3), 6)
   assert_eq(frames.u8(at(m, 131072)), 5)
+  // The one left with a frame alone keeps it.
+  let f = at(m, 131072)
+  assert(ready_to_write(m, 131072))
+  assert_eq(at(m, 131072), f)
+  assert_eq(entry(m, 131072), f)
+  assert_eq(frames.held(), before + 1)
   given_back(c)
   assert_eq(frames.held(), before)
+  given_back(m)
+  assert_eq(frames.held(), before - 2)
 }
 
-test "a space's frames are found in every lower table, in the part that names them" {
+test "rights that change stay with a frame two spaces hold, and part of it is zeroed for one alone" {
+  var m = bytes.thaw(fresh(0))
+  assert(place(m, 131072))
+  frames.set_i64(at(m, 131072), 5)
+  frames.set_i64(at(m, 135168), 6)
+  var c = bytes.thaw(copied(m))
+  coded(c, 131072, 135168, 2)
+  assert_eq(at(c, 131072), at(m, 131072))
+  assert_eq(code(c, 131072), 2)
+  assert_eq(code(c, 135168), 3)
+  assert_eq(at_for(c, 135168, 3), -1)
+  zero(c, 131072, 135168)
+  assert_eq(frames.i64(at(c, 131072)), 0)
+  assert_eq(frames.i64(at(c, 135168)), 6)
+  assert_eq(frames.i64(at(m, 131072)), 5)
+  zero(m, 131072, 196608)
+  assert(not has(m, 131072))
+  assert_eq(entry(m, 131072), -1)
+  given_back(c)
+  given_back(m)
+}
+
+test "a space's frames are found in every lower table" {
   var m = bytes.thaw(fresh(0))
   let before = frames.held()
   let far = 4294967296 * 3
@@ -541,7 +584,7 @@ test "a space's frames are found in every lower table, in the part that names th
   assert_eq(list.len(slots(m)), 3)
   frames.set_u8(at(m, far + 65536 * 40000 + 9), 4)
   var c = bytes.thaw(copied(m))
-  assert_eq(frames.held(), before + 6)
+  assert_eq(frames.held(), before + 3)
   assert_eq(held(c), 3)
   assert_eq(frames.u8(at(c, far + 65536 * 40000 + 9)), 4)
   assert(has(c, far + 65536 * 7))
@@ -571,6 +614,7 @@ test "a piece of a page has rights of its own, and what it holds outlives them" 
   assert_eq(frames.u8(at(c, 135168)), 7)
   given_back(c)
   coded(m, 135168, 139264, 3)
+  assert(ready_for(m, 131072, 3))
   assert(entry(m, 131072) > 0)
   assert_eq(frames.u8(at(m, 135168)), 7)
 }

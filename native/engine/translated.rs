@@ -353,9 +353,14 @@ impl Drop for Translated {
 }
 
 impl Translated {
-    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), keeps: Keeps) -> Self {
+    pub(super) fn kept_in(dir: Option<&Path>, flags: (bool, bool), keeps: Keeps, kernel: &[u8]) -> Self {
         let mut made = Translated::default();
-        made.kept = dir.map(|dir| dir.join(keeps.dir()));
+        made.kept = dir.map(|dir| dir.join(keeps.dir(kernel)));
+        if let (Some(dir), Some(kept)) = (dir, &made.kept) {
+            if !kept.exists() {
+                forget_old(dir);
+            }
+        }
         made.flags = flags;
         made.keeps = keeps;
         made
@@ -461,18 +466,51 @@ impl Keeps {
         }
     }
 
-    /// Where what is translated for such a kernel is kept: it is not for another.
-    fn dir(self) -> &'static str {
-        match self {
-            Keeps::Together => "translated-12",
-            Keeps::Wide => "translated-12-wide",
-        }
+    /// Where what this kernel translates is kept. Translated code reads what
+    /// the kernel that made it laid out, so it is for that very kernel: the name
+    /// has a part of its digest.
+    fn dir(self, kernel: &[u8]) -> String {
+        let digest = compiled::written(&compiled::mark(kernel));
+        let wide = if self == Keeps::Wide { WIDE_KEPT } else { "" };
+        format!("{KEPT}{}{wide}", &digest[..16])
     }
 
-    const ALL: [Keeps; 2] = [Keeps::Together, Keeps::Wide];
-
     fn of_dir(dir: &Path) -> Keeps {
-        Keeps::ALL.into_iter().find(|keeps| dir.ends_with(keeps.dir())).unwrap_or(Keeps::Together)
+        match dir.file_name().and_then(|name| name.to_str()) {
+            Some(name) if name.ends_with(WIDE_KEPT) => Keeps::Wide,
+            _ => Keeps::Together,
+        }
+    }
+}
+
+const KEPT: &str = "translated-";
+const WIDE_KEPT: &str = "-wide";
+
+/// What kernels translated and is kept in a directory of compiled code.
+fn all_kept(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().filter_map(|entry| entry.ok());
+    entries.filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with(KEPT))).map(|entry| entry.path()).collect()
+}
+
+/// What one kernel translated, when dir is that, and else all that is in dir.
+pub(super) fn kept_at(dir: &Path) -> Vec<PathBuf> {
+    match dir.file_name().and_then(|name| name.to_str()) {
+        Some(name) if name.starts_with(KEPT) => vec![dir.to_path_buf()],
+        _ => all_kept(dir),
+    }
+}
+
+/// A kernel that starts to keep what it translates forgets what others kept
+/// and have added nothing to for this long: they are of versions of nautra
+/// nobody runs any more, or could not be read again.
+const FORGOTTEN_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+fn forget_old(dir: &Path) {
+    for kept in all_kept(dir) {
+        let changed = [kept.join("index"), kept.clone()].iter().filter_map(|dir| dir.metadata().ok()?.modified().ok()).max();
+        if changed.and_then(|at| at.elapsed().ok()).is_some_and(|age| age > FORGOTTEN_AFTER) {
+            let _ = std::fs::remove_dir_all(&kept);
+        }
     }
 }
 
@@ -520,26 +558,25 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
 }
 
 /// Where guest address `at` is among the frames: the kernel's block for the
-/// space holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at
-/// 65536 with one entry for every 4 GiB, each naming a table with one entry
-/// for every page, each naming the page's frame. None for a page with no frame.
+/// space holds its tables (kernel/src/pages.almd), a top one at 16384 with an
+/// entry for every 256 GiB, each naming one with an entry for every 128 MiB,
+/// each naming one with an entry for every page of 64 KiB, which names the
+/// page's frame. None for a page with no frame.
 fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     if !(4096..1 << 48).contains(&at) {
         return None;
     }
     let entry = |at: usize| guest.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    let lower = entry(65536 + (at >> 32) as usize * 8)?;
-    if lower <= 0 {
-        return None;
-    }
-    let frame = entry(usize::try_from(lower).ok()? + ((at >> 16) & 65535) as usize * 8)?;
+    let below = |table: i64, index: u64| if table <= 0 { None } else { entry(usize::try_from(table).ok()? + index as usize * 8) };
+    let lower = below(below(TOP_TABLE, at >> 38)?, (at >> 27) & 2047)?;
+    let frame = below(lower, (at >> 16) & 2047)?;
     let offset = (at & 65535) as usize;
     if frame > 0 {
         return Some(usize::try_from(frame).ok()? + offset);
     }
-    // A page whose 4 KiB pieces differ in rights: its frame's number in the 31
-    // bits below the sign (all ones for none), and two bits for each piece,
-    // 2 or 3 where the guest may read.
+    // A page whose 4 KiB pieces differ in rights, or whose frame another space
+    // may hold too: its frame's number in bits 32 to 61 (all ones for none), and
+    // two bits for each piece, 2 or 3 where the guest may read.
     let number = (frame >> 32) & NO_FRAME;
     let may = (frame >> ((offset >> 12) * 2)) & 3;
     if frame == 0 || number == NO_FRAME || may < 2 {
@@ -548,8 +585,9 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     Some(usize::try_from(number).ok()? * 65536 + FRAMES_PAST + offset)
 }
 
-/// pages.NO_FRAME and frames.PAST of the kernel.
-const NO_FRAME: i64 = (1 << 31) - 1;
+/// pages.top(), pages.NO_FRAME and frames.PAST of the kernel.
+const TOP_TABLE: i64 = 16384;
+const NO_FRAME: i64 = (1 << 30) - 1;
 const FRAMES_PAST: usize = 4;
 
 fn guest_digest(guest: &[u8], frames: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
@@ -989,8 +1027,10 @@ fn seeded() {
 }
 
 fn seed(from: &Path, to: &Path) {
-    for kept in Keeps::ALL.map(Keeps::dir).into_iter().filter(|kept| from.join(kept).exists()) {
-        seed_kept(&from.join(kept), &to.join(kept));
+    for kept in all_kept(from) {
+        if let Some(name) = kept.file_name() {
+            seed_kept(&kept, &to.join(name));
+        }
     }
 }
 

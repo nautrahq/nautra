@@ -47,7 +47,7 @@ fn at_i64(m: Span, a: Int) -> Int = little(m, a, 8)
 
 fn put_little(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
   for k in 0..<n {
-    if pages.ready(m, a + k) then {
+    if pages.ready_to_write(m, a + k) then {
       let at = pages.at(m, a + k)
       frames.set_u8(at, int.bshr(v, k * 8))
     }
@@ -71,7 +71,7 @@ fn span(m: Span, a: Int, end: Int) -> Bytes = {
 // n bytes of src from from, written to the guest at a, a page at a time.
 fn copy_in(mut m: Buf, a: Int, src: Span, from: Int, n: Int) -> Unit =
   for (lo, hi) in pages.spans(a, a + n) {
-    if pages.ready(m, lo) then {
+    if pages.ready_to_write(m, lo) then {
       let at = pages.at(m, lo)
       frames.write(at, src, from + lo - a, hi - lo)
     }

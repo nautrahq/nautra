@@ -68,6 +68,11 @@ var FREE: Int = 0
 
 var GENTLE: Bool = true
 
+// How many more spaces than one hold each frame, 4 bytes for each: a fork gives
+// the new space the frames of the old one, and a frame is copied when one of
+// them writes to it (pages.own). As long as the frames it was ever asked to count.
+var MORE: Buf = bytes.buf(0)
+
 fn size() -> Int = 65536
 
 // The most bytes the frames of all spaces may take together. In the kernel's
@@ -200,8 +205,27 @@ fn given_run(lo: Int, hi: Int) -> Unit =
     spare(lo, hi, false)
   }
 
-// A frame is given back.
-fn given(f: Int) -> Unit = given_run(f, f + size())
+// A frame is given back, unless another space holds it.
+fn given(f: Int) -> Unit = if let_go(f) then given_run(f, f + size())
+
+fn more(f: Int) -> Int = bytes.try_get_int(MORE, f / 65536 * 4, U32Le) ?? 0
+
+// One more space holds the frame.
+fn shared(f: Int) -> Unit = {
+  let at = f / 65536 * 4
+  if at + 4 > bytes.len(MORE) then {
+    let _ = bytes.try_grow(MORE, int.max(bytes.len(MORE), at + 4096 - bytes.len(MORE)))
+  }
+  bytes.put_int(MORE, at, more(f) + 1, U32Le)
+}
+
+// One space less holds the frame. True when that was the last, which has then
+// to give it back.
+fn let_go(f: Int) -> Bool = {
+  let n = more(f)
+  if n > 0 then bytes.put_int(MORE, f / 65536 * 4, n - 1, U32Le)
+  n == 0
+}
 
 // The n bytes of frames from to become a copy of the n at from.
 fn copy_run(from: Int, to: Int, n: Int) -> Unit = bytes.copy_within(FRAMES, from, from + n, to)
@@ -269,6 +293,16 @@ test "frames given back as a run are zeros again and are taken lowest first" {
   given(c)
   given(b)
   given(a)
+}
+
+test "a frame two spaces hold is given back with the second" {
+  let a = taken()
+  let held = HELD
+  shared(a)
+  given(a)
+  assert_eq(HELD, held)
+  given(a)
+  assert_eq(HELD, held - 1)
 }
 
 test "spare frames that touch are one run, and the run given back last is taken first" {

@@ -21,21 +21,15 @@ fn touched(m: Span) -> List[(Int, Int)] = {
   var out: List[(Int, Int)] = []
   var from = 0
   var end = 0
-  for k in 0..<65536 {
-    let t = pages.word(m, pages.top() + k * 8)
-    if t != 0 then {
-      let i = (t - pages.first()) / 524288
-      var at = pages.part_from(m, i)
-      while at < pages.part_to(m, i) {
-        if pages.word(m, at) > 0 then {
-          let a = k * 4294967296 + (at - t) / 8 * pages.size()
-          if a != end then {
-            if end > from then out = out + [(from, end - from)]
-            from = a
-          }
-          end = a + pages.size()
+  for (base, t) in pages.lowest(m) {
+    for k in 0..<pages.wide() {
+      if pages.frame_of(pages.word(m, t + k * 8)) != 0 then {
+        let a = base + k * pages.size()
+        if a != end then {
+          if end > from then out = out + [(from, end - from)]
+          from = a
         }
-        at = at + 8
+        end = a + pages.size()
       }
     }
   }

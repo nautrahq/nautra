@@ -518,6 +518,21 @@ if os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") > 12 << 30:
 else:
     print("skip a guest of 4.5 GiB: this machine has too little memory")
 
-index = home / "cache/compiled/translated-12/index"
+stores = home / "cache/compiled"
+index = next(stores.glob("translated-*/index"), home / "none")
+# The same kernel with a section of no meaning is another kernel: what the first
+# translated is not for it.
+other = work / "other.wasm"
+other.write_bytes((pathlib.Path(__file__).resolve().parent.parent / "native/engine/kernel.wasm").read_bytes() + b"\x00\x06\x05other")
+old = stores / "translated-old"
+(old / "index").mkdir(parents=True)
+for path in (old / "index", old):
+    os.utime(path, (time.time() - 40 * 86400,) * 2)
+before = {path.name for path in stores.glob("translated-*")}
+env["NAUTRA_KERNEL_WASM"] = str(other)
+code, out, err, _ = run(image, "python3", "-c", "print(sum(range(3000000)))")
+del env["NAUTRA_KERNEL_WASM"]
+after = {path.name for path in stores.glob("translated-*")}
+expect("another kernel keeps what it translates apart, and what nobody used for a month is forgotten", code == 0 and out == "4499998500000\n" and len(after - before) == 1 and before - after == {"translated-old"}, (code, out, err, before, after))
 print(f"     the index of translated code: {sum(len(f.read_bytes().splitlines()) for f in index.iterdir() if f.is_file())} lines, {sum(f.stat().st_size for f in index.iterdir()) >> 20} MiB" if index.is_dir() else "     no index of translated code")
 sys.exit(f"{len(failed)} failed: {failed}" if failed else 0)

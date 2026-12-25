@@ -74,6 +74,10 @@ Releases before this file was started are described on the
 
 ### Changed
 
+- In a Linux guest `fork` no longer copies a process's memory: the two share
+  it until one writes. A Python process of 30 MB forks in 0.2 ms rather than
+  0.9, and 200 such processes at once take 470 MiB, where they did not fit in
+  2 GiB. What the kernel keeps for each process went from some 3 MB to 0.2.
 - **Breaking.** The container image and the example image are published as
   `ghcr.io/nautrahq/nautra` and `ghcr.io/nautrahq/hello` from this version on,
   and `nautra build --platform` starts from the first. Versions up to 0.8.0
@@ -113,6 +117,11 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- What nautra translated of a Linux image's code is used again only by the
+  very version of nautra's kernel that made it. Before, a number written by
+  hand told the versions apart, and one that was not raised in time let a
+  guest end at once with `trapped: error while executing`. Translations nobody
+  used for 30 days are removed.
 - Memory in a Linux guest has the rights it was given, 4 KiB at a time. Before,
   a page that was read-only or not to be touched (`PROT_READ`, `PROT_NONE`)
   could be written, and a small hole could be read. `/proc/PID/maps` shows what
