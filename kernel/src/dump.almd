@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+// What a process that a signal ends leaves for a debugger, where it may
+// (RLIMIT_CORE): a file named core in its directory, an ELF file with its
+// threads' registers and every page it had touched.
+import self.aside
+import self.nodes
+import self.pages
+import self.pool
+import self.rights
+import self.state
+import self.trace
+import self.user
+import self.vfs
+
+// The signals that leave one: QUIT, ILL, TRAP, ABRT, BUS, FPE, SEGV, XCPU,
+// XFSZ and SYS.
+fn leaves(sig: Int) -> Bool = list.contains([3, 4, 5, 6, 7, 8, 11, 24, 25, 31], sig)
+
+// The stretches of a space that have been touched, as (address, length).
+fn touched(m: Span) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  var from = 0
+  var end = 0
+  for k in 0..<65536 {
+    let t = pages.word(m, pages.top() + k * 8)
+    if t != 0 then {
+      let i = (t - pages.first()) / 524288
+      var at = pages.part_from(m, i)
+      while at < pages.part_to(m, i) {
+        if pages.word(m, at) > 0 then {
+          let a = k * 4294967296 + (at - t) / 8 * pages.size()
+          if a != end then {
+            if end > from then out = out + [(from, end - from)]
+            from = a
+          }
+          end = a + pages.size()
+        }
+        at = at + 8
+      }
+    }
+  }
+  if end > from then out + [(from, end - from)] else out
+}
+
+fn note(kind: Int, data: Bytes) -> Bytes =
+  user.words([5, bytes.len(data), kind]) + bytes.from_string("CORE") + bytes.zeros(4) + data + bytes.zeros((4 - bytes.len(data) % 4) % 4)
+
+fn micros(ns: Int) -> Bytes = user.longs([ns / 1000000000, ns % 1000000000 / 1000])
+
+// struct elf_prstatus: a thread's signal, numbers, times and registers.
+fn thread_note(p: state.Proc, t: Int, sig: Int) -> Bytes = {
+  let q = state.thread(t)
+  let kin = aside.row(aside.children_spent(), p.pid)
+  let times = micros(p.spent) + micros(p.served) + micros(list.first(kin) ?? 0) + micros(list.get(kin, 1) ?? 0)
+  note(1, user.words([sig, 0, 0, sig]) + user.longs([q.pending, q.mask]) + user.words([t, p.ppid, p.pgid, p.sid]) + times + (trace.part(q.regs, 1) ?? bytes.zeros(272)) + user.words([1, 0]))
+    + note(2, trace.part(q.regs, 2) ?? bytes.zeros(528))
+}
+
+fn fixed(b: Bytes, n: Int) -> Bytes = bytes.slice(b, 0, int.min(bytes.len(b), n - 1)) + bytes.zeros(n - int.min(bytes.len(b), n - 1))
+
+// struct elf_prpsinfo: the process by name.
+fn process_note(p: state.Proc) -> Bytes = {
+  let line = bytes.from_list(bytes.to_list(bytes.slice(p.args, 0, int.min(bytes.len(p.args), 79))) |> list.map((c) => if c == 0 then 32 else c))
+  note(3, bytes.from_list([0, 82, 0, 0, 0, 0, 0, 0]) + user.longs([0]) + user.words([p.uid, p.gid, p.pid, p.ppid, p.pgid, p.sid]) + fixed(bytes.from_string(state.me().name), 16) + fixed(line, 80))
+}
+
+fn head(kind: Int, off: Int, at: Int, size: Int, align: Int) -> Bytes =
+  user.words([kind, if kind == 1 then 7 else 0]) + user.longs([off, at, 0, size, if kind == 1 then size else 0, align])
+
+// The file up to its pages: what it is, where each part of it lies, the notes.
+fn front(p: state.Proc, sig: Int, all: List[(Int, Int)]) -> Bytes = {
+  let me = state.tid()
+  let others = state.threads_of(p.pid) |> list.filter((t) => t != me)
+  let first = thread_note(p, me, sig) + process_note(p) + note(6, user.longs(aside.row(aside.started_with(), p.pid)))
+  let notes = others |> list.fold(first, (acc, t) => acc + thread_note(p, t, sig))
+  let from = 64 + 56 * (list.len(all) + 1)
+  let pages_from = user.page(from + bytes.len(notes))
+  var off = pages_from
+  var heads = head(4, from, 0, bytes.len(notes), 4)
+  for (a, n) in all {
+    heads = heads + head(1, off, a, n, 4096)
+    off = off + n
+  }
+  var out = bytes.buf(pages_from)
+  let elf = bytes.from_list([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 183, 0, 1, 0, 0, 0]) + user.longs([0, 64, 0]) + user.words([0]) + bytes.from_list([64, 0, 56, 0]) + user.words([list.len(all) + 1, 0])
+  bytes.copy_from(out, elf + heads + notes, 0, 0, from + bytes.len(notes))
+  bytes.freeze(out)
+}
+
+// The file to write to: a new one, or a plain one of the caller's own there.
+fn place() -> (Int, Int) = {
+  let dir = state.us().cwd
+  let had = vfs.child(dir, "core")
+  let n = vfs.node(had)
+  if had == 0 then (match vfs.create(dir, "core", nodes.blank(nodes.regular(), 384), state.now()) {
+    ok(ino) => (dir, ino),
+    err(_) => (dir, 0),
+  })
+  else if n.kind != nodes.regular() or n.nlink > 1 or n.uid != rights.filer().euid or vfs.frozen(dir) or not vfs.may(n, 2) then (dir, 0)
+  else {
+    nodes.resize(had, 0, state.now())
+    (dir, had)
+  }
+}
+
+// Whether a core was left for the signal that ends the caller.
+fn left(m: Span, sig: Int) -> Bool = {
+  let p = state.us()
+  let most = list.get(aside.row(aside.limits(), p.pid), 8) ?? 0
+  let all = if leaves(sig) and (most < 0 or most >= 4096) then touched(m) else []
+  let whole = list.fold(all, 0, (n, (_, len)) => n + len) + 1048576
+  let limit = if most < 0 then whole else int.min(most, whole)
+  if all == [] or aside.first(aside.undumped(), p.pid) != 0 or not pool.can(limit) then false
+  else match place() {
+    (_, 0) => false,
+    (dir, ino) => {
+      let start = front(p, sig, all)
+      nodes.write(ino, 0, start, 0, int.min(bytes.len(start), limit), state.now())
+      var at = bytes.len(start)
+      for (a, len) in all {
+        for (lo, hi) in pages.spans(a, a + len) {
+          let n = int.min(hi - lo, limit - at)
+          if n > 0 then nodes.write(ino, at, user.span(m, lo, lo + n), 0, n, state.now())
+          at = at + hi - lo
+        }
+      }
+      vfs.saved(dir, "core", ino)
+      true
+    },
+  }
+}
+
+test "a core names its threads and holds the pages that were touched" {
+  vfs.start()
+  state.start()
+  aside.start()
+  state.put_proc({ ...state.no_one(), pid: 1, cwd: 1, caps: rights.most(), args: bytes.from_string("a\u{0}b\u{0}") })
+  state.put_thread({ ...state.no_thread(), tid: 1, pid: 1, regs: bytes.zeros(1024), name: "a" })
+  state.become(1)
+  var m = bytes.thaw(pages.fresh(0))
+  pages.mark(m, 65536, 65536 * 4)
+  user.set_u32(m, 65536, 77)
+  user.set_u32(m, 131072, 88)
+  pages.mark(m, 4294967296, 4294967296 + 65536)
+  user.set_u32(m, 4294967296, 99)
+  assert_eq(touched(m), [(65536, 131072), (4294967296, 65536)])
+  assert(not left(m, 11))
+  aside.put(aside.limits(), 1, list.repeat(-1, 32))
+  assert(not left(m, 15))
+  assert(left(m, 11))
+  let core = nodes.contents(vfs.at("/core"))
+  let long = (at: Int) => bytes.try_get_int(core, at, I64Le) ?? 0
+  assert_eq(bytes.try_get_int(core, 16, U16Le), some(4))
+  assert_eq(bytes.try_get_int(core, 56, U16Le), some(3))
+  assert_eq(bytes.try_get_int(core, long(64 + 56 + 8), U32Le), some(77))
+  assert_eq(bytes.try_get_int(core, long(64 + 112 + 8), U32Le), some(99))
+  assert_eq(bytes.len(core), long(64 + 112 + 8) + 65536)
+  aside.put(aside.limits(), 1, list.repeat(4096, 32))
+  assert(left(m, 6))
+  assert_eq(nodes.get(vfs.at("/core")).size, 4096)
+}

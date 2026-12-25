@@ -1,6 +1,7 @@
 import self.aio
 import self.aside
 import self.cpu
+import self.dump
 import self.elf
 import self.files
 import self.frames
@@ -1451,7 +1452,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if died != 0 then {
         let one = state.pid() == 1
         let was = state.space(held)
-        if end_process(m, died)! then {
+        if end_process(m, if dump.left(m, died) then died + 128 else died)! then {
           pages.given_back(m)
           m = bytes.new_buf()
         }
