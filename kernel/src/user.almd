@@ -9,7 +9,9 @@ fn vacated(m: Bytes, from: Int, to: Int) -> Bool = pool.vacated(m, from, to)
 // The guest's bytes from from up to to read as zeros; whole pages give their frames back.
 fn clear(mut m: Buf, from: Int, to: Int) -> Unit = pages.zero(m, int.max(from, 4096), to)
 
-// Every read and write of a guest's memory made for a system call goes through these, each
+// Every read and write of a guest's memory made for a system call goes through these, after
+// fits or takes has said the guest may do it itself. The kernel's own work, such as loading a
+// file into a read-only mapping, asks neither. Each
 // looking its address up in the space's table of pages (pages.almd). A page that is the guest's
 // but has never been touched reads as zeros and is given a frame when it is written.
 fn byte_of(m: Span, a: Int) -> Int = {
@@ -88,22 +90,25 @@ fn cstring(m: Span, a: Int) -> Option[String] = match text_at(m, a, 4096) {
 }
 
 fn text_at(m: Span, a: Int, most: Int) -> Option[Bytes] =
-  if a < 4096 or not pages.mapped(m, a) then none
+  if a < 4096 or pages.code(m, a) < 2 then none
   else {
     var end = a
-    while end < a + most and pages.mapped(m, end) and byte_of(m, end) != 0 {
+    while end < a + most and pages.code(m, end) >= 2 and byte_of(m, end) != 0 {
       end = end + 1
     }
-    if end == a + most or not pages.mapped(m, end) then none else some(span(m, a, end))
+    if end == a + most or pages.code(m, end) < 2 then none else some(span(m, a, end))
   }
 
-// n bytes at a are the guest's. Nothing is read or written for a length of 0, so any address
+// n bytes at a are the guest's to read. Nothing is read or written for a length of 0, so any address
 // will do, as Linux's access_ok has it: node writes a child's empty output with write(2, NULL, 0)
 // and expects 0, not EFAULT.
-fn fits(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_mapped(m, a, a + n))
+fn fits(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_for(m, a, a + n, 2))
+
+// n bytes at a are the guest's to write, so a call may put its answer there.
+fn takes(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_for(m, a, a + n, 3))
 
 fn give(mut m: Buf, a: Int, b: Span) -> Bool =
-  if not fits(m, a, bytes.len(b)) then false
+  if not takes(m, a, bytes.len(b)) then false
   else {
     copy_in(m, a, b, 0, bytes.len(b))
     true
@@ -123,13 +128,20 @@ fn signed(v: Int) -> Int = {
 }
 
 fn give_word(mut m: Buf, a: Int, v: Int) -> Bool =
-  if fits(m, a, 4) then {
+  if takes(m, a, 4) then {
     set_u32(m, a, int.band(v, 4294967295))
     true
   } else false
 
 fn give_long(mut m: Buf, a: Int, v: Int) -> Bool =
-  if fits(m, a, 8) then {
+  if takes(m, a, 8) then {
+    set_i64(m, a, v)
+    true
+  } else false
+
+// What a tracer writes: a program's own code too, which the program may not.
+fn poke_long(mut m: Buf, a: Int, v: Int) -> Bool =
+  if a >= 4096 and pages.all_mapped(m, a, a + 8) then {
     set_i64(m, a, v)
     true
   } else false

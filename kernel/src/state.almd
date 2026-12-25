@@ -1,3 +1,4 @@
+import self.areas
 import self.jit
 import self.room
 
@@ -7,7 +8,7 @@ type Desc = { kind: Int, ino: Int, at: Int, flags: Int, holders: Int, dir: Int, 
 
 type Region = { at: Int, size: Int, object: Int, off: Int, writes: Bool }
 
-type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region] }
+type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region], areas: List[areas.Area] }
 
 type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, exe: String, args: Bytes, uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int, umask: Int, handlers: Map[Int, Action], pending: Int, low: Int, high: Int, files: Int, hard: Int, state: Int, code: Int, told: Bool, lender: Int, born: Int, spent: Int, served: Int }
 
@@ -83,7 +84,7 @@ fn no_thread() -> Thread = { tid: 0, pid: 0, regs: bytes.new(), mask: 0, pending
 
 fn no_desc() -> Desc = { kind: -1, ino: 0, at: 0, flags: 0, holders: 0, dir: 0, name: "", id: 0, names: [], text: bytes.new() }
 
-fn no_space() -> Space = { users: 0, size: 0, brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] }
+fn no_space() -> Space = { users: 0, size: 0, brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [], areas: [] }
 
 var PROCS: Map[Int, Proc] = map.new()
 

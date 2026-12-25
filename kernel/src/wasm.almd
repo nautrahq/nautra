@@ -139,7 +139,7 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Byte
   uleb(codes, n + 1)
   var own = bytes.new_buf()
   uleb(own, 1)
-  uleb(own, 1)
+  uleb(own, 2)
   op(own, 126)
   bytes.append_bytes(own, helper)
   op(own, 11)

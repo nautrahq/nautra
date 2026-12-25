@@ -28,7 +28,7 @@ fn of(ctx: Int) -> Option[Context] = if ctx <= 0 or int.band(ctx, 4095) != 0 the
 // A context's number is the address of a page the library may look at for a
 // ring of results; it finds none there, and asks by system call.
 fn made(mut m: Buf, n: Int, at: Int) -> Int =
-  if not user.fits(m, at, 8) then -14
+  if not user.takes(m, at, 8) then -14
   else if user.long(m, at) != 0 or int.band(n, 4294967295) == 0 then -22
   else if int.band(n, 4294967295) > 65536 then -11
   else {
@@ -166,7 +166,7 @@ fn collected(mut m: Buf, ctx: Int, least: Int, most: Int, at: Int, timeout: Int)
         let n = int.min(list.len(c.done), most)
         let slept = if n >= least then 0 else state.pause(ns)
         if slept != 0 then slept
-        else if not user.fits(m, at, n * 32) then -14
+        else if not user.takes(m, at, n * 32) then -14
         else {
           let _ = user.give(m, at, user.longs(list.take(c.done, n) |> list.flat_map((d) => [d.data, d.block, d.result, 0])))
           CONTEXTS[key(ctx)] = { ...c, done: list.drop(c.done, n) }

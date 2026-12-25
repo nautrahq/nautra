@@ -94,7 +94,7 @@ fn put_memory(m: Bytes, s: state.Space) -> Unit = {
   let slots = pages.slots(m)
   var pieces = 0
   for slot in slots {
-    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    let f = pages.frame_of(bytes.try_get_int(m, slot, I64Le) ?? 0)
     for k in 0..<16 {
       if not frames.blank(f + k * 4096, 4096) then pieces = pieces + 1
     }
@@ -112,7 +112,7 @@ fn put_memory(m: Bytes, s: state.Space) -> Unit = {
   bytes.put_int(block, at, -1, I64Le)
   at = at + 8
   for slot in slots {
-    let f = bytes.try_get_int(m, slot, I64Le) ?? 0
+    let f = pages.frame_of(bytes.try_get_int(m, slot, I64Le) ?? 0)
     bytes.put_int(block, at, slot, I64Le)
     at = at + 8
     for k in 0..<16 {
@@ -140,10 +140,11 @@ fn take_memory() -> Bytes = {
     where = take()
   }
   bytes.copy_from(m, bytes.zeros(4096), pages.remembered(), 0, 4096)
+  bytes.copy_from(m, bytes.zeros(4096), pages.remembered_to_write(), 0, 4096)
   var slot = take()
   while slot >= 0 {
     let f = frames.taken()
-    bytes.put_int(m, slot, if f == 0 then -1 else f, I64Le)
+    bytes.put_int(m, slot, pages.word_of(f, pages.codes_of(bytes.try_get_int(m, slot, I64Le) ?? 0)), I64Le)
     if f != 0 then pages.noted(m, slot)
     var piece = take()
     while piece >= 0 {
@@ -242,6 +243,11 @@ fn put_state() -> Unit = {
     row([s, q.users, q.size, q.brk, q.floor, q.stack, q.top, q.high, q.peak])
     pairs(q.gaps)
     pairs(q.clean)
+    put(list.len(q.areas))
+    for a in q.areas {
+      row([a.lo, a.hi, a.rights, a.kind, a.ino, a.off])
+      put_text(a.name)
+    }
   }
   put(list.len(state.all_descs()))
   for d in state.all_descs() {
@@ -288,7 +294,12 @@ fn take_state() -> Unit = {
   for _ in 0..<take() {
     let v = take_row()
     let gaps = take_pairs()
-    state.put_space(nth(v, 0), { users: nth(v, 1), size: nth(v, 2), brk: nth(v, 3), floor: nth(v, 4), stack: nth(v, 5), top: nth(v, 6), high: nth(v, 7), peak: nth(v, 8), gaps: gaps, clean: take_pairs(), regions: [] })
+    let clean = take_pairs()
+    let shown = list.range(0, take()) |> list.map((_) => {
+      let a = take_row()
+      { lo: nth(a, 0), hi: nth(a, 1), rights: nth(a, 2), kind: nth(a, 3), ino: nth(a, 4), off: nth(a, 5), name: take_text() }
+    })
+    state.put_space(nth(v, 0), { users: nth(v, 1), size: nth(v, 2), brk: nth(v, 3), floor: nth(v, 4), stack: nth(v, 5), top: nth(v, 6), high: nth(v, 7), peak: nth(v, 8), gaps: gaps, clean: clean, regions: [], areas: shown })
   }
   for _ in 0..<take() {
     let v = take_row()
