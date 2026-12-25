@@ -66,6 +66,12 @@ Releases before this file was started are described on the
   refused with the same error, and Landlock says it is switched off. `kernel/check/posix.py` compares
   what the calls do with Linux in CI.
 
+- The browser's host of a Linux guest (`playground/nautra.mjs`) can serve a
+  page or an app that is no terminal: `shelf` is a directory of the guest's
+  that outlives the run, `output` and `input` pass bytes as they are, with
+  the output and the errors apart, and a layer given as `{ size, read }` is
+  read where it is, in the parts the kernel comes to.
+
 ### Changed
 
 - **Breaking.** The container image and the example image are published as
@@ -107,6 +113,12 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- The standard streams of a Linux run are pipes, as they are under Docker
+  without `-t`, and without `-i` the input is `/dev/null`; before, they were
+  character devices that no program knows. Input that arrives is told to a
+  program that waits for a change with `EPOLLET`, once for each arrival.
+  `epoll_ctl` refuses `/dev/null`, `/dev/zero` and `/dev/full` with `EPERM`,
+  and `/proc/sys/vm/mmap_min_addr` says 65536.
 - Claude Code, a program compiled with Bun, starts in a Linux
   guest. It asks that nothing be mapped at the lowest addresses, and nautra
   kept two instructions of its own there and said yes to `madvise` and `msync`

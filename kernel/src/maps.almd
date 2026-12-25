@@ -1,3 +1,4 @@
+import self.abi
 import self.jit
 import self.nodes
 import self.pages
@@ -5,14 +6,20 @@ import self.room
 import self.state
 import self.user
 
-fn base_of(s: state.Space) -> Int = s.stack + 8388608
+// Where mappings start: above the stack's room.
+fn base_of(s: state.Space) -> Int = s.stack + state.STACK_ROOM
 
-fn file_object(ino: Int) -> Int = 4398046511104 + ino
+// What processes share is numbered from 1; a file's inode is told from those
+// by lying above every number there will be.
+let FIRST_FILE = 4398046511104
 
-fn inode_of(object: Int) -> Int = if object >= 4398046511104 then object - 4398046511104 else 0
+fn file_object(ino: Int) -> Int = FIRST_FILE + ino
 
-// The highest address a mapping may end at: the 47 bits a Linux program's own half of the space has.
-fn reach() -> Int = 140737488355328
+fn inode_of(object: Int) -> Int = if object >= FIRST_FILE then object - FIRST_FILE else 0
+
+// The longest mapping processes can share: just under the 2 GiB that a 32-bit
+// memory's block of bytes may be.
+let SHARED_MOST = 2147418112
 
 fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
 
@@ -26,7 +33,7 @@ fn held_of(s: state.Space) -> Int = {
 fn grow(mut m: Buf, want: Int) -> Int = {
   let at = state.us().space
   let s = state.space(at)
-  if want < s.floor or want > s.stack - 65536 or not allowed(s, want - s.brk) then s.brk
+  if want < s.floor or want > s.stack - pages.size() or not allowed(s, want - s.brk) then s.brk
   else {
     if want > s.brk then {
       pages.mark(m, s.brk, want)
@@ -116,7 +123,7 @@ fn stored(m: Span, r: state.Region) -> Unit =
       let n = int.min(r.size, nodes.get(ino).size - r.off)
       var k = 0
       while k < n {
-        let run = int.min(4096, n - k)
+        let run = int.min(abi.PAGE_SIZE, n - k)
         let mine = user.span(m, r.at + k, r.at + k + run)
         if nodes.read(ino, r.off + k, run) != mine then nodes.write(ino, r.off + k, mine, 0, run, state.now())
         k = k + run
@@ -231,10 +238,10 @@ fn copied(to: Int) -> Unit =
 fn used(s: state.Space) -> List[(Int, Int)] = {
   let ends = (s.gaps |> list.map(((lo, _)) => lo)) + [s.top]
   let begins = [s.stack] + (s.gaps |> list.map(((_, hi)) => hi))
-  [(4096, user.page(s.brk))] + (list.zip(begins, ends) |> list.flat_map(((lo, hi)) => room.rest(s.clean, lo, hi)))
+  [(abi.PAGE_SIZE, user.page(s.brk))] + (list.zip(begins, ends) |> list.flat_map(((lo, hi)) => room.rest(s.clean, lo, hi)))
 }
 
-fn widened(mut m: Buf, s: state.Space, need: Int) -> Bool = need <= reach()
+fn widened(mut m: Buf, s: state.Space, need: Int) -> Bool = need <= abi.TASK_SIZE
 
 fn emptied_at(mut m: Buf, space: Int, at: Int, size: Int, reserved: Bool) -> Unit = {
   if reserved then pages.unmark(m, at, at + size) else pages.mark(m, at, at + size)
@@ -257,7 +264,7 @@ fn opened(mut m: Buf, at: Int, len: Int) -> Int = {
   let s = state.space(space)
   let left = room.without(s.clean, at, at + user.page(len))
   if left == s.clean then 0
-  else if not allowed(s, held_of({ ...s, clean: left }) - held_of(s)) or not widened(m, s, at + user.page(len)) then -12
+  else if not allowed(s, held_of({ ...s, clean: left }) - held_of(s)) or not widened(m, s, at + user.page(len)) then abi.ENOMEM
   else {
     pages.mark(m, at, at + user.page(len))
     state.put_space(space, { ...s, clean: left })
@@ -281,7 +288,7 @@ fn runs(from: Int, to: Int) -> Unit = {
 }
 
 fn unmap(mut m: Buf, at: Int, len: Int) -> Int =
-  if at < 0 or int.band(at, 4095) != 0 or len <= 0 then -22
+  if at < 0 or not abi.aligned(at) or len <= 0 then abi.EINVAL
   else {
     let s = state.us().space
     let to = at + user.page(len)
@@ -304,7 +311,7 @@ fn given_up(mut m: Buf, space: Int, at: Int, to: Int) -> Unit = {
 fn carried(mut m: Buf, from: Int, to: Int, size: Int) -> Unit = {
   var at = 0
   while at < size {
-    let n = int.min(65536, size - at)
+    let n = int.min(pages.size(), size - at)
     let some_of_it = user.span(m, from + at, from + at + n)
     user.copy_in(m, to + at, some_of_it, 0, n)
     at = at + n
@@ -312,36 +319,38 @@ fn carried(mut m: Buf, from: Int, to: Int, size: Int) -> Unit = {
 }
 
 fn placed(s: state.Space, want: Int, size: Int, fixed: Bool) -> Option[(Int, room.Room)] =
-  if not fixed then room.take(state.room_of(s), size, reach())
+  if not fixed then room.take(state.room_of(s), size, abi.TASK_SIZE)
   else if want < base_of(s) then some((want, state.room_of(s)))
   else some((want, room.claim(state.room_of(s), want, want + size)))
 
 fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int, off: Int) -> Int = {
   let size = user.page(len)
-  let fixed = int.band(flags, 1048592) != 0
-  let anonymous = int.band(flags, 32) != 0
-  let shared = int.band(flags, 3) == 1 or int.band(flags, 3) == 3
+  let fixed = abi.has(flags, abi.MAP_FIXED) or abi.has(flags, abi.MAP_FIXED_NOREPLACE)
+  let anonymous = abi.has(flags, abi.MAP_ANONYMOUS)
+  let kind = int.band(flags, abi.MAP_TYPE)
+  let shared = kind == abi.MAP_SHARED or kind == abi.MAP_SHARED_VALIDATE
+  let private_none = rights == abi.PROT_NONE and anonymous and not shared
   let at = state.us().space
   let s = state.space(at)
   let v = if anonymous then state.no_desc() else state.file(fd)
-  if len <= 0 or int.band(off, 4095) != 0 then -22
-  else if fixed and int.band(want, 4095) != 0 then -22
-  else if not anonymous and v.kind < 0 then -9
-  else if not anonymous and v.kind != state.file_kind() and v.kind != state.zero_kind() then -19
-  else if not anonymous and v.kind == state.file_kind() and int.band(v.flags, 3) == 1 then -13
+  if len <= 0 or not abi.aligned(off) then abi.EINVAL
+  else if fixed and not abi.aligned(want) then abi.EINVAL
+  else if not anonymous and v.kind < 0 then abi.EBADF
+  else if not anonymous and v.kind != state.file_kind() and v.kind != state.zero_kind() then abi.ENODEV
+  else if not anonymous and v.kind == state.file_kind() and int.band(v.flags, abi.O_ACCMODE) == abi.O_WRONLY then abi.EACCES
   // What processes share is kept in the kernel's own memory, as one block of bytes.
-  else if shared and len > 2147418112 then -12
-  else if not anonymous and shared and int.band(rights, 2) != 0 and v.kind == state.file_kind() and int.band(v.flags, 3) != 2 then -13
-  else if fixed and want < 65536 then -1
-  else if fixed and want + size > reach() then -12
-  else if rights != 0 and not allowed(s, size) then -12
-  else if int.band(flags, 1048576) != 0 and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then -17
+  else if shared and len > SHARED_MOST then abi.ENOMEM
+  else if not anonymous and shared and abi.has(rights, abi.PROT_WRITE) and v.kind == state.file_kind() and int.band(v.flags, abi.O_ACCMODE) != abi.O_RDWR then abi.EACCES
+  else if fixed and want < abi.MMAP_MIN_ADDR then abi.EPERM
+  else if fixed and want + size > abi.TASK_SIZE then abi.ENOMEM
+  else if rights != abi.PROT_NONE and not allowed(s, size) then abi.ENOMEM
+  else if abi.has(flags, abi.MAP_FIXED_NOREPLACE) and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then abi.EEXIST
   else match placed(s, want, size, fixed) {
-    none => -12,
-    some((addr, left)) => if not (rights == 0 and anonymous and not shared) and not widened(m, s, addr + size) then -12 else {
+    none => abi.ENOMEM,
+    some((addr, left)) => if not private_none and not widened(m, s, addr + size) then abi.ENOMEM else {
       if fixed then cut(m, at, addr, addr + size)
       state.put_room(at, left)
-      emptied_at(m, at, addr, size, rights == 0 and anonymous and not shared)
+      emptied_at(m, at, addr, size, private_none)
       if v.kind == state.file_kind() then filled(m, v.ino, off, addr, size)
       if shared then {
         let object = if v.kind == state.file_kind() then file_object(v.ino) else state.new_id()
@@ -352,9 +361,9 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
         else state.put_shared(object, bytes.zeros(size))
         let _ = state.use_shared(object, 1)
         let now = state.space(at)
-        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or int.band(v.flags, 3) == 2 }] })
+        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR }] })
       }
-      if int.band(rights, 4) != 0 then runs(addr, addr + size) else touched(addr, addr + size)
+      if abi.has(rights, abi.PROT_EXEC) then runs(addr, addr + size) else touched(addr, addr + size)
       addr
     },
   }
@@ -365,7 +374,7 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
 fn attached(mut m: Buf, object: Int, size: Int, want: Int, over: Bool, writes: Bool) -> Int = {
   let at = state.us().space
   let s = state.space(at)
-  if want != 0 and (want < 4096 or want + size > reach()) then -22
+  if want != 0 and (want < 4096 or want + size > abi.TASK_SIZE) then -22
   else if want != 0 and not over and (want < s.peak or not room.free(state.room_of(s), want, want + size)) then -22
   else if not allowed(s, size) then -12
   else match placed(s, want, size, want != 0) {
@@ -418,25 +427,25 @@ fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int
   let s = state.space(at)
   let r = state.room_of(s)
   let region = list.find(s.regions, (x) => x.at <= old and old < x.at + x.size)
-  if old < 4096 or int.band(old, 4095) != 0 or not pages.all_mapped(m, old, old + had) or want <= 0 then -22
-  else if int.band(flags, 2) == 0 and want <= had then {
+  if old < abi.PAGE_SIZE or not abi.aligned(old) or not pages.all_mapped(m, old, old + had) or want <= 0 then abi.EINVAL
+  else if not abi.has(flags, abi.MREMAP_FIXED) and want <= had then {
     if want < had then {
       let _ = unmap(m, old + want, had - want)
     }
     old
   }
-  else if int.band(flags, 2) == 0 and old >= base_of(s) and room.free(r, old + had, old + want) and region == none and widened(m, s, old + want) then {
+  else if not abi.has(flags, abi.MREMAP_FIXED) and old >= base_of(s) and room.free(r, old + had, old + want) and region == none and widened(m, s, old + want) then {
     state.put_room(at, room.claim(r, old + had, old + want))
     emptied_at(m, at, old + had, want - had, false)
     touched(old + had, old + want)
     old
   }
-  else if int.band(flags, 1) == 0 then -12
-  else if int.band(flags, 2) != 0 and to < old + had and old < to + want then -22
-  else match (if int.band(flags, 2) != 0 then placed(s, to, want, true) else room.take(r, want, reach())) {
-    none => -12,
-    some((addr, left)) => if not widened(m, s, addr + want) then -12 else {
-      if int.band(flags, 2) != 0 then cut(m, at, addr, addr + want)
+  else if not abi.has(flags, abi.MREMAP_MAYMOVE) then abi.ENOMEM
+  else if abi.has(flags, abi.MREMAP_FIXED) and to < old + had and old < to + want then abi.EINVAL
+  else match (if abi.has(flags, abi.MREMAP_FIXED) then placed(s, to, want, true) else room.take(r, want, abi.TASK_SIZE)) {
+    none => abi.ENOMEM,
+    some((addr, left)) => if not widened(m, s, addr + want) then abi.ENOMEM else {
+      if abi.has(flags, abi.MREMAP_FIXED) then cut(m, at, addr, addr + want)
       state.put_room(at, left)
       emptied_at(m, at, addr, want, false)
       carried(m, old, addr, int.min(had, want))
@@ -464,13 +473,13 @@ fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int
 // aside with no rights included.
 fn there(m: Span, from: Int, to: Int) -> Bool = {
   let s = state.ours()
-  from >= to or (from >= 4096 and pages.all_mapped(m, from, to)) or (from >= base_of(s) and to <= s.top and room.covered(s.gaps, [], from, to) == 0)
+  from >= to or (from >= abi.PAGE_SIZE and pages.all_mapped(m, from, to)) or (from >= base_of(s) and to <= s.top and room.covered(s.gaps, [], from, to) == 0)
 }
 
 fn advised(mut m: Buf, at: Int, len: Int, advice: Int) -> Int =
-  if int.band(at, 4095) != 0 or len < 0 or not (advice >= 0 and advice <= 25 and not list.contains([5, 6, 7], advice)) then -22
-  else if not there(m, at, at + user.page(len)) then -12
-  else if advice == 4 and len > 0 then {
+  if not abi.aligned(at) or len < 0 or not (advice >= 0 and advice <= 25 and not list.contains([5, 6, 7], advice)) then abi.EINVAL
+  else if not there(m, at, at + user.page(len)) then abi.ENOMEM
+  else if advice == abi.MADV_DONTNEED and len > 0 then {
     let s = state.us().space
     let size = user.page(len)
     gathered_all(m, s)
@@ -492,7 +501,7 @@ fn synced(mut m: Buf, at: Int, len: Int) -> Int = {
   for r in state.space(state.us().space).regions {
     if r.at < at + user.page(len) and at < r.at + r.size then stored(m, r)
   }
-  if there(m, at, at + user.page(len)) then 0 else -12
+  if there(m, at, at + user.page(len)) then 0 else abi.ENOMEM
 }
 
 fn place_of(a: Int) -> Int = {
