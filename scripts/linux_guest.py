@@ -445,6 +445,24 @@ code, out, err, _ = run("--warm", "-i", slim, "python3", "-c", text, stdin="prin
 expect("a program with a file mapped shared for reading is kept", (code, out, err) == (0, "42\n", ""), (code, out, err))
 code, out, err, _ = run("--warm", "-i", slim, "python3", "-c", "import mmap, sys; m = mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED); exec(sys.stdin.read())", stdin="print(6 * 7)")
 expect("one with memory it can write mapped shared is run all the same, and that is said", (code, out) == (0, "42\n") and "shared memory mapped" in err, (code, out, err))
+# A file mapped shared twice in one process, once before a fork and once after,
+# is one memory. In 0.9.0 it was not, and SQLite's WAL lost what was written.
+counted = """
+import fcntl, mmap, os, time
+open("/tmp/m", "wb").write(bytes(4096))
+first = open("/tmp/m", "r+b"); held = mmap.mmap(first.fileno(), 4096)
+def child():
+    own = open("/tmp/m", "r+b"); seen = mmap.mmap(own.fileno(), 4096)
+    for _ in range(25):
+        fcntl.lockf(own, fcntl.LOCK_EX)
+        n = int.from_bytes(seen[:4], "little"); time.sleep(0.0005); seen[:4] = (n + 1).to_bytes(4, "little")
+        fcntl.lockf(own, fcntl.LOCK_UN); time.sleep(0.0005)
+    os._exit(0)
+children = [os.fork() or child() for _ in range(4)]
+print([os.waitpid(c, 0)[1] for c in children], int.from_bytes(held[:4], "little"))
+"""
+code, out, err, _ = run(slim, "python3", "-c", counted)
+expect("processes that map one file shared lose nothing the others wrote", (code, out) == (0, "[0, 0, 0, 0] 100\n"), (code, out, err))
 code, out, err, _ = run("--warm", "-i", image, "echo", "never reads")
 expect("one that does not wait for input is run all the same, and that is said", (code, out) == (0, "never reads\n") and "ended before it waited" in err, (code, out, err))
 kept_dir = home / "cache/linux/kept"

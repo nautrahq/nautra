@@ -16,7 +16,7 @@ source.
 ## With the install script
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.9.0
+curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.9.1
 ```
 
 The script downloads the archive for this machine from the
@@ -25,7 +25,7 @@ against the release's checksum list, and puts `nautra` in `~/.local/bin`.
 Set `NAUTRA_INSTALL_DIR` to put it somewhere else:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sudo NAUTRA_INSTALL_DIR=/usr/local/bin sh -s -- 0.9.0
+curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sudo NAUTRA_INSTALL_DIR=/usr/local/bin sh -s -- 0.9.1
 ```
 
 Without a version the script installs the release marked *latest*. Releases
@@ -52,7 +52,7 @@ run on: no libc, no root, no capabilities, no KVM.
 The same binary is in an image, for a platform that wants a container:
 
 ```bash
-docker run --rm -v "$PWD:/w:ro" ghcr.io/nautrahq/nautra:0.9.0 run /w/hello.wasm
+docker run --rm -v "$PWD:/w:ro" ghcr.io/nautrahq/nautra:0.9.1 run /w/hello.wasm
 ```
 
 The image holds the binary and certificates. There is no shell in it, so a
@@ -60,7 +60,7 @@ Dockerfile that starts from it adds files with `COPY`; one that needs more
 starts from its own base and copies the binary out:
 
 ```dockerfile
-COPY --from=ghcr.io/nautrahq/nautra:0.9.0 /usr/local/bin/nautra /usr/local/bin/nautra
+COPY --from=ghcr.io/nautrahq/nautra:0.9.1 /usr/local/bin/nautra /usr/local/bin/nautra
 ```
 
 There is no `latest` tag: name the version you mean.
