@@ -9,6 +9,7 @@
 - parallel/test-icu-minimum-version.js reads parts of the source that are not kept, or not in it
 - parallel/test-node-output-errors.mjs fails on Linux too
 - parallel/test-node-output-sourcemaps.mjs fails on Linux too
+- parallel/test-perf-hooks-histogram-qrde-worker.js computes for half a second on Linux, and for minutes here
 - parallel/test-permission-child-process-inherit-flags-substring.js does not end on Linux either
 - parallel/test-process-getactiveresources-track-active-requests.js fails on Linux too
 - parallel/test-process-getactiveresources.js fails on Linux too
@@ -22,4 +23,6 @@
 - parallel/test-trace-events-get-category-enabled-buffer.js writes beside the tests, which are mounted to be read
 - parallel/test-tracing-no-crash.js does not end on Linux either
 - sequential/test-watch-mode-inspect.mjs does not end on Linux either
+- sequential/test-watch-mode-worker.mjs has some fifteen Nodes at once answer within seconds
+- sequential/test-watch-mode.mjs has some sixty Nodes at once answer within ten seconds
 - sequential/test-without-async-context-frame.mjs needs Python, which the image has not
