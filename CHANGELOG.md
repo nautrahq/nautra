@@ -7,6 +7,11 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+### Fixed
+
+- A value in an `--env-file` lost the spaces at its end. It is the rest of its
+  line, as the documentation says.
+
 ## 0.9.1 — 2026-12-25
 
 ### Added
