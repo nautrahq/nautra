@@ -416,7 +416,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.text_kind() then (if writes(v) then procfs.written(v.ino, bytes.slice(src, from, from + count)) else -9)
   else if v.kind == state.full_kind() then -28
   else if v.kind == state.pipe_kind() then (if writes(v) then pipe_write(v, src, from, count) else -9)
-  else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", [])
+  else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", socks.alone())
   else if v.kind == state.event_kind() then {
     let n = bytes.try_get_int(src, from, I64Le) ?? 0
     if count < 8 or n == -1 then -22

@@ -1,4 +1,5 @@
 import self.frames
+import self.names
 import self.pages
 import self.pool
 
@@ -85,7 +86,7 @@ fn copy_out(mut dst: Buf, at: Int, m: Span, a: Int, n: Int) -> Unit =
   }
 
 fn cstring(m: Span, a: Int) -> Option[String] = match text_at(m, a, 4096) {
-  some(b) => some(bytes.to_string_lossy(b)),
+  some(b) => some(names.text(b)),
   none => none,
 }
 

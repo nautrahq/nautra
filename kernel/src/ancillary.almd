@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+// What goes with a message beside its bytes (cmsg(3)): files, who sent it, when
+// it came, and for IP how many hops it may take, its class and where it was
+// sent to. Each is a header of 16 bytes (its length with the header, a level
+// and a type) and its data, and starts at a multiple of 8.
+
+import self.socks
+import self.state
+import self.user
+
+fn head() -> Int = 16
+
+fn aligned(n: Int) -> Int = (n + 7) / 8 * 8
+
+fn within(v: Int, most: Int) -> Bool = v >= -1 and v <= most
+
+// What a program sends with a message, from the len bytes at at, or the error it is sent back with.
+fn read(m: Span, at: Int, len: Int, family: Int) -> Result[socks.With, Int] = {
+  let end = at + len
+  var with = socks.alone()
+  var wrong = 0
+  var k = at
+  while wrong == 0 and k + head() <= end {
+    let long = user.long(m, k)
+    let level = user.word(m, k + 8)
+    let kind = user.word(m, k + 12)
+    let n = long - head()
+    let v = if n >= 4 then user.int32(m, k + head()) else if n > 0 then user.at_u8(m, k + head()) else 0
+    if n < 0 or k + long > end then wrong = 22
+    else if level == 1 and kind == 1 and family == 1 then {
+      let files = list.range(0, n / 4) |> list.map((j) => state.desc_of(user.int32(m, k + head() + j * 4)))
+      if list.contains(files, 0) then wrong = 9
+      else if list.len(with.fds) + list.len(files) > 253 then wrong = 22
+      else with = { ...with, fds: with.fds + files }
+    }
+    else if level == 1 and kind == 2 and family == 1 then {
+      let p = state.us()
+      let (uid, gid) = (user.word(m, k + 20), user.word(m, k + 24))
+      if n != 12 then wrong = 22
+      else if (v != p.pid and not state.able(p, 21)) or (not list.contains([p.uid, p.euid, p.suid], uid) and not state.able(p, 7)) or (not list.contains([p.gid, p.egid, p.sgid], gid) and not state.able(p, 6)) then wrong = 1
+      else with = { ...with, cred: (v, uid, gid) }
+    }
+    else if family == 1 or level == 1 then wrong = if level == 1 then 22 else 0
+    else if level == 0 and (kind == 1 or kind == 2) then {
+      if (n != 4 and (kind == 2 or n != 1)) or v < (if kind == 2 then 1 else 0) or v > 255 then wrong = 22
+      else with = if kind == 2 then { ...with, hops: v } else { ...with, class: v }
+    }
+    else if level == 41 and family == 10 and (kind == 52 or kind == 67) then {
+      if n != 4 or not within(v, 255) then wrong = 22
+      else with = if kind == 52 then { ...with, hops: v } else { ...with, class: v }
+    }
+    else if (level == 0 and kind == 8 and n >= 12) or (level == 41 and family == 10 and kind == 50 and n >= 20) then ()
+    else wrong = 22
+    k = k + aligned(int.max(long, head()))
+  }
+  if wrong != 0 then err(wrong) else ok(with)
+}
+
+// What a socket's options say its messages are to come with, as (level, type, data).
+fn told(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] = {
+  let s = socks.get(id)
+  let asked = (level: Int, name: Int) => (map.get(s.options, level * 65536 + name) ?? 0) != 0
+  let when = state.now()
+  let time = if asked(1, 29) then [(1, 29, user.longs([when / 1000000000, when % 1000000000 / 1000]))]
+    else if asked(1, 35) then [(1, 35, user.longs([when / 1000000000, when % 1000000000]))]
+    else []
+  let (pid, uid, gid) = got.said.cred
+  if got.count < 0 then []
+  else if s.family == 1 then (if s.kind == 2 then time else []) + (if asked(1, 16) then [(1, 2, user.words([pid, uid, gid]))] else [])
+  else if s.kind != 2 or got.said.hops < 0 then []
+  else if s.family == 2 then {
+    let to = bytes.slice(socks.seen(2, got.said.to, 0), 4, 8)
+    time
+      + (if asked(0, 8) then [(0, 8, user.words([1]) + to + to)] else [])
+      + (if asked(0, 12) then [(0, 2, user.words([got.said.hops]))] else [])
+      + (if asked(0, 13) then [(0, 1, bytes.from_list([got.said.class]))] else [])
+  }
+  else time
+    + (if asked(41, 49) then [(41, 50, bytes.slice(socks.seen(10, got.said.to, 0), 8, 24) + user.words([1]))] else [])
+    + (if asked(41, 51) then [(41, 52, user.words([got.said.hops]))] else [])
+    + (if asked(41, 66) then [(41, 67, user.words([got.said.class]))] else [])
+}
+
+// Writes them to the room bytes at at. Gives how many bytes they took, and
+// whether some did not fit: the last is then cut, as Linux cuts it.
+fn written(mut m: Buf, at: Int, room: Int, all: List[(Int, Int, Bytes)]) -> (Int, Bool) = {
+  var used = 0
+  var cut = false
+  for (level, kind, data) in all {
+    let left = room - used
+    if left < head() then cut = true
+    else {
+      let long = int.min(head() + bytes.len(data), left)
+      if long < head() + bytes.len(data) then cut = true
+      let block = user.longs([long]) + user.words([level, kind]) + data
+      let _ = user.give(m, at + used, bytes.slice(block, 0, long))
+      used = used + int.min(aligned(long), left)
+    }
+  }
+  (used, cut)
+}

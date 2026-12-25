@@ -1,6 +1,7 @@
 import self.aside
 import self.bits
 import self.mirror
+import self.names
 import self.nodes
 import self.procfs
 import self.rights
@@ -101,7 +102,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if string.len(name) > 255 then wrong = 36
+    else if names.too_long(name) then wrong = 36
     else if name == ".." then {
       cur = if cur == home() then cur else up(cur)
       ahead = rest
@@ -148,7 +149,7 @@ fn place(base: Int, path: String) -> Result[Place, Int] =
       err(e) => err(e),
       ok(ino) => ok({ dir: up(ino), name: "", ino: ino, slash: true }),
     }
-    else if string.len(name) > 255 then err(36)
+    else if names.too_long(name) then err(36)
     else match walk(from, list.take(words, list.len(words) - 1) |> list.filter((p) => p != "."), true, 0) {
       err(e) => err(e),
       ok(dir) => if not is_dir(dir) then err(20) else if not may(node(dir), 1) then err(13) else ok({ dir: real(dir), name: name, ino: child(dir, name), slash: string.ends_with(path, "/") }),
@@ -173,7 +174,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if string.len(name) > 255 then wrong = 36
+    else if names.too_long(name) then wrong = 36
     else if name == ".." then {
       if inside and cur == base then wrong = if asks(8) then 18 else 0
       else if cur != home() then cur = up(cur)
@@ -408,7 +409,7 @@ fn text_end(b: Bytes, at: Int, n: Int) -> Int = {
   k
 }
 
-fn text(b: Bytes, at: Int, n: Int) -> String = bytes.to_string_lossy(bytes.slice(b, at, text_end(b, at, n)))
+fn text(b: Bytes, at: Int, n: Int) -> String = names.text(bytes.slice(b, at, text_end(b, at, n)))
 
 fn octal(b: Bytes, at: Int, n: Int) -> Int =
   if bits.byte(b, at) >= 128 then {
@@ -512,7 +513,7 @@ fn parse_layer(layer: Int, total: Int) -> Unit = {
       if flag == 76 then long_name = text(nodes.piece(layer, body, size), 0, size)
       else if flag == 75 then long_link = text(nodes.piece(layer, body, size), 0, size)
       else if flag == 120 then {
-        let fields = pax(bytes.to_string_lossy(nodes.piece(layer, body, size)))
+        let fields = pax(names.text(nodes.piece(layer, body, size)))
         long_name = map.get(fields, "path") ?? long_name
         long_link = map.get(fields, "linkpath") ?? long_link
         size_said = int.parse(map.get(fields, "size") ?? "") ?? -1

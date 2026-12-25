@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What happens to files, told to those who asked: a descriptor that watches
 // them (inotify), and the owner of an open directory (dnotify).
+import self.names
 import self.nodes
 import self.owners
 import self.state
@@ -31,7 +32,7 @@ fn start() -> Unit = {
 fn any() -> Bool = DIRECTORIES != []
 
 fn event(number: Int, mask: Int, cookie: Int, name: String) -> Bytes = {
-  let raw = bytes.from_string(name)
+  let raw = names.raw(name)
   let len = if name == "" then 0 else (bytes.len(raw) + 16) / 16 * 16
   var b = bytes.buf(16 + len)
   bytes.put_int(b, 0, int.band(number, 4294967295), U32Le)
