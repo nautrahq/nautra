@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+// What more than one mapping can show: the frames of a file that is mapped with
+// MAP_SHARED, and of memory processes share. A space that maps such an object
+// has its frames in its own table (maps.linked), so what one writes the others
+// see at once. While a file has frames here they hold what is in it: its reads
+// look here after its own chunks (nodes.fill), and what is written goes to both.
+//
+// An object is a number: memory that is shared has a small one, a file its
+// inode's above FIRST_FILE. The object holds each of its frames once itself.
+
+import self.frames
+
+let FIRST_FILE = 4398046511104
+
+fn of_file(ino: Int) -> Int = FIRST_FILE + ino
+
+// The frame of an object's k-th 64 KiB, by object * PAGES + k.
+var FRAME: Map[Int, Int] = map.new()
+
+let PAGES = 1048576
+
+// How many pages of each object may have one: past the last that has.
+var ENDS: Map[Int, Int] = map.new()
+
+// How long a block of shared memory is.
+var SIZES: Map[Int, Int] = map.new()
+
+fn start() -> Unit = {
+  FRAME = map.new()
+  ENDS = map.new()
+  SIZES = map.new()
+}
+
+fn sized(object: Int, size: Int) -> Unit = {
+  SIZES[object] = size
+}
+
+fn size(object: Int) -> Int = map.get(SIZES, object) ?? 0
+
+fn any(object: Int) -> Bool = map.len(ENDS) > 0 and map.contains(ENDS, object)
+
+fn frame(object: Int, k: Int) -> Int = map.get(FRAME, object * PAGES + k) ?? 0
+
+// The frame of a page, one of zeros made now if it has none; 0 when there is room for no more.
+fn made(object: Int, k: Int) -> Int = {
+  let had = frame(object, k)
+  if had != 0 or k >= PAGES then had
+  else {
+    let f = frames.taken()
+    if f != 0 then {
+      FRAME[object * PAGES + k] = f
+      ENDS[object] = int.max(map.get(ENDS, object) ?? 0, k + 1)
+    }
+    f
+  }
+}
+
+// Does f(frame, where in it, where from at, how many) for each stretch of the
+// count bytes at at that has a frame.
+fn stretches(object: Int, at: Int, count: Int) -> List[(Int, Int, Int)] = {
+  var out: List[(Int, Int, Int)] = []
+  var done = 0
+  while done < count {
+    let here = at + done
+    let run = int.min(frames.size() - here % frames.size(), count - done)
+    let f = frame(object, here / frames.size())
+    if f != 0 then out = out + [(f + here % frames.size(), done, run)]
+    done = done + run
+  }
+  out
+}
+
+// The object's bytes from at, where it has frames, over those in out at to.
+fn over(mut out: Buf, object: Int, at: Int, to: Int, count: Int) -> Unit =
+  for (f, off, n) in stretches(object, at, count) {
+    frames.read(out, to + off, f, n)
+  }
+
+// count bytes of src were written to the object at at: so its frames say.
+fn wrote(object: Int, at: Int, src: Span, from: Int, count: Int) -> Unit =
+  for (f, off, n) in stretches(object, at, count) {
+    frames.write(f, src, from + off, n)
+  }
+
+// The frames hold zeros from at on: the object ends there.
+fn ends_at(object: Int, at: Int) -> Unit = {
+  let end = (map.get(ENDS, object) ?? 0) * frames.size()
+  for (f, _, n) in stretches(object, at, int.max(end - at, 0)) {
+    frames.zero(f, n)
+  }
+}
+
+fn cleared(object: Int, at: Int, count: Int) -> Unit =
+  for (f, _, n) in stretches(object, at, count) {
+    frames.zero(f, n)
+  }
+
+fn read(object: Int, at: Int, count: Int) -> Bytes = {
+  var out = bytes.buf(int.max(count, 0))
+  over(out, object, at, 0, count)
+  bytes.freeze(out)
+}
+
+// The object has no frames from now on: these were its, by page, each still held once.
+fn taken_off(object: Int) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  for k in 0..<(map.get(ENDS, object) ?? 0) {
+    let f = frame(object, k)
+    if f != 0 then {
+      out = out + [(k, f)]
+      FRAME = map.remove(FRAME, object * PAGES + k)
+    }
+  }
+  ENDS = map.remove(ENDS, object)
+  SIZES = map.remove(SIZES, object)
+  out
+}
+
+fn forgotten(object: Int) -> Unit =
+  for (_, f) in taken_off(object) {
+    frames.given(f)
+  }
+
+test "an object's frames say what was written to it, and go when it is forgotten" {
+  start()
+  let held = frames.held()
+  assert(not any(7))
+  assert(made(7, 1) != 0)
+  assert_eq(made(7, 1), frame(7, 1))
+  wrote(7, 65530, bytes.from_string("over the edge"), 0, 13)
+  // The first page has no frame, so only the second says so.
+  assert_eq(bytes.to_string_lossy(bytes.slice(read(7, 65536, 7), 0, 7)), "he edge")
+  ends_at(7, 65540)
+  assert_eq(bytes.to_list(read(7, 65536, 6)), [104, 101, 32, 101, 0, 0])
+  forgotten(7)
+  assert(not any(7))
+  assert_eq(frames.held(), held)
+}

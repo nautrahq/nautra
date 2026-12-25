@@ -1,7 +1,7 @@
 import self.state
 import self.user
 
-type Pty = { typed: Bytes, line: Bytes, shown: Bytes, modes: Bytes, size: Bytes, masters: Int, slaves: Int, seen: Bool, group: Int }
+type Pty = { typed: Bytes, line: Bytes, shown: Bytes, modes: Bytes, size: Bytes, masters: Int, slaves: Int, seen: Bool, group: Int, stopped: Bool }
 
 var PTYS: Map[Int, Pty] = map.new()
 
@@ -24,7 +24,7 @@ fn modes() -> Bytes = {
   bytes.freeze(b)
 }
 
-fn get(n: Int) -> Pty = map.get(PTYS, n) ?? { typed: bytes.new(), line: bytes.new(), shown: bytes.new(), modes: modes(), size: bytes.zeros(8), masters: 0, slaves: 0, seen: false, group: 0 }
+fn get(n: Int) -> Pty = map.get(PTYS, n) ?? { typed: bytes.new(), line: bytes.new(), shown: bytes.new(), modes: modes(), size: bytes.zeros(8), masters: 0, slaves: 0, seen: false, group: 0, stopped: false }
 
 fn put(n: Int, p: Pty) -> Unit = {
   PTYS[n] = p
@@ -59,6 +59,11 @@ fn shown_as(p: Pty, b: Bytes) -> Bytes = {
   bytes.freeze(out)
 }
 
+fn resumed(n: Int, p: Pty) -> Pty = {
+  if p.stopped then state.went(slave(n))
+  { ...p, stopped: false }
+}
+
 fn type_in(n: Int, b: Bytes) -> Int = {
   var p = get(n)
   for raw in bytes.to_list(b) {
@@ -66,7 +71,11 @@ fn type_in(n: Int, b: Bytes) -> Int = {
     let cc = (k: Int) => bytes.try_get_int(p.modes, 17 + k, U8) ?? 0
     let sig = if not flag(p, 12, 1) then 0 else if c == cc(0) then 2 else if c == cc(1) then 3 else if c == cc(10) then 20 else 0
     let echo = flag(p, 12, 8)
-    if sig != 0 then {
+    // The characters that stop the program's output and let it go on (IXON), or any that does (IXANY).
+    let flows = flag(p, 0, 1024)
+    if flows and c == cc(9) then p = { ...p, stopped: true }
+    else if flows and c == cc(8) then p = resumed(n, p)
+    else if sig != 0 then {
       for q in state.all_procs() {
         if state.proc(q).pgid == p.group then state.raise_at(q, sig, { code: 128, pid: 0, uid: 0, value: 0 })
       }
@@ -93,7 +102,7 @@ fn type_in(n: Int, b: Bytes) -> Int = {
 fn print(n: Int, b: Bytes) -> Int = {
   let p = get(n)
   if p.masters <= 0 then -5
-  else if bytes.len(p.shown) > 262144 then -11
+  else if p.stopped or bytes.len(p.shown) > 262144 then -11
   else {
     PTYS[n] = { ...p, shown: p.shown + shown_as(p, b) }
     state.came(master(n))
@@ -152,7 +161,46 @@ fn set_old_modes(m: Span, n: Int, at: Int) -> Int = match user.take(m, at, 18) {
   },
 }
 
-fn control(mut m: Buf, n: Int, request: Int, at: Int) -> Int = {
+// What waits to be read at one end, forgotten: at that end what it receives (0),
+// at the other what it sent (1), or both (2).
+fn flush(n: Int, is_master: Bool, which: Int) -> Int =
+  if which < 0 or which > 2 then -22
+  else {
+    let p = get(n)
+    let to_slave = which == 2 or (which == 1) == is_master
+    let to_master = which == 2 or (which == 0) == is_master
+    PTYS[n] = {
+      ...p,
+      typed: if to_slave then bytes.new() else p.typed,
+      line: if to_slave then bytes.new() else p.line,
+      shown: if to_master then bytes.new() else p.shown,
+    }
+    if to_master then state.went(slave(n))
+    0
+  }
+
+// Stops what the program shows (0) and lets it go on (1), or sends the other end
+// the character that asks it to (2 and 3).
+fn flow(n: Int, is_master: Bool, which: Int) -> Int = {
+  let p = get(n)
+  if which < 0 or which > 3 then -22
+  else if which < 2 then {
+    if not is_master then PTYS[n] = if which == 0 then { ...p, stopped: true } else resumed(n, p)
+    0
+  }
+  else {
+    let c = one(bytes.try_get_int(p.modes, 17 + (if which == 2 then 9 else 8), U8) ?? 0)
+    if is_master then {
+      let _ = type_in(n, c)
+    } else {
+      PTYS[n] = { ...p, shown: p.shown + c }
+      state.came(master(n))
+    }
+    0
+  }
+}
+
+fn control(mut m: Buf, n: Int, is_master: Bool, request: Int, at: Int) -> Int = {
   let p = get(n)
   match request {
     21505 => if user.give(m, at, p.modes) then 0 else -14,
@@ -185,10 +233,9 @@ fn control(mut m: Buf, n: Int, request: Int, at: Int) -> Int = {
       0
     },
     21513 => 0,
-    21515 => {
-      PTYS[n] = { ...p, typed: bytes.new(), line: bytes.new() }
-      0
-    },
+    21541 => 0,
+    21514 => flow(n, is_master, user.signed(at)),
+    21515 => flush(n, is_master, user.signed(at)),
     21531 => if user.give_word(m, at, bytes.len(p.typed)) then 0 else -14,
     2147767344 => if user.give_word(m, at, n) then 0 else -14,
     1074025521 => 0,

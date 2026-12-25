@@ -575,7 +575,7 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
         return Some(usize::try_from(frame).ok()? + offset);
     }
     // A page whose 4 KiB pieces differ in rights, or whose frame another space
-    // may hold too: its frame's number in bits 32 to 61 (all ones for none), and
+    // may hold too: its frame's number in bits 32 to 60 (all ones for none), and
     // two bits for each piece, 2 or 3 where the guest may read.
     let number = (frame >> 32) & NO_FRAME;
     let may = (frame >> ((offset >> 12) * 2)) & 3;
@@ -587,7 +587,7 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
 
 /// pages.top(), pages.NO_FRAME and frames.PAST of the kernel.
 const TOP_TABLE: i64 = 16384;
-const NO_FRAME: i64 = (1 << 30) - 1;
+const NO_FRAME: i64 = (1 << 29) - 1;
 const FRAMES_PAST: usize = 4;
 
 fn guest_digest(guest: &[u8], frames: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {

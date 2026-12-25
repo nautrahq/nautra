@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // POSIX message queues: named, each message with a priority, and read through a
 // descriptor that can be waited on like any other.
+import self.names
 import self.rights
 import self.socks
 import self.state
@@ -26,7 +27,7 @@ fn no_one() -> Notify = { pid: 0, how: 0, sig: 0, value: 0, cookie: bytes.new() 
 
 // Tells who waits by a socket: 1 that a message came, 2 that it is forgotten.
 fn told(t: Notify, why: Int) -> Unit =
-  if t.pid != 0 and t.how == 2 and socks.get(t.sig).family == 16 then socks.arrived(t.sig, { from: socks.netlink_name(), data: bytes.slice(t.cookie, 0, 31) + bytes.from_list([why]), fds: [], cred: 0 })
+  if t.pid != 0 and t.how == 2 and socks.get(t.sig).family == 16 then socks.arrived(t.sig, { from: socks.netlink_name(), data: bytes.slice(t.cookie, 0, 31) + bytes.from_list([why]), said: socks.alone() })
 
 fn by_name(name: String) -> Int = map.keys(QUEUES) |> list.find((id) => match map.get(QUEUES, id) {
   some(q) => q.linked and q.name == name,
@@ -36,7 +37,7 @@ fn by_name(name: String) -> Int = map.keys(QUEUES) |> list.find((id) => match ma
 fn named(m: Span, at: Int) -> Result[String, Int] = match user.text_at(m, at, 256) {
   none => err(if user.fits(m, at, 1) then 36 else 14),
   some(b) => {
-    let name = bytes.to_string_lossy(b)
+    let name = names.text(b)
     if name == "" then err(2) else if string.contains(name, "/") or name == "." or name == ".." then err(13) else ok(name)
   },
 }

@@ -223,6 +223,16 @@ fn tails(a: Float, b: Float, c: Float) -> (Float, Float) = {
   (th, odd_sum(tl, pe))
 }
 
+// (th + tl) * 2^-600 where that is below the least normal number, rounded once.
+// The sum rounded to 53 bits lies on a tie of the fewer bits that are left, or
+// on the side of it where the exact one is; on a tie, what was left out decides.
+fn subnormal(th: Float, tl: Float) -> Float = {
+  let (h, e) = two_sum(th, tl)
+  let r = h * power(-600)
+  let left = h - r * power(600)
+  if e != 0.0 and float.abs(left) == power(-475) and (e > 0.0) == (left > 0.0) then r + 2.0 * left * power(-600) else r
+}
+
 fn fma(a: Float, b: Float, c: Float) -> Float = {
   let p = a * b
   let far = power(500)
@@ -238,7 +248,9 @@ fn fma(a: Float, b: Float, c: Float) -> Float = {
       let ys = y * power(-150)
       if float.abs(xs * ys) > power(900) then p + c
       else {
-        let (th, tl) = tails(xs, ys, c * power(-300))
+        // Next to so large a product a small c only says to which side of a tie it is.
+        let least = power(-600)
+        let (th, tl) = tails(xs, ys, (if c == 0.0 or float.abs(c) >= least then c else if c > 0.0 then least else -least) * power(-300))
         (th + tl) * power(300)
       }
     }
@@ -248,8 +260,7 @@ fn fma(a: Float, b: Float, c: Float) -> Float = {
       if xs * ys == 0.0 then (if c == 0.0 then p else c)
       else {
         let (th, tl) = tails(xs, ys, c * power(600))
-        let near = th + tl
-        (if float.abs(near) < power(-424) then odd_sum(th, tl) else near) * power(-600)
+        if float.abs(th + tl) < power(-422) then subnormal(th, tl) else (th + tl) * power(-600)
       }
     }
     else {
@@ -1159,6 +1170,11 @@ test "vector immediates" {
   assert_eq(expand_vector(0, 0, 1), 4294967297)
   assert_eq(expand_fp(112, true), float.to_bits(1.0))
   assert_eq(expand_fp(0, false), float32.to_bits(float32.from(2.0)))
+}
+
+test "a product added to a number is rounded once where the result is subnormal" {
+  // From Go's math tests.
+  assert_eq(float.to_bits(fma(8.579992955364441e-308, 0.6037391876780558, -4.4501307410480706e-308)), float.to_bits(7.29947236107098e-309))
 }
 
 test "rounding to nearest even" {

@@ -2,6 +2,7 @@
 // System V's shared memory, semaphores and message queues: named by a number
 // any process may know, and there until one of them removes them.
 import self.maps
+import self.shares
 import self.state
 import self.user
 
@@ -121,7 +122,7 @@ fn memory(key: Int, size: Int, flags: Int) -> Int = {
     else {
       let id = new_number(0)
       let object = state.new_id()
-      state.put_shared(object, bytes.zeros(user.page(size)))
+      shares.sized(object, user.page(size))
       let _ = state.use_shared(object, 1)
       SEGMENTS[id] = { owner: owned(key, flags), size: size, object: object, attached: 0, detached: 0, changed: seconds(), maker: state.pid(), last: 0, ends: false, locked: false }
       id

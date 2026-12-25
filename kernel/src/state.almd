@@ -1,12 +1,17 @@
 import self.areas
 import self.jit
 import self.room
+import self.shares
 
 type Action = { handler: Int, flags: Int, restorer: Int, mask: Int }
 
 type Desc = { kind: Int, ino: Int, at: Int, flags: Int, holders: Int, dir: Int, name: String, id: Int, names: List[String], text: Bytes }
 
-type Region = { at: Int, size: Int, object: Int, off: Int, writes: Bool }
+// A mapping of an object others may show too. It shows the object's own frames
+// (direct), or a copy that is brought up to date when another process runs: one
+// at an address the frames do not fit. seen is how long the file was when its
+// frames were last looked at.
+type Region = { at: Int, size: Int, object: Int, off: Int, writes: Bool, direct: Bool, seen: Int }
 
 type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region], areas: List[areas.Area] }
 
@@ -125,7 +130,6 @@ var NOTICES: Map[Int, List[Notice]] = map.new()
 
 var QUEUES: Map[Int, List[Bytes]] = map.new()
 
-var SHARED: Map[Int, Bytes] = map.new()
 
 var SILENT: Bool = false
 
@@ -167,7 +171,7 @@ fn start() -> Unit = {
   RANGES = map.new()
   NOTICES = map.new()
   QUEUES = map.new()
-  SHARED = map.new()
+  shares.start()
   LATEST = map.new()
   USERS = map.new()
   TID = 1
@@ -628,18 +632,6 @@ fn forget_object(id: Int) -> Unit = {
   QUEUES = map.remove(QUEUES, id)
 }
 
-fn shared(o: Int) -> Bytes = map.get(SHARED, o) ?? bytes.new()
-
-fn take_shared(o: Int) -> Bytes = {
-  let b = map.get(SHARED, o) ?? bytes.new()
-  SHARED = map.remove(SHARED, o)
-  b
-}
-
-fn put_shared(o: Int, b: Bytes) -> Unit = {
-  SHARED[o] = b
-}
-
 fn users(o: Int) -> Int = map.get(USERS, o) ?? 0
 
 fn newer(o: Int, space: Int) -> Bool = (map.get(LATEST, o) ?? space) != space
@@ -652,7 +644,7 @@ fn use_shared(o: Int, n: Int) -> Int = {
   let left = users(o) + n
   if left <= 0 then {
     USERS = map.remove(USERS, o)
-    SHARED = map.remove(SHARED, o)
+    if o < shares.FIRST_FILE then shares.forgotten(o)
     LATEST = map.remove(LATEST, o)
   } else USERS[o] = left
   left

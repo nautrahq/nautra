@@ -1,6 +1,7 @@
 import self.abi
 import self.areas
 import self.aside
+import self.names
 import self.nodes
 import self.rights
 import self.state
@@ -446,10 +447,10 @@ effect fn text(ino: Int) -> Bytes = {
   let e = entry_of(ino)
   if ino == at(0, 56) then zlib.gzip(bytes.from_string(OPTIONS |> list.map((o) => "CONFIG_${o}=y\n") |> list.join("")))!
   else if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
-  else if e >= first_info() then bytes.from_string(info(p.pid, e - first_info()))
+  else if e >= first_info() then names.raw(info(p.pid, e - first_info()))
   else if e == 5 then p.args
   else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))
-  else bytes.from_string(match e {
+  else names.raw(match e {
     2 => status(t),
     3 => stat_line(t),
     4 => maps(p),

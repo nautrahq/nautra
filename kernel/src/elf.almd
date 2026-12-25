@@ -2,6 +2,7 @@ import self.abi
 import self.areas
 import self.aside
 import self.bits
+import self.names
 import self.nodes
 import self.pages
 import self.state
@@ -111,7 +112,7 @@ fn failed(why: String) -> Image = { entry: 0, start: 0, phdr: 0, phnum: 0, end: 
 fn interpreter_of(ino: Int) -> String = {
   let head = head_of(ino)
   match list.find(heads(ino, head), (h) => h.kind == 3) {
-    some(h) => bytes.to_string_lossy(nodes.read(ino, h.off, h.filesz - 1)),
+    some(h) => names.text(nodes.read(ino, h.off, h.filesz - 1)),
     none => "",
   }
 }
@@ -161,7 +162,7 @@ fn stack_size(args: List[Bytes], envs: List[Bytes]) -> Int =
 
 fn prepare_stack(mut m: Buf, img: Image, args: List[Bytes], envs: List[Bytes], exe: String, seed16: Bytes, p: state.Proc) -> Int = {
   let ceiling = img.stack + state.STACK_ROOM - 16
-  var at = push_bytes(m, ceiling, bytes.from_string(exe))
+  var at = push_bytes(m, ceiling, names.raw(exe))
   let execfn = at
   at = push_bytes(m, at, bytes.from_string("aarch64"))
   let platform = at

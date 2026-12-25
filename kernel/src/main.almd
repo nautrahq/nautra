@@ -114,14 +114,30 @@ fn groups_of(w: Who) -> List[Int] =
 fn mode_for(data: Bytes) -> Int =
   if bytes.slice(data, 0, 2) == bytes.from_string("#!") or bytes.slice(data, 0, 4) == bytes.from_string("\u{7f}ELF") then 493 else 420
 
-effect fn copied_in(host: String, dir: Int) -> Unit =
+effect fn copied_in(host: String, dir: Int) -> Unit = {
+  entries_in(host, dir)!
+  dated(host, dir)!
+}
+
+// A file is as old as it is on the host, for what looks at that: make, and
+// whoever unpacks or syncs.
+effect fn dated(host: String, ino: Int) -> Unit = match fs.stat(host) {
+  ok(s) => {
+    let at = s.modified * 1000000000
+    nodes.put(ino, { ...nodes.get(ino), atime: at, mtime: at, ctime: at })
+  },
+  err(_) => (),
+}
+
+effect fn entries_in(host: String, dir: Int) -> Unit =
   for name in fs.list_dir(host) ?? [] {
     let from = host + "/" + name
     if fs.is_dir(from) then copied_in(from, vfs.put_in(dir, name, nodes.blank(nodes.directory(), 493)))!
     else match fs.read_bytes(from) {
       ok(data) => {
         let layer = nodes.add_layer_bytes(data)
-        let _ = vfs.put_in(dir, name, { ...nodes.blank(nodes.regular(), mode_for(data)), size: bytes.len(data), layer: layer, base: bytes.len(data) })
+        let ino = vfs.put_in(dir, name, { ...nodes.blank(nodes.regular(), mode_for(data)), size: bytes.len(data), layer: layer, base: bytes.len(data) })
+        dated(from, ino)!
       },
       err(_) => (),
     }

@@ -3,6 +3,7 @@
 // (RLIMIT_CORE): a file named core in its directory, an ELF file with its
 // threads' registers and every page it had touched.
 import self.aside
+import self.names
 import self.nodes
 import self.pages
 import self.pool
@@ -55,7 +56,7 @@ fn fixed(b: Bytes, n: Int) -> Bytes = bytes.slice(b, 0, int.min(bytes.len(b), n 
 // struct elf_prpsinfo: the process by name.
 fn process_note(p: state.Proc) -> Bytes = {
   let line = bytes.from_list(bytes.to_list(bytes.slice(p.args, 0, int.min(bytes.len(p.args), 79))) |> list.map((c) => if c == 0 then 32 else c))
-  note(3, bytes.from_list([0, 82, 0, 0, 0, 0, 0, 0]) + user.longs([0]) + user.words([p.uid, p.gid, p.pid, p.ppid, p.pgid, p.sid]) + fixed(bytes.from_string(state.me().name), 16) + fixed(line, 80))
+  note(3, bytes.from_list([0, 82, 0, 0, 0, 0, 0, 0]) + user.longs([0]) + user.words([p.uid, p.gid, p.pid, p.ppid, p.pgid, p.sid]) + fixed(names.raw(state.me().name), 16) + fixed(line, 80))
 }
 
 fn head(kind: Int, off: Int, at: Int, size: Int, align: Int) -> Bytes =

@@ -34,6 +34,8 @@ fn undumped() -> Int = 18
 fn children_spent() -> Int = 19
 fn small_pages() -> Int = 20
 fn locks_later() -> Int = 21
+// The signal a process ends with that was not made to end with SIGCHLD, 0 for none.
+fn ends_with() -> Int = 22
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -88,14 +90,14 @@ fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
 
 // Another program starts: what named places in the old one's memory goes.
 fn new_program(who: Int) -> Unit = {
-  for what in [robust(), rseq(), barriers(), undumped(), to_files(), locks_later()] {
+  for what in [robust(), rseq(), barriers(), undumped(), to_files(), locks_later(), ends_with()] {
     put(what, who, [])
   }
   put(another_program(), who, [1])
 }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<22 {
+  for what in 1..<23 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

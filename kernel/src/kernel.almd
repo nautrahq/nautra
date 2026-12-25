@@ -1,4 +1,5 @@
 import self.abi
+import self.ancillary
 import self.areas
 import self.aio
 import self.aside
@@ -10,6 +11,7 @@ import self.files
 import self.locks
 import self.maps
 import self.mq
+import self.names
 import self.nodes
 import self.notices
 import self.procfs
@@ -47,7 +49,7 @@ fn from(fd: Int) -> Result[Int, Int] =
 fn found(m: Span, fd: Int, at: Int, follow: Bool) -> Result[Int, Int] = match user.text_at(m, at, 4096) {
   none => err(if user.fits(m, at, 1) then 36 else 14),
   some(raw) => {
-    let path = bytes.to_string_lossy(raw)
+    let path = names.text(raw)
     if path == "" then err(2)
     else if string.starts_with(path, "/") then vfs.resolve(nodes.root(), path, follow)
     else match from(fd) {
@@ -74,7 +76,7 @@ fn target(m: Span, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, n
 fn spot(m: Span, fd: Int, at: Int) -> Result[vfs.Place, Int] = match user.text_at(m, at, 4096) {
   none => err(if user.fits(m, at, 1) then 36 else 14),
   some(raw) => {
-    let path = bytes.to_string_lossy(raw)
+    let path = names.text(raw)
     if path == "" then err(2)
     else if string.starts_with(path, "/") then vfs.place(nodes.root(), path)
     else match from(fd) {
@@ -99,7 +101,7 @@ fn owner(n: nodes.Node) -> Bool = state.able(state.us(), 3) or n.uid == rights.f
 effect fn open_at(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
   none => if user.fits(m, at, 1) then -36 else -14,
   some(raw) => {
-    let path = bytes.to_string_lossy(raw)
+    let path = names.text(raw)
     let nowhere: Result[Int, Int] = err(2)
     let top: Result[Int, Int] = ok(nodes.root())
     let base = if path == "" then nowhere else if string.starts_with(path, "/") then top else from(fd)
@@ -126,7 +128,7 @@ effect fn open_two(m: Span, fd: Int, at: Int, how: Int, size: Int) -> Int = {
   else match user.text_at(m, at, 4096) {
     none => if user.fits(m, at, 1) then -36 else -14,
     some(raw) => {
-      let path = bytes.to_string_lossy(raw)
+      let path = names.text(raw)
       let base = if string.starts_with(path, "/") and int.band(walk, 16) == 0 then ok(vfs.home()) else from(fd)
       match base {
         err(e) => state.errno(e),
@@ -158,7 +160,7 @@ effect fn open_from(dir: Int, path: String, flags: Int, mode: Int, hops: Int) ->
       if p.ino != 0 and n.kind == nodes.symlink() and (not nofollow or p.slash) and not only then {
         if vfs.magic(p.ino) then open_magic(p.ino, flags)!
         else if hops >= 40 then -40
-        else open_from(p.dir, n.link, flags, mode, hops + 1)!
+        else open_from(p.dir, if p.slash then n.link + "/" else n.link, flags, mode, hops + 1)!
       }
       else if p.ino == 0 then {
         if not creating then -2
@@ -249,6 +251,22 @@ fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
     else -6,
 }
 
+// How often each FIFO was opened to be read (by its pipe's number twice) and to
+// be written to (one more). Who waits for the other end goes on once it was
+// opened, though it may be closed again before the one that waited runs.
+var OPENED: Map[Int, Int] = map.new()
+
+fn times_opened(id: Int, to_write: Bool) -> Int = map.get(OPENED, id * 2 + (if to_write then 1 else 0)) ?? 0
+
+fn fifo_added(id: Int, wants: Int, v: state.Desc, closing: Bool) -> Int = {
+  let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+  if fd >= 0 then {
+    if wants != 1 then OPENED[id * 2] = times_opened(id, false) + 1
+    if wants != 0 then OPENED[id * 2 + 1] = times_opened(id, true) + 1
+  }
+  fd
+}
+
 fn open_fifo(ino: Int, v: state.Desc, flags: Int, closing: Bool) -> Int = {
   let n = nodes.get(ino)
   let id = if n.rdev != 0 then n.rdev else state.new_id()
@@ -259,18 +277,18 @@ fn open_fifo(ino: Int, v: state.Desc, flags: Int, closing: Bool) -> Int = {
   if int.band(flags, 2048) != 0 and wants == 1 and p.readers <= 0 then -6
   else if t.done == 0 and int.band(flags, 2048) == 0 and wants != 2 then {
     nodes.hold(ino)
-    let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+    let fd = fifo_added(id, wants, v, closing)
     if fd < 0 then fd
     else if (wants == 0 and p.writers > 0) or (wants == 1 and p.readers > 0) then fd
     else {
-      state.put_thread({ ...t, done: fd + 1 })
+      state.put_thread({ ...t, done: times_opened(id, wants == 0) * 1048576 + fd + 1 })
       blocked()
     }
   }
-  else if t.done > 0 then (if (wants == 0 and p.writers <= 0) or (wants == 1 and p.readers <= 0) then blocked() else t.done - 1)
+  else if t.done > 0 then (if times_opened(id, wants == 0) == t.done / 1048576 then blocked() else t.done % 1048576 - 1)
   else {
     nodes.hold(ino)
-    files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+    fifo_added(id, wants, v, closing)
   }
 }
 
@@ -394,7 +412,7 @@ fn dents(mut m: Buf, fd: Int, buf: Int, room: Int) -> Int = {
     var full = false
     while not full and at < total {
       let name = list.get(v.names, at) ?? ""
-      let raw = bytes.from_string(name)
+      let raw = names.raw(name)
       let len = (19 + bytes.len(raw) + 1 + 7) / 8 * 8
       let ino = if at == 0 then v.ino else if at == 1 then vfs.up(v.ino) else vfs.child(v.ino, name)
       if bytes.len(out) + len > room then full = true
@@ -658,7 +676,7 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       0
     },
     _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
-      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
+      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, v.kind == state.master_kind(), request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
       else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35092, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
       else if v.kind == state.socket_kind() and request == 35090 then interfaces(m, at)
@@ -696,6 +714,7 @@ effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int)
   ok((ino, n)) => match spot(m, to_fd, to_at) {
     err(e) => state.errno(e),
     ok(p) => if p.ino != 0 then -17
+      else if p.slash then -2
       else if n.kind == nodes.directory() then -1
       else if vfs.frozen(p.dir) then -30
       else if procfs.is(ino) or procfs.is(p.dir) then -18
@@ -1109,6 +1128,12 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if us < 0 or us >= 1000000 then -33
     else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
   }
+  // SO_LINGER: whether to, and for how long, kept as one number.
+  else if level == 1 and name == 13 then {
+    if len < 8 then -22
+    else if not user.fits(m, at, 8) then -14
+    else socks.set_option(id, level, name, if user.word(m, at) == 0 then 0 else 1 + 2 * user.word(m, at + 4))
+  }
   else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
 }
 
@@ -1171,7 +1196,7 @@ fn area_asked(mut m: Buf, all: List[areas.Area], at: Int) -> Int = {
       some(x) if fits(x) => {
         let file = areas.is(x, areas.FILE)
         let room = user.word(m, at + 80)
-        let name = if x.name == "" then bytes.new() else bytes.from_string(x.name) + bytes.zeros(1)
+        let name = if x.name == "" then bytes.new() else names.raw(x.name) + bytes.zeros(1)
         if room > 0 and bytes.len(name) > room then -36
         else if room > 0 and not user.give(m, user.long(m, at + 88), name) then -14
         else if user.give(m, at + 24, user.longs([x.lo, x.hi, shown(x), abi.PAGE_SIZE, if file then x.off else 0, if file then x.ino else 0]) + user.words([if file then 8 else 0, if file then 1 else 0, if room > 0 then bytes.len(name) else 0])) then 0
@@ -1182,7 +1207,7 @@ fn area_asked(mut m: Buf, all: List[areas.Area], at: Int) -> Int = {
   }
 }
 
-fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
+fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, said: socks.With, flags: Int) -> Int = {
   let v = state.file(fd)
   let id = socket_of(fd)
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
@@ -1193,7 +1218,7 @@ fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds:
     else if socks.corks() or int.band(flags, 32768) != 0 then together(id, src, at, count, dest, key, flags, waits)
     else -1000000
   while id > 0 and answer == -1000000 {
-    let n = socks.send(id, src, at + done, count - done, dest, key, if done == 0 then fds else [])
+    let n = socks.send(id, src, at + done, count - done, dest, key, if done == 0 then said else { ...said, fds: [] })
     if n == -11 then {
       let r = if waits then socket_waits(id, 21) else -11
       answer = if r == -11 and done > 0 then done else r
@@ -1246,23 +1271,25 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
       let a = address_at(m, user.long(m, at), if user.long(m, at) == 0 then 0 else user.int32(m, at + 8)) ?? bytes.new()
       let control_at = user.long(m, at + 32)
       let control_len = user.long(m, at + 40)
-      let fds = if control_len >= 16 and user.fits(m, control_at, control_len) and user.word(m, control_at + 8) == 1 and user.word(m, control_at + 12) == 1 then list.range(0, (int.min(user.long(m, control_at), control_len) - 16) / 4) |> list.map((k) => state.desc_of(user.int32(m, control_at + 16 + k * 4))) else []
-      if list.contains(fds, 0) then -9
-      else match path_key(m, a) {
+      let there = control_len < ancillary.head() or user.fits(m, control_at, control_len)
+      match if there then ancillary.read(m, control_at, control_len, socks.get(state.file(fd).id).family) else err(14) {
         err(e) => state.errno(e),
-        ok(key) => {
-          let first = state.me().done == 0
-          let n = match all {
-            [(p, len)] => send(fd, user.span(m, p, p + len), 0, len, a, key, fds, flags),
-            _ => {
-              let b = gathered(m, all)
-              send(fd, b, 0, bytes.len(b), a, key, fds, flags)
-            },
-          }
-          if fds != [] and first and (n >= 0 or (n == blocked() and state.me().done > 0)) then for d in fds {
-            state.put_desc(d, { ...state.desc(d), holders: state.desc(d).holders + 1 })
-          }
-          n
+        ok(said) => match path_key(m, a) {
+          err(e) => state.errno(e),
+          ok(key) => {
+            let first = state.me().done == 0
+            let n = match all {
+              [(p, len)] => send(fd, user.span(m, p, p + len), 0, len, a, key, said, flags),
+              _ => {
+                let b = gathered(m, all)
+                send(fd, b, 0, bytes.len(b), a, key, said, flags)
+              },
+            }
+            if first and (n >= 0 or (n == blocked() and state.me().done > 0)) then for d in said.fds {
+              state.put_desc(d, { ...state.desc(d), holders: state.desc(d).holders + 1 })
+            }
+            n
+          },
         },
       }
     },
@@ -1318,6 +1345,26 @@ effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at
   n
 }
 
+// The files that came with a message, as many as there is room for, as SCM_RIGHTS
+// at at. Gives how many bytes that took, and whether there were more.
+fn given_files(mut m: Buf, at: Int, room: Int, all: List[Int], closes: Bool) -> (Int, Bool) = {
+  let fit = int.max((room - ancillary.head()) / 4, 0)
+  var given = 0
+  for d in all {
+    let new = if given < fit then state.free_fd(0) else -1
+    if new >= 0 then {
+      state.set_slot(state.pid(), new, d, closes)
+      user.set_u32(m, at + ancillary.head() + given * 4, new)
+      given = given + 1
+    } else files.let_go(d)
+  }
+  if given == 0 then (0, all != []) else {
+    let long = ancillary.head() + given * 4
+    let _ = user.give(m, at, user.longs([long]) + user.words([1, 1]))
+    (int.min(ancillary.aligned(long), room), given < list.len(all))
+  }
+}
+
 effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
   if wrong_header(m, at) != 0 then wrong_header(m, at)
   else if not_queued(fd, flags) != 0 then not_queued(fd, flags)
@@ -1346,28 +1393,11 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
         }
         let room = user.long(m, at + 40)
         let control_at = user.long(m, at + 32)
-        let fit = int.max((room - 16) / 4, 0)
-        var given = 0
-        if got.fds != [] and fit > 0 and user.takes(m, control_at, room) then {
-          for d in got.fds {
-            if given < fit then {
-              let new = state.free_fd(0)
-              if new >= 0 then {
-                state.set_slot(state.pid(), new, d, int.band(flags, 1073741824) != 0)
-                user.set_u32(m, control_at + 16 + given * 4, new)
-                given = given + 1
-              }
-            } else files.let_go(d)
-          }
-          user.set_i64(m, control_at, 16 + given * 4)
-          user.set_u32(m, control_at + 8, 1)
-          user.set_u32(m, control_at + 12, 1)
-        }
-        else for d in got.fds {
-          files.let_go(d)
-        }
-        user.set_i64(m, at + 40, if given > 0 then (16 + given * 4 + 7) / 8 * 8 else 0)
-        user.set_u32(m, at + 48, int.bor(if got.size > total then 32 else 0, if given < list.len(got.fds) then 8 else 0))
+        let ready = control_at != 0 and room >= ancillary.head() and user.takes(m, control_at, room)
+        let (before, cut) = if ready then ancillary.written(m, control_at, room, ancillary.told(socket_of(fd), got)) else (0, room > 0 and ancillary.told(socket_of(fd), got) != [])
+        let (files, few) = given_files(m, control_at + before, if ready then room - before else 0, got.said.fds, int.band(flags, 1073741824) != 0)
+        user.set_i64(m, at + 40, before + files)
+        user.set_u32(m, at + 48, int.bor(int.bor(if got.size > total then 32 else 0, if cut or few then 8 else 0), int.band(flags, 1073741824) + (if got.whole and socks.get(socket_of(fd)).proto == 132 then 128 else 0)))
       }
       n
     },
@@ -1468,7 +1498,7 @@ fn marks_of(ino: Int) -> Map[String, Bytes] = map.get(MARKS, ino) ?? map.new()
 
 fn mark_name(m: Span, at: Int) -> Result[String, Int] = match user.text_at(m, at, 256) {
   none => err(if user.fits(m, at, 1) then 34 else 14),
-  some(b) => if bytes.len(b) == 0 then err(34) else ok(bytes.to_string_lossy(b)),
+  some(b) => if bytes.len(b) == 0 then err(34) else ok(names.text(b)),
 }
 
 // Whether what is asked of a value may be done: 4 to read it, 2 to change it.
@@ -1509,7 +1539,7 @@ fn mark_read(mut m: Buf, ino: Int, name: String, at: Int, n: Int) -> Int = {
 }
 
 fn mark_names(mut m: Buf, ino: Int, at: Int, n: Int) -> Int = {
-  let b = bytes.from_string(map.keys(marks_of(ino)) |> list.map((k) => k + "\u{0}") |> list.join(""))
+  let b = names.raw(map.keys(marks_of(ino)) |> list.map((k) => k + "\u{0}") |> list.join(""))
   if n == 0 then bytes.len(b) else if n < bytes.len(b) then -34 else if user.give(m, at, b) then bytes.len(b) else -14
 }
 
@@ -1794,7 +1824,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     let cwd = state.us().cwd
     if not procfs.is(cwd) and nodes.get(cwd).nlink <= 0 then -2
     else {
-      let b = bytes.from_string(here() + "\u{0}")
+      let b = names.raw(here() + "\u{0}")
       if a1 >= 0 and bytes.len(b) > a1 then -34 else if user.give(m, a0, b) then bytes.len(b) else -14
     }
   },
@@ -1983,7 +2013,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   78 => if a3 <= 0 then -22 else match linked_text(m, a0, a1) {
     err(e) => state.errno(e),
     ok(text) => {
-      let b = bytes.from_string(text)
+      let b = names.raw(text)
       let n = int.min(bytes.len(b), a3)
       if a3 <= 0 then -22 else if user.give(m, a2, bytes.slice(b, 0, n)) then n else -14
     },
@@ -2203,7 +2233,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
-      ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, [], a3),
+      ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, socks.alone(), a3),
     },
   },
   207 => receive_from(m, a0, a1, a2, a3, a4, a5)!,
@@ -2482,12 +2512,12 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
     1 => if a1 < 0 or a1 > 64 then -22 else noted(aside.told_of_end(), p.pid, a1, 0),
     15 => match user.text_at(m, a1, 16) {
       some(b) => {
-        state.put_thread({ ...state.me(), name: bytes.to_string_lossy(b) })
+        state.put_thread({ ...state.me(), name: names.text(b) })
         0
       },
       none => match user.take(m, a1, 15) {
         some(b) => {
-          state.put_thread({ ...state.me(), name: bytes.to_string_lossy(b) })
+          state.put_thread({ ...state.me(), name: names.text(b) })
           0
         },
         none => -14,
@@ -2495,7 +2525,7 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
     },
     16 => {
       var name = bytes.buf(16)
-      let shown = bytes.from_string(state.me().name)
+      let shown = names.raw(state.me().name)
       bytes.copy_from(name, shown, 0, 0, int.min(bytes.len(shown), 15))
       if user.give(m, a1, name) then 0 else -14
     },
@@ -2569,7 +2599,7 @@ fn strings(m: Span, at: Int) -> Option[List[Bytes]] =
 fn script_line(head: Bytes) -> List[String] =
   if bits.byte(head, 0) != 35 or bits.byte(head, 1) != 33 then []
   else {
-    let first = string.split(bytes.to_string_lossy(bytes.slice(head, 2, int.min(bytes.len(head), 256))), "\n") |> list.first ?? ""
+    let first = string.split(names.text(bytes.slice(head, 2, int.min(bytes.len(head), 256))), "\n") |> list.first ?? ""
     let trimmed = string.trim(string.replace(first, "\t", " "))
     match string.split_once(trimmed, " ") {
       some((program, rest)) => if string.trim(rest) == "" then [program] else [program, string.trim(rest)],
@@ -2590,7 +2620,7 @@ fn planned(ino: Int, path: String, args: List[Bytes], envs: List[Bytes], depth: 
     if depth >= 5 then err(40)
     else match vfs.resolve(state.us().cwd, program, true) {
       err(e) => err(e),
-      ok(next) => match planned(next, program, (script |> list.map(bytes.from_string)) + [bytes.from_string(path)] + list.drop(args, 1), envs, depth + 1) {
+      ok(next) => match planned(next, program, (script |> list.map(names.raw)) + [names.raw(path)] + list.drop(args, 1), envs, depth + 1) {
         err(e) => err(e),
         ok(ex) => ok({ ...ex, path: if depth == 0 then path else ex.path }),
       },

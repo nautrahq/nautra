@@ -416,7 +416,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.text_kind() then (if writes(v) then procfs.written(v.ino, bytes.slice(src, from, from + count)) else -9)
   else if v.kind == state.full_kind() then -28
   else if v.kind == state.pipe_kind() then (if writes(v) then pipe_write(v, src, from, count) else -9)
-  else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", [])
+  else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", socks.alone())
   else if v.kind == state.event_kind() then {
     let n = bytes.try_get_int(src, from, I64Le) ?? 0
     if count < 8 or n == -1 then -22
@@ -505,9 +505,10 @@ fn seen(w: state.Watch) -> Int =
     if r == 0 or int.band(w.events, 2147483648) == 0 then r
     else {
       let (came, went) = state.stirred(state.object(state.desc(w.desc)))
-      let input = if came != w.came then int.band(r, int.bnot(260)) else 0
-      let output = if went != w.went then int.band(r, 260) else 0
-      int.bor(input, output)
+      // A change of either kind has all that is so now told, as Linux does.
+      let input = came != w.came and int.band(r, int.bnot(260)) != 0
+      let output = went != w.went and int.band(r, 260) != 0
+      if input or output then r else 0
     }
   }
 
@@ -569,6 +570,8 @@ fn node_of(d: Int) -> (Int, nodes.Node) = {
   else if list.contains([state.stdin_kind(), state.stdout_kind(), state.stderr_kind()], v.kind) then (100 + v.kind, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })
   else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
   else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
+  // A device that was opened by a name is the file of that name.
+  else if v.ino != 0 and nodes.has(v.ino) then (v.ino, vfs.node(v.ino))
   else (100 + v.kind, { ...nodes.blank(nodes.character(), 432), nlink: 1, rdev: device(v) })
 }
 
