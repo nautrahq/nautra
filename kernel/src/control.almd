@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// FCNTL: what a program asks of a descriptor besides reading and writing it.
+import self.files
+import self.locks
+import self.maps
+import self.nodes
+import self.notices
+import self.owners
+import self.state
+import self.user
+
+// The words an open file keeps of what it was opened with, as F_GETFL shows
+// them: how, O_APPEND, O_NONBLOCK, O_DSYNC, O_DIRECTORY, O_NOFOLLOW, O_DIRECT,
+// O_NOATIME and O_SYNC.
+fn kept(flags: Int) -> Int = int.band(flags, 1432579)
+
+// The file was made by the open that gave this descriptor (F_CREATED_QUERY).
+fn created() -> Int = 4294967296
+
+// The words F_SETFL may change: O_APPEND, O_NONBLOCK, O_DIRECT, O_NOATIME.
+fn settable() -> Int = 1024 + 2048 + 65536 + 262144
+
+fn is_file(v: state.Desc) -> Bool = v.kind == state.file_kind() or v.kind == state.dir_kind()
+
+// Files that can tell their owner of what comes to them.
+fn can_tell(v: state.Desc) -> Bool = list.contains([state.pipe_kind(), state.socket_kind(), state.master_kind(), state.slave_kind(), state.notice_kind()], v.kind)
+
+fn duplicated(old: Int, new: Int, closing: Bool) -> Int = {
+  let d = state.desc_of(old)
+  if d == 0 then -9
+  else if new < 0 then new
+  else {
+    state.install(new, d, closing)
+    new
+  }
+}
+
+fn flags_of(v: state.Desc) -> Int =
+  if v.kind == state.path_kind() then int.bor(int.band(v.flags, 16384 + 32768), 2097152)
+  else int.bor(int.band(v.flags, if is_file(v) then 1440771 else 392195), if is_file(v) then 131072 else 0)
+
+fn set_flags(d: Int, fd: Int, flags: Int) -> Int = {
+  let v = state.desc(d)
+  if int.band(flags, 262144) != 0 and int.band(v.flags, 262144) == 0 and not may_hide(nodes.get(v.ino)) then -1
+  else {
+    let on = int.band(flags, 8192) != 0
+    let tells = if can_tell(v) and on then 8192 else 0
+    state.put_desc(d, { ...v, flags: int.bor(int.band(v.flags, int.bnot(settable() + 8192)), int.bor(int.band(flags, settable()), tells)) })
+    if can_tell(v) and on != (int.band(v.flags, 8192) != 0) then owners.tells(d, fd, on)
+    0
+  }
+}
+
+// Whether the caller may read a file without its time of access telling.
+fn may_hide(n: nodes.Node) -> Bool = int.band(state.us().caps, 1) != 0 or n.uid == state.us().euid
+
+fn given_owner(m: Span, d: Int, at: Int) -> Int =
+  if not user.fits(m, at, 8) then -14 else owners.put(d, user.int32(m, at), user.int32(m, at + 4))
+
+// F_SETOWN: a process, or below 0 a group of them.
+fn plain_owner(d: Int, who: Int) -> Int = if who < 0 then owners.put(d, 2, 0 - who) else owners.put(d, 1, who)
+
+// F_ADD_SEALS: what may no longer be done to a memory file, whoever has it open.
+fn sealed(v: state.Desc, asked: Int) -> Int = {
+  let had = nodes.seals(v.ino)
+  let n = nodes.get(v.ino)
+  // One that was runnable and stays so is not to be changed either.
+  let more = if int.band(asked, 32) != 0 and int.band(n.mode, 73) != 0 then int.bor(asked, 30) else asked
+  if v.kind != state.file_kind() or had < 0 then -22
+  else if not files.writes(v) then -1
+  else if int.band(asked, int.bnot(63)) != 0 then -22
+  else if int.band(had, 1) != 0 then -1
+  else if int.band(more, 8) != 0 and int.band(had, 8) == 0 and maps.written_through(v.ino) then -16
+  else {
+    nodes.seal(v.ino, int.bor(had, more))
+    0
+  }
+}
+
+fn asked(mut m: Buf, fd: Int, command: Int, arg: Int) -> Int = {
+  let d = state.desc_of(fd)
+  let v = state.desc(d)
+  if v.kind < 0 or (v.kind == state.path_kind() and not list.contains([0, 1030, 1, 2, 3, 1027], command)) then -9
+  else match command {
+    0 => if arg < 0 or arg >= state.us().files then -22 else duplicated(fd, state.free_fd(arg), false),
+    1030 => if arg < 0 or arg >= state.us().files then -22 else duplicated(fd, state.free_fd(arg), true),
+    1 => if state.closes(fd) then 1 else 0,
+    2 => {
+      state.set_slot(state.pid(), fd, d, int.band(arg, 1) != 0)
+      0
+    },
+    3 => flags_of(v),
+    4 => set_flags(d, fd, arg),
+    8 => plain_owner(d, user.signed(arg)),
+    9 => if owners.of(d).kind == 2 then 0 - owners.of(d).who else owners.of(d).who,
+    10 => owners.put_signal(d, arg),
+    11 => owners.of(d).sig,
+    15 => given_owner(m, d, arg),
+    16 => if user.give(m, arg, user.words([owners.of(d).kind, owners.of(d).who])) then 0 else -14,
+    1024 => locks.lease(d, fd, user.signed(arg)),
+    1025 => locks.lease_of(d),
+    1026 => notices.directory(d, fd, int.band(arg, 4294967295)),
+    1027 => if state.desc_of(user.signed(arg)) == 0 then -9 else if state.desc_of(user.signed(arg)) == d then 1 else 0,
+    1028 => if int.band(v.flags, created()) != 0 then 1 else 0,
+    1031 => if v.kind == state.pipe_kind() then files.pipe_sized(v, arg) else -9,
+    1032 => if v.kind == state.pipe_kind() then state.pipe(v.id).room else -9,
+    1033 => sealed(v, int.band(arg, 4294967295)),
+    1034 => if v.kind == state.file_kind() and nodes.seals(v.ino) >= 0 then nodes.seals(v.ino) else -22,
+    _ => if list.contains([5, 6, 7, 36, 37, 38], command) then locks.range_lock(m, d, arg, command) else -22,
+  }
+}

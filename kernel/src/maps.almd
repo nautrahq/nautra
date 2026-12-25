@@ -335,9 +335,10 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
   let v = if anonymous then state.no_desc() else state.file(fd)
   if len <= 0 or not abi.aligned(off) then abi.EINVAL
   else if fixed and not abi.aligned(want) then abi.EINVAL
-  else if not anonymous and v.kind < 0 then abi.EBADF
+  else if not anonymous and (v.kind < 0 or v.kind == state.path_kind()) then abi.EBADF
   else if not anonymous and v.kind != state.file_kind() and v.kind != state.zero_kind() then abi.ENODEV
   else if not anonymous and v.kind == state.file_kind() and int.band(v.flags, abi.O_ACCMODE) == abi.O_WRONLY then abi.EACCES
+  else if shared and not anonymous and abi.has(rights, abi.PROT_WRITE) and v.kind == state.file_kind() and nodes.barred(v.ino, 24) then abi.EPERM
   // What processes share is kept in the kernel's own memory, as one block of bytes.
   else if shared and len > SHARED_MOST then abi.ENOMEM
   else if not anonymous and shared and abi.has(rights, abi.PROT_WRITE) and v.kind == state.file_kind() and int.band(v.flags, abi.O_ACCMODE) != abi.O_RDWR then abi.EACCES
@@ -361,7 +362,7 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
         else state.put_shared(object, bytes.zeros(size))
         let _ = state.use_shared(object, 1)
         let now = state.space(at)
-        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR }] })
+        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or (int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR and not nodes.barred(v.ino, 24)) }] })
       }
       if abi.has(rights, abi.PROT_EXEC) then runs(addr, addr + size) else touched(addr, addr + size)
       addr
@@ -468,6 +469,9 @@ fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int
     },
   }
 }
+
+// Whether any process has a file mapped so that it may write to it there.
+fn written_through(ino: Int) -> Bool = state.all_spaces() |> list.any((s) => list.any(state.space(s).regions, (r) => r.object == file_object(ino) and r.writes))
 
 // Whether something is mapped all the way from from up to to, a range set
 // aside with no rights included.

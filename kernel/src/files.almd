@@ -1,6 +1,10 @@
+import self.aside
+import self.locks
 import self.mq
 import self.net
 import self.nodes
+import self.notices
+import self.owners
 import self.procfs
 import self.pty
 import self.socks
@@ -11,8 +15,6 @@ import io
 import random
 
 var INPUT_TOLD = false
-
-fn pipe_room() -> Int = 65536
 
 fn ends(v: state.Desc) -> Int = int.band(v.flags, 3)
 
@@ -49,16 +51,20 @@ fn let_go(d: Int) -> Unit = {
   else {
     state.drop_desc(d)
     state.stir()
+    locks.dropped(d, v)
+    owners.gone(d)
     if v.kind == state.file_kind() then {
       if writes(v) then {
         vfs.saved(v.dir, vfs.base(v.name), v.ino)
       }
-      let had = state.flocks(v.ino)
-      if list.any(had, (l) => l.owner == d) then state.put_flocks(v.ino, list.filter(had, (l) => l.owner != d))
-      if state.all_notices() != [] then nodes.told(v.dir, vfs.base(v.name), if writes(v) then 8 else 16, 0)
+      told(v, if writes(v) then 8 else 16)
       nodes.release(v.ino)
     }
-    else if v.kind == state.dir_kind() or v.kind == state.path_kind() then nodes.release(v.ino)
+    else if v.kind == state.dir_kind() then {
+      told(v, 16)
+      nodes.release(v.ino)
+    }
+    else if v.kind == state.path_kind() then nodes.release(v.ino)
     else if v.kind == state.pipe_kind() then {
       let p = state.pipe(v.id)
       let left = { ...p, readers: p.readers - (if reads(v) then 1 else 0), writers: p.writers - (if writes(v) then 1 else 0) }
@@ -113,7 +119,8 @@ fn close_at(p: Int, fd: Int) -> Unit = {
   let d = state.slot_of(p, fd) / 2
   let v = state.desc(d)
   state.clear_slot(p, fd)
-  if v.kind == state.file_kind() and list.any(state.ranges(v.ino), (l) => l.owner == p) then state.put_ranges(v.ino, state.ranges(v.ino) |> list.filter((l) => l.owner != p))
+  locks.closed(p, v)
+  if notices.any() then notices.closed(p, d)
   if v.kind == state.mail_kind() then mq.left_by(p, v.id)
   let_go(d)
 }
@@ -131,6 +138,10 @@ fn share_all(from: Int, to: Int) -> Unit =
     state.set_slot(to, fd, slot / 2, slot % 2 == 1)
   }
 
+// Something happened to an open file, for whoever watches it.
+fn told(v: state.Desc, mask: Int) -> Unit =
+  if nodes.watched() and v.ino != 0 and not procfs.is(v.ino) then nodes.told(v.dir, vfs.base(v.name), v.ino, mask, 0)
+
 fn moved(d: Int, at: Int) -> Unit = state.put_desc(d, { ...state.desc(d), at: at })
 
 effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = {
@@ -146,6 +157,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
       let n = nodes.fill(got, v.ino, from, 0, want)
       user.copy_in(m, buf, got, 0, n)
       if at < 0 and n > 0 then moved(d, from + n)
+      if n > 0 then told(v, 1)
       n
     }
   }
@@ -200,12 +212,33 @@ fn pipe_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   if count == 0 then 0
   else if had == 0 then (if p.writers <= 0 then 0 else -11)
   else {
-    let n = int.min(count, had)
+    let (n, gone) = if p.packets == [] then (int.min(count, had), int.min(count, had)) else packet(p.packets, count)
     user.copy_in(m, buf, p.data, 0, n)
-    state.put_pipe(v.id, { ...p, data: if n == had then bytes.new() else bytes.slice(p.data, n, had) })
-    state.went(state.object(v))
+    drained(v, p, gone)
     n
   }
+}
+
+// How much a read of count bytes takes of a pipe that holds packets, and how
+// much of it leaves the pipe: what was not read of a packet is lost.
+fn packet(all: List[Int], count: Int) -> (Int, Int) = {
+  let k = list.first(all) ?? 0
+  if k < 0 then (int.min(count, 0 - k), int.min(count, 0 - k)) else (int.min(count, k), k)
+}
+
+fn past_packets(all: List[Int], n: Int) -> List[Int] = match all {
+  [k, ..rest] => if n <= 0 then all
+    else if n >= int.abs(k) then past_packets(rest, n - int.abs(k))
+    else [if k < 0 then k + n else k - n] + rest,
+  [] => [],
+}
+
+// The first n bytes leave a pipe. One that could be written to before is no
+// news to who waits to write.
+fn drained(v: state.Desc, p: state.Pipe, n: Int) -> Unit = {
+  let had = bytes.len(p.data)
+  state.put_pipe(v.id, { ...p, data: if n == had then bytes.new() else bytes.slice(p.data, n, had), packets: if p.packets == [] then [] else past_packets(p.packets, n) })
+  if had + 4096 > p.room then state.went(state.object(v))
 }
 
 // Up to n bytes from the front of a pipe, taken out of it unless they stay.
@@ -213,14 +246,33 @@ fn pipe_front(v: state.Desc, n: Int, stay: Bool) -> Bytes = {
   let p = state.pipe(v.id)
   let had = bytes.len(p.data)
   let some_of = bytes.slice(p.data, 0, int.min(n, had))
-  if not stay and bytes.len(some_of) > 0 then {
-    state.put_pipe(v.id, { ...p, data: bytes.slice(p.data, bytes.len(some_of), had) })
-    state.went(state.object(v))
-  }
+  if not stay and bytes.len(some_of) > 0 then drained(v, p, bytes.len(some_of))
   some_of
 }
 
-fn pipe_left(v: state.Desc) -> Int = pipe_room() - bytes.len(state.pipe(v.id).data)
+fn pipe_left(v: state.Desc) -> Int = {
+  let p = state.pipe(v.id)
+  p.room - bytes.len(p.data)
+}
+
+// F_SETPIPE_SZ: a pipe holds a power of two of pages, and no more than
+// /proc/sys/fs/pipe-max-size unless the caller may have more, which none here may.
+fn pipe_sized(v: state.Desc, asked: Int) -> Int = {
+  let want = int.band(asked, 4294967295)
+  var room = 4096
+  while room < want {
+    room = room * 2
+  }
+  let p = state.pipe(v.id)
+  if want > 2147483648 then -22
+  else if room > p.room and room > 1048576 then -1
+  else if room < bytes.len(p.data) then -16
+  else {
+    state.put_pipe(v.id, { ...p, room: room })
+    if room > p.room then state.went(state.object(v))
+    room
+  }
+}
 
 fn event_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
   let had = state.counted(v.id)
@@ -302,32 +354,24 @@ fn signal_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
 }
 
 fn noticed() -> Unit = {
-  let said = nodes.changes()
-  if said != [] then for id in state.all_notices() {
-    var q = state.queue(id)
-    let before = list.len(q)
-    for c in said {
-      let ino = nodes.child(c.dir, c.name)
-      for w in state.notices(id) {
-        let kind = int.band(c.mask, 1073741823)
-        if int.band(w.mask, kind) != 0 and (w.ino == c.dir or (w.ino == ino and int.band(kind, 960) == 0)) then {
-          let name = if w.ino == c.dir then bytes.from_string(c.name) else bytes.new()
-          let len = if bytes.len(name) == 0 then 0 else (bytes.len(name) + 16) / 16 * 16
-          var b = bytes.buf(16 + len)
-          bytes.put_int(b, 0, w.number, U32Le)
-          bytes.put_int(b, 4, c.mask, U32Le)
-          bytes.put_int(b, 8, c.cookie, U32Le)
-          bytes.put_int(b, 12, len, U32Le)
-          bytes.copy_from(b, name, 16, 0, bytes.len(name))
-          if list.last(q) != some(bytes.to_bytes(b)) then q = q + [bytes.to_bytes(b)]
-        }
-      }
-    }
-    if list.len(q) != before then {
-      state.put_queue(id, q)
-      state.came(state.notice_kind() * 4294967296 + id)
-    }
-  }
+  notices.due()
+  owners.due()
+}
+
+// An eventfd counts up to 2^64 - 2, which is -2 here: whether n more fit.
+fn has_room(had: Int, n: Int) -> Bool = {
+  let least = int.bshl(1, 63)
+  int.bxor(int.bnot(had), least) > int.bxor(n, least)
+}
+
+// How long a file the caller may make (RLIMIT_FSIZE), or -1 for any length.
+fn longest() -> Int =
+  if not aside.any_limit() then -1
+  else list.get(aside.row(aside.limits(), state.pid()), 2) ?? -1
+
+fn too_long() -> Int = {
+  state.raise_on(state.tid(), 25, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+  -27
 }
 
 effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int = {
@@ -337,12 +381,16 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
     if not writes(v) then -9
     else if count == 0 then 0
     else {
-      let to = if at >= 0 then at else if int.band(v.flags, state.append()) != 0 then nodes.get(v.ino).size else v.at
-      if to + count > 68719476736 then -27
+      let to = if int.band(v.flags, state.append()) != 0 then nodes.get(v.ino).size else if at >= 0 then at else v.at
+      let most = longest()
+      if most >= 0 and to >= most then too_long()
+      else if most >= 0 and to + count > most then write_some(d, src, from, most - to, at)!
+      else if to + count > 68719476736 then -27
+      else if nodes.barred(v.ino, 24) or (to + count > nodes.get(v.ino).size and nodes.barred(v.ino, 4)) then -1
       else {
         nodes.write(v.ino, to, src, from, count, state.now())
         if at < 0 then moved(d, to + count)
-        if state.all_notices() != [] then nodes.told(v.dir, vfs.base(v.name), 2, 0)
+        told(v, 2)
         count
       }
     }
@@ -368,9 +416,11 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.pipe_kind() then (if writes(v) then pipe_write(v, src, from, count) else -9)
   else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", [])
   else if v.kind == state.event_kind() then {
-    if count < 8 then -22
+    let n = bytes.try_get_int(src, from, I64Le) ?? 0
+    if count < 8 or n == -1 then -22
+    else if not has_room(state.counted(v.id), n) then -11
     else {
-      state.put_count(v.id, state.counted(v.id) + (bytes.try_get_int(src, from, I64Le) ?? 0))
+      state.put_count(v.id, state.counted(v.id) + n)
       state.came(state.object(v))
       8
     }
@@ -383,16 +433,19 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
 fn pipe_write(v: state.Desc, src: Span, from: Int, count: Int) -> Int = {
   let p = state.pipe(v.id)
   let had = bytes.len(p.data)
-  let left = pipe_room() - had
+  let left = p.room - had
   if p.readers <= 0 then -32
   else if count == 0 then 0
   else if left <= 0 or (count <= 4096 and left < count) then -11
   else {
-    let n = int.min(count, left)
+    // With O_DIRECT each write is a packet, of a page at most.
+    let direct = int.band(v.flags, 65536) != 0
+    let n = if direct then int.min(int.min(count, left), 4096) else int.min(count, left)
     var data = bytes.thaw(p.data)
     state.put_pipe(v.id, { ...p, data: bytes.new() })
     bytes.append_bytes(data, bytes.slice(src, from, from + n))
-    state.put_pipe(v.id, { ...p, data: bytes.freeze(data) })
+    let packets = if direct then (if had > 0 and p.packets == [] then [0 - had] else p.packets) + [n] else if p.packets == [] then [] else p.packets + [0 - n]
+    state.put_pipe(v.id, { ...p, data: bytes.freeze(data), packets: packets })
     state.came(state.object(v))
     n
   }
@@ -404,14 +457,14 @@ fn readiness(d: Int) -> Int = {
   else if v.kind == state.pipe_kind() then {
     let p = state.pipe(v.id)
     let input = if not reads(v) then 0 else int.bor(if bytes.len(p.data) > 0 then 65 else 0, if p.writers <= 0 then 16 else 0)
-    let output = if not writes(v) then 0 else int.bor(if bytes.len(p.data) + 4096 <= pipe_room() then 260 else 0, if p.readers <= 0 then 8 else 0)
+    let output = if not writes(v) then 0 else int.bor(if bytes.len(p.data) + 4096 <= p.room then 260 else 0, if p.readers <= 0 then 8 else 0)
     int.bor(input, output)
   }
   else if v.kind == state.socket_kind() then {
     let r = socks.ready(v.id)
     int.bor(r, int.bor(if int.band(r, 1) != 0 then 64 else 0, if int.band(r, 4) != 0 then 256 else 0))
   }
-  else if v.kind == state.event_kind() then (if state.counted(v.id) > 0 then 5 else 4)
+  else if v.kind == state.event_kind() then counter_ready(state.counted(v.id))
   else if v.kind == state.timer_kind() then {
     ticked(v.id)
     if state.timer(v.id).late > 0 then 1 else 0
@@ -427,6 +480,9 @@ fn readiness(d: Int) -> Int = {
   else if v.kind == state.stdin_kind() then (if input_came(v) then 65 else 0)
   else 325
 }
+
+// 2^64 - 1, which only the kernel's own additions reach, is an error.
+fn counter_ready(n: Int) -> Int = if n == 0 then 4 else if n == -1 then 9 else if n == -2 then 1 else 5
 
 // Whether the run's input has something to read. What arrives is told to those
 // who watch for a change (EPOLLET) once, and once more after each read.
@@ -455,7 +511,7 @@ fn seen(w: state.Watch) -> Int =
 
 fn epoll_collect(id: Int, most: Int) -> List[(Int, Int)] = {
   var all = state.watches(id)
-  var found: List[(Int, Int)] = []
+  var found: List[(Int, Int, Int)] = []
   var changed = false
   for k in map.keys(all) {
     if list.len(found) < most then match map.get(all, k) {
@@ -464,9 +520,13 @@ fn epoll_collect(id: Int, most: Int) -> List[(Int, Int)] = {
         all = map.remove(all, k)
         changed = true
       } else {
-        let r = seen(w)
+        let o = state.object(state.desc(w.desc))
+        // One waiter alone is given what came, when all asked for that.
+        let alone = int.band(w.events, 2415919104) == 2415919104
+        let r = if alone and state.taken_by_other(o, id) then 0 else seen(w)
         if r != 0 then {
-          found = found + [(r, w.data)]
+          if alone then state.take(o, id)
+          found = found + [(r, w.data, k)]
           if int.band(w.events, 3221225472) != 0 then {
             let (came, went) = state.stirred(state.object(state.desc(w.desc)))
             all = map.set(all, k, { ...w, came: if int.band(r, int.bnot(260)) != 0 then came else w.came, went: if int.band(r, 260) != 0 then went else w.went, off: int.band(w.events, 1073741824) != 0 })
@@ -476,8 +536,17 @@ fn epoll_collect(id: Int, most: Int) -> List[(Int, Int)] = {
       },
     }
   }
-  if changed then state.put_watches(id, all)
-  found
+  // Who was not asked this time comes first the next.
+  let kept = if list.len(found) < most then all else {
+    let told = found |> list.map(((_, _, k)) => k)
+    let (back, front) = map.keys(all) |> list.partition((k) => list.contains(told, k))
+    (front + back) |> list.fold(map.new(), (acc, k) => match map.get(all, k) {
+      some(w) => map.set(acc, k, w),
+      none => acc,
+    })
+  }
+  if changed or list.len(found) == most then state.put_watches(id, kept)
+  found |> list.map(((r, data, _)) => (r, data))
 }
 
 fn device(v: state.Desc) -> Int = {

@@ -7,11 +7,14 @@ import self.frames
 import self.jit
 import self.keep
 import self.kernel
+import self.locks
 import self.maps
 import self.net
 import self.mirror
 import self.mq
 import self.nodes
+import self.notices
+import self.owners
 import self.pages
 import self.pool
 import self.procfs
@@ -663,6 +666,7 @@ fn short_name(path: String) -> String = string.slice(vfs.base(path), 0, int.min(
 fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes, code: Int, heat: Int) -> String = {
   let n = nodes.get(ex.ino)
   let p0 = state.us()
+  aside.put(aside.program(), p0.pid, [ex.ino])
   let bound = aside.first(aside.no_new_rights(), state.tid()) != 0
   let user_id = if int.band(n.mode, 2048) != 0 and not bound then n.uid else p0.euid
   let group_id = if int.band(n.mode, 1032) == 1032 and not bound then n.gid else p0.egid
@@ -1221,6 +1225,9 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   mq.start()
   trace.start()
   aio.start()
+  locks.start()
+  notices.start()
+  owners.start()
   state.booted(random.bytes(16))
   clock()!
   frames.expect(f.memory)

@@ -7,6 +7,8 @@ var FILTERED: Bool = false
 
 var ROOTED: Bool = false
 
+var LIMITED: Bool = false
+
 fn robust() -> Int = 1
 fn rseq() -> Int = 2
 fn turn() -> Int = 3
@@ -18,6 +20,8 @@ fn no_new_rights() -> Int = 8
 fn limits() -> Int = 9
 fn started_with() -> Int = 10
 fn killed_sooner() -> Int = 11
+// The inode of the program a process runs.
+fn program() -> Int = 12
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -25,6 +29,7 @@ fn start() -> Unit = {
   ROWS = map.new()
   FILTERED = false
   ROOTED = false
+  LIMITED = false
 }
 
 fn row(what: Int, who: Int) -> List[Int] = map.get(ROWS, key(what, who)) ?? []
@@ -35,11 +40,14 @@ fn put(what: Int, who: Int, v: List[Int]) -> Unit = {
   if v == [] then ROWS = map.remove(ROWS, key(what, who)) else ROWS[key(what, who)] = v
   if what == filters() and v != [] then FILTERED = true
   if what == rooted() and v != [] then ROOTED = true
+  if what == limits() and v != [] then LIMITED = true
 }
 
 fn any_filter() -> Bool = FILTERED
 
 fn any_root() -> Bool = ROOTED
+
+fn any_limit() -> Bool = LIMITED
 
 fn passed(from: Int, to: Int, which: List[Int]) -> Unit =
   for what in which {
@@ -51,7 +59,7 @@ fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn
 
 fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
   new_thread(thread, to)
-  passed(from, to, [rooted(), limits(), started_with(), killed_sooner()])
+  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), program()])
   if not shares then passed(thread, to, [rseq()])
 }
 
@@ -62,7 +70,7 @@ fn new_program(who: Int) -> Unit =
   }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<12 {
+  for what in 1..<13 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

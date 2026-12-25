@@ -13,7 +13,10 @@ type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, ex
 
 type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restore: Int, state: Int, deadline: Int, seen: Int, done: Int, futex: Int, bits: Int, clear: Int, alt: Int, alt_size: Int, inside: Int, name: String }
 
-type Pipe = { data: Bytes, readers: Int, writers: Int }
+// room is how much a pipe holds. packets is empty but for a pipe written to with
+// O_DIRECT: what each write left there is read alone, and a run of other bytes
+// between them is given below 0.
+type Pipe = { data: Bytes, readers: Int, writers: Int, room: Int, packets: List[Int] }
 
 type Info = { code: Int, pid: Int, uid: Int, value: Int }
 
@@ -409,7 +412,7 @@ fn added(v: Desc, closing: Bool) -> Int = {
   }
 }
 
-fn pipe(id: Int) -> Pipe = map.get(PIPES, id) ?? { data: bytes.new(), readers: 0, writers: 0 }
+fn pipe(id: Int) -> Pipe = map.get(PIPES, id) ?? { data: bytes.new(), readers: 0, writers: 0, room: 65536, packets: [] }
 
 fn put_pipe(id: Int, p: Pipe) -> Unit = {
   PIPES[id] = p
@@ -448,15 +451,34 @@ fn object(v: Desc) -> Int = v.kind * 4294967296 + v.id
 
 fn stirred(o: Int) -> (Int, Int) = map.get(STIRS, o) ?? (0, 0)
 
+// Whether a file is to tell its owner of what comes to it, and what came since
+// it was asked: the object, and whether there is something to read.
+var LISTENED: Bool = false
+
+var ARRIVED: List[(Int, Bool)] = []
+
+fn listen(on: Bool) -> Unit = {
+  LISTENED = on
+  ARRIVED = []
+}
+
+fn take_arrived() -> List[(Int, Bool)] = {
+  let all = ARRIVED
+  if all != [] then ARRIVED = []
+  all
+}
+
 fn came(o: Int) -> Unit = {
   let (a, b) = stirred(o)
   STIRS[o] = (a + 1, b)
+  if LISTENED then ARRIVED = ARRIVED + [(o, true)]
   stir()
 }
 
 fn went(o: Int) -> Unit = {
   let (a, b) = stirred(o)
   STIRS[o] = (a, b + 1)
+  if LISTENED then ARRIVED = ARRIVED + [(o, false)]
   stir()
 }
 
@@ -465,8 +487,26 @@ fn rearm(o: Int, reading: Bool) -> Unit = {
   STIRS[o] = if reading then (a + 1, b) else (a, b + 1)
 }
 
+// What came to an object, by its count, has been given to one of those who asked
+// for it to be given to one alone (EPOLLEXCLUSIVE).
+var TAKEN: Map[Int, (Int, Int)] = map.new()
+
+fn taken_by_other(o: Int, id: Int) -> Bool = match map.get(TAKEN, o) {
+  some((n, who)) => {
+    let (came, _) = stirred(o)
+    who != id and n == came
+  },
+  none => false,
+}
+
+fn take(o: Int, id: Int) -> Unit = {
+  let (came, _) = stirred(o)
+  TAKEN[o] = (came, id)
+}
+
 fn unstir(o: Int) -> Unit = {
   STIRS = map.remove(STIRS, o)
+  if map.len(TAKEN) > 0 then TAKEN = map.remove(TAKEN, o)
 }
 
 fn sig_bit(sig: Int) -> Int = int.bshl(1, sig - 1)
@@ -517,6 +557,18 @@ fn all_notices() -> List[Int] = map.keys(NOTICES)
 fn queue(id: Int) -> List[Bytes] = map.get(QUEUES, id) ?? []
 
 fn put_queue(id: Int, q: List[Bytes]) -> Unit = {
+  QUEUES[id] = q
+}
+
+fn queue_end(id: Int) -> (Int, Option[Bytes]) = match map.get(QUEUES, id) {
+  some(q) => (list.len(q), list.last(q)),
+  none => (0, none),
+}
+
+fn put_last(id: Int, b: Bytes) -> Unit = {
+  var q = queue(id)
+  QUEUES[id] = []
+  q = q + [b]
   QUEUES[id] = q
 }
 

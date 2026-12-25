@@ -1,8 +1,11 @@
 import self.aio
 import self.aside
 import self.frames
+import self.locks
 import self.mq
 import self.nodes
+import self.notices
+import self.owners
 import self.pages
 import self.pool
 import self.state
@@ -17,7 +20,7 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-6"
+fn mark() -> String = "nautra-kept-7"
 
 fn put(v: Int) -> Unit = {
   let out = OUT
@@ -212,7 +215,7 @@ fn cannot() -> String = {
   else if tickers.any() then "it waits for its input with a timer made"
   else if sysv.any() or mq.any() or aio.any() then "it waits for its input with a System V object, a message queue or an asynchronous read made"
   else if trace.any() then "it waits for its input while one process watches another"
-  else if state.any_locks() then "it waits for its input with a file locked"
+  else if locks.any() or owners.any() or notices.any() then "it waits for its input with a file locked, or one whose changes are told"
   else ""
 }
 
@@ -258,7 +261,7 @@ fn put_state() -> Unit = {
   put(list.len(state.all_pipes()))
   for id in state.all_pipes() {
     let p = state.pipe(id)
-    row([id, p.readers, p.writers])
+    row([id, p.readers, p.writers, p.room] + p.packets)
     put_data(p.data)
   }
   pairs(state.all_counts())
@@ -300,7 +303,7 @@ fn take_state() -> Unit = {
   state.put_slots(take_pairs())
   for _ in 0..<take() {
     let v = take_row()
-    state.put_pipe(nth(v, 0), { data: take_data(), readers: nth(v, 1), writers: nth(v, 2) })
+    state.put_pipe(nth(v, 0), { data: take_data(), readers: nth(v, 1), writers: nth(v, 2), room: nth(v, 3), packets: list.drop(v, 4) })
   }
   for (id, n) in take_pairs() {
     state.put_count(id, n)

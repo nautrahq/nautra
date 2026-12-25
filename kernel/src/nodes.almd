@@ -1,6 +1,9 @@
 type Node = { kind: Int, mode: Int, uid: Int, gid: Int, size: Int, atime: Int, mtime: Int, ctime: Int, link: String, layer: Int, at: Int, base: Int, nlink: Int, up: Int, rdev: Int, held: Int }
 
-type Change = { dir: Int, name: String, mask: Int, cookie: Int }
+// Something that happened to the file ino, by the name name in dir. A dir of 0 is
+// for whoever tells it on to find, and one below 0 for a thing that is the file's
+// alone.
+type Change = { dir: Int, name: String, ino: Int, mask: Int, cookie: Int }
 
 fn regular() -> Int = 32768
 fn directory() -> Int = 16384
@@ -47,6 +50,9 @@ var TURNED: List[Int] = []
 
 var NEXT: Int = 2
 
+// What may no longer be done to a memory file (memfd_create), by its inode.
+var SEALS: Map[Int, Int] = map.new()
+
 var WATCHED: Int = 0
 
 var CHANGES: List[Change] = []
@@ -61,6 +67,7 @@ fn start() -> Unit = {
   CHUNKS = map.new()
   LAYERS = []
   HELD = []
+  SEALS = map.new()
   NEXT = 2
   WATCHED = 0
   CHANGES = []
@@ -106,6 +113,24 @@ fn made(n: Node) -> Int = {
   NODES[ino] = n
   if n.kind == directory() then KIDS[ino] = map.new()
   ino
+}
+
+// The seals on a file, or -1 for one that takes none.
+fn seals(ino: Int) -> Int = if map.len(SEALS) == 0 then -1 else map.get(SEALS, ino) ?? -1
+
+fn seal(ino: Int, what: Int) -> Unit = {
+  SEALS[ino] = what
+}
+
+fn barred(ino: Int, seal: Int) -> Bool = {
+  let all = seals(ino)
+  all > 0 and int.band(all, seal) != 0
+}
+
+// Whether a file's seals keep it from being size bytes long.
+fn kept_at(ino: Int, size: Int) -> Bool = {
+  let had = get(ino).size
+  (size < had and barred(ino, 2)) or (size > had and barred(ino, 4))
 }
 
 fn is_dir(ino: Int) -> Bool = get(ino).kind == directory()
@@ -183,9 +208,11 @@ fn release(ino: Int) -> Unit = if has(ino) then {
 fn forget(ino: Int) -> Unit = {
   let node = get(ino)
   if node.held <= 0 and node.nlink <= 0 and ino != root() then {
+    if has(ino) then told(-1, "", ino, 1024, 0)
     drop_chunks(ino, 0, node.size)
     NODES = map.remove(NODES, ino)
     KIDS = map.remove(KIDS, ino)
+    if map.len(SEALS) > 0 then SEALS = map.remove(SEALS, ino)
   }
 }
 
@@ -314,6 +341,57 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
   turned(ino)
 }
 
+// Whether the bytes of a file's chunk were never written, and read as zeros.
+fn hollow(ino: Int, n: Node, k: Int) -> Bool = k * chunk() >= n.base and not map.contains(CHUNKS, ino * 16777216 + k)
+
+// Bytes of one file to another, or to another place in it: what was never
+// written there stays so, and takes no memory.
+fn copied(from: Int, at: Int, to: Int, to_at: Int, count: Int, now: Int) -> Unit = {
+  let src = get(from)
+  var done = 0
+  while done < count {
+    let here = at + done
+    let there = to_at + done
+    let run = int.min(int.min(chunk() - here % chunk(), chunk() - there % chunk()), count - done)
+    let empty = hollow(from, src, here / chunk())
+    if empty and hollow(to, get(to), there / chunk()) then ()
+    else if empty and run == chunk() and there >= get(to).base then CHUNKS = map.remove(CHUNKS, to * 16777216 + there / chunk())
+    else {
+      let some_of_it = read(from, here, run)
+      write(to, there, some_of_it, 0, run, now)
+    }
+    done = done + run
+  }
+  let n = get(to)
+  NODES[to] = { ...n, size: int.max(n.size, to_at + count), mtime: now, ctime: now }
+  turned(to)
+}
+
+var EMPTY: Bytes = bytes.zeros(4096)
+
+// Where from at on a file's next data begins, or its next hole, a page of zeros
+// counting as one; -1 when there is no such place before its end.
+fn next_part(ino: Int, at: Int, data: Bool) -> Int = {
+  let n = get(ino)
+  var cur = at
+  var found = -1
+  while found < 0 and cur < n.size {
+    let k = cur / chunk()
+    let start = cur / 4096 * 4096
+    if hollow(ino, n, k) then {
+      if data then cur = (k + 1) * chunk() else found = cur
+    }
+    else {
+      let full = match map.get(CHUNKS, ino * 16777216 + k) {
+        some(c) => bytes.slice(c, start % chunk(), start % chunk() + 4096) != EMPTY,
+        none => start < n.base,
+      }
+      if full == data then found = cur else cur = start + 4096
+    }
+  }
+  found
+}
+
 fn resize(ino: Int, size: Int, now: Int) -> Unit = {
   turned(ino)
   let n = get(ino)
@@ -333,8 +411,10 @@ fn resize(ino: Int, size: Int, now: Int) -> Unit = {
   NODES[ino] = { ...n, size: size, base: int.min(n.base, size), mtime: now, ctime: now }
 }
 
-fn told(dir: Int, name: String, mask: Int, cookie: Int) -> Unit =
-  if WATCHED > 0 then CHANGES = CHANGES + [{ dir: dir, name: name, mask: mask, cookie: cookie }]
+fn told(dir: Int, name: String, ino: Int, mask: Int, cookie: Int) -> Unit =
+  if WATCHED > 0 then CHANGES = CHANGES + [{ dir: dir, name: name, ino: ino, mask: if is_dir(ino) then mask + 1073741824 else mask, cookie: cookie }]
+
+fn watched() -> Bool = WATCHED > 0
 
 fn watch(n: Int) -> Unit = {
   WATCHED = WATCHED + n
@@ -379,6 +459,19 @@ test "a file keeps what its layer says until it is written" {
   assert_eq(get(ino).size, 131083)
   assert_eq(bytes.to_string_lossy(read(ino, 131070, 100)), "over the edge")
   assert_eq(bytes.to_list(read(ino, 0, 5)), [50, 51, 0, 0, 0])
+}
+
+test "a copy of a file with holes has them too" {
+  start()
+  let a = made(blank(regular(), 420))
+  let b = made(blank(regular(), 420))
+  write(a, 200000, bytes.from_string("data"), 0, 4, 0)
+  resize(a, 400000, 0)
+  assert_eq((next_part(a, 0, true), next_part(a, 0, false), next_part(a, 200001, false), next_part(a, 210000, true)), (196608, 0, 200704, -1))
+  copied(a, 0, b, 0, 400000, 0)
+  assert_eq(get(b).size, 400000)
+  assert_eq(bytes.to_string_lossy(read(b, 200000, 4)), "data")
+  assert_eq(map.len(chunks()), 2)
 }
 
 test "a removed file lives while it is held" {
