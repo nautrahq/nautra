@@ -21,11 +21,13 @@
 // each with a code of two bits: 0 not the guest's, 1 the guest's but not to be
 // touched (PROT_NONE), 2 to read, 3 to read and write. The words above are for
 // a page whose pieces are all 3, or all 0. Any other page's word has its sign
-// bit set, the number of its frame in bits 32 to 61 (all ones for none), and
+// bit set, the number of its frame in bits 32 to 60 (all ones for none), and
 // the codes in the low 32, the first piece's lowest: -1 is then what it was, no
 // frame and every piece to read and write. With a frame, bit 62 says that other
 // spaces may hold the same one since a fork, so that it is copied before it is
-// written to (own); a word without that bit names a frame of this space alone. Translated code takes the
+// written to (own); bit 61 that the frame is one of an object that spaces show
+// each other (shares.almd), which stays one when it is written to and when the
+// space is copied. A word with neither names a frame of this space alone. Translated code takes the
 // usual words as they are and looks the codes up for the others.
 // Addresses below 4096 are never the guest's, and nothing is mapped in the
 // rest of the first page either: maps.map_memory refuses it.
@@ -90,12 +92,21 @@ fn mixed(w: Int) -> Bool = w < -1
 
 let ALL_PIECES = 4294967295
 
-let NO_FRAME = 1073741823
+let NO_FRAME = 536870911
+
+let OBJECT = 2305843009213693952
 
 let SHARED = 4611686018427387904
 
 // The frame the word names may be another space's too.
 fn shared(w: Int) -> Bool = w < -1 and int.band(w, SHARED) != 0 and frame_of(w) != 0
+
+// The frame the word names is an object's.
+fn is_object(w: Int) -> Bool = w < -1 and int.band(w, OBJECT) != 0 and frame_of(w) != 0
+
+// The word of the same frame, whoever holds it, with these codes.
+fn with_codes(w: Int, codes: Int) -> Int =
+  if shared(w) or is_object(w) then int.bor(int.band(w, int.bnot(ALL_PIECES)), codes) else word_of(frame_of(w), codes)
 
 fn as_shared(w: Int) -> Int = int.bor(int.bor(int.bnot(9223372036854775807), SHARED), int.bor(int.bshl(frame_of(w) / 65536, 32), codes_of(w)))
 
@@ -112,7 +123,7 @@ fn codes_of(w: Int) -> Int = if w > 0 then ALL_PIECES else if w == 0 then 0 else
 // The word of a page with frame f (0 for none) and these codes.
 fn word_of(f: Int, codes: Int) -> Int =
   if codes == ALL_PIECES then (if f == 0 then -1 else f)
-  else int.bor(int.bnot(9223372036854775807), int.bor(if f == 0 then int.bor(SHARED, int.bshl(NO_FRAME, 32)) else int.bshl(f / 65536, 32), codes))
+  else int.bor(int.bnot(9223372036854775807), int.bor(if f == 0 then int.bor(int.bor(SHARED, OBJECT), int.bshl(NO_FRAME, 32)) else int.bshl(f / 65536, 32), codes))
 
 // What a word lets the guest do at a: 0 to 3, as above.
 fn code_in(w: Int, a: Int) -> Int = if w > 0 or w == -1 then 3 else if w == 0 then 0 else int.band(int.bshr(w, int.band(int.bshr(a, 12), 15) * 2), 3)
@@ -244,10 +255,56 @@ fn below(mut m: Buf, at: Int) -> Int = {
 fn mark(mut m: Buf, lo: Int, hi: Int) -> Unit = coded(m, lo, hi, 3)
 
 // The pieces from lo up to hi stop being the guest's. A page with none left
-// gives its frame back; what the others held is zeroed.
+// gives its frame back; what the others held is zeroed, unless the frame is an
+// object's: others may show it still.
 fn unmark(mut m: Buf, lo: Int, hi: Int) -> Unit = {
-  zero(m, int.max(lo, 4096), int.min(hi, limit()))
+  for (a, end) in spans(int.max(lo, 4096), int.min(hi, limit())) {
+    if not is_object(entry(m, a)) then zero(m, a, end)
+  }
   coded(m, lo, hi, 0)
+}
+
+// The page of a shows the frame f of an object from now on, which it holds.
+fn link(mut m: Buf, a: Int, f: Int) -> Unit = {
+  let codes = codes_of(entry(m, a))
+  if framed(m, a) then release(m, a)
+  let slot = slot_of(m, a)
+  bytes.put_int(m, slot, int.bor(int.bor(int.bnot(9223372036854775807), OBJECT), int.bor(int.bshl(f / 65536, 32), codes)), I64Le)
+  bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
+  frames.shared(f)
+  forget(m, a)
+  forget_pieces(m, a)
+}
+
+// The page of a shows an object's frame no more, but a copy of its own of what
+// was in it. False when there is room for no more frames.
+fn unlink(mut m: Buf, a: Int) -> Bool = {
+  let w = entry(m, a)
+  let mine = if is_object(w) then frames.taken_to_fill() else 0
+  if mine != 0 then {
+    frames.copy_run(frame_of(w), mine, frames.size())
+    // What the object has where nothing of the guest's is, it is not to find
+    // there when something is.
+    for k in 0..<16 {
+      if code_in(w, k * 4096) == 0 then frames.zero(mine + k * 4096, 4096)
+    }
+    let slot = slot_of(m, a)
+    bytes.put_int(m, slot, word_of(mine, codes_of(w)), I64Le)
+    frames.given(frame_of(w))
+    forget(m, a)
+    forget_pieces(m, a)
+  }
+  not is_object(entry(m, a))
+}
+
+// Which of the pieces of a's page that lie outside lo up to hi are the guest's, as codes.
+fn beside(m: Span, a: Int, lo: Int, hi: Int) -> Int = {
+  var rest = 0
+  for k in 0..<16 {
+    let piece = page_of(a) + k * 4096
+    if piece < lo or piece >= hi then rest = int.bor(rest, int.bshl(code(m, piece), k * 2))
+  }
+  rest
 }
 
 // The pieces that lo up to hi touches get this code. Frames stay, but for a
@@ -267,8 +324,7 @@ fn coded(mut m: Buf, lo: Int, hi: Int, code: Int) -> Unit =
       }
     }
     else {
-      let mine = word_of(frame_of(had), codes)
-      let now = if shared(had) then as_shared(mine) else mine
+      let now = with_codes(had, codes)
       if now != had then {
         let slot = slot_of(m, a)
         bytes.put_int(m, slot, now, I64Le)
@@ -394,7 +450,7 @@ fn copied(mut m: Buf) -> Bytes = {
       let f = frame_of(w)
       if f != 0 then {
         frames.shared(f)
-        if not shared(w) then bytes.put_int(m, at, as_shared(w), I64Le)
+        if not shared(w) and not is_object(w) then bytes.put_int(m, at, as_shared(w), I64Le)
       }
       at = at + 8
     }
@@ -617,6 +673,33 @@ test "a piece of a page has rights of its own, and what it holds outlives them" 
   assert(ready_for(m, 131072, 3))
   assert(entry(m, 131072) > 0)
   assert_eq(frames.u8(at(m, 135168)), 7)
+}
+
+test "a page that shows an object's frame shows it to a copy of the space too" {
+  var m = bytes.thaw(fresh(0))
+  let before = frames.held()
+  let f = frames.taken()
+  mark(m, 131072, 139264)
+  link(m, 131072, f)
+  assert_eq(at(m, 131072), f)
+  assert(at_for(m, 131072, 3) == f and at_for(m, 143360, 2) == -1)
+  assert_eq(beside(m, 131072, 131072, 135168), 12)
+  var c = bytes.thaw(copied(m))
+  assert(ready_to_write(c, 131072))
+  frames.set_u8(at(c, 131072), 7)
+  assert_eq(frames.u8(at(m, 131072)), 7)
+  coded(c, 131072, 135168, 2)
+  assert(is_object(entry(c, 131072)))
+  // What stops being the guest's here is still there for others.
+  unmark(c, 131072, 135168)
+  assert_eq(frames.u8(at(m, 131072)), 7)
+  assert(unlink(c, 135168))
+  assert(at(c, 135168) != at(m, 135168))
+  given_back(c)
+  given_back(m)
+  assert_eq(frames.held(), before + 1)
+  frames.given(f)
+  assert_eq(frames.held(), before)
 }
 
 test "a page of which only some is the guest's gives its frame back with the last of it" {

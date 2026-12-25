@@ -1,3 +1,6 @@
+import self.frames
+import self.shares
+
 type Node = { kind: Int, mode: Int, uid: Int, gid: Int, size: Int, atime: Int, mtime: Int, ctime: Int, link: String, layer: Int, at: Int, base: Int, nlink: Int, up: Int, rdev: Int, held: Int }
 
 // Something that happened to the file ino, by the name name in dir. A dir of 0 is
@@ -270,13 +273,14 @@ fn fill(mut out: Buf, ino: Int, at: Int, to: Int, count: Int) -> Int = {
     }
     done = done + run
   }
+  if left > 0 and shares.any(shares.of_file(ino)) then shares.over(out, shares.of_file(ino), at, to, left)
   left
 }
 
 fn read(ino: Int, at: Int, count: Int) -> Bytes = {
   let n = get(ino)
   let left = if at >= n.size or count <= 0 then 0 else int.min(count, n.size - at)
-  if left > 0 and n.layer >= 0 and n.base >= at + left and untouched(ino, at, left) then piece(n.layer, n.at + at, left)
+  if left > 0 and n.layer >= 0 and n.base >= at + left and untouched(ino, at, left) and not shares.any(shares.of_file(ino)) then piece(n.layer, n.at + at, left)
   else {
     var out = bytes.buf(left)
     let _ = fill(out, ino, at, 0, left)
@@ -337,12 +341,28 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
     CHUNKS[key] = bytes.freeze(c)
     done = done + run
   }
+  if shares.any(shares.of_file(ino)) then shares.wrote(shares.of_file(ino), at, src, from, count)
   NODES[ino] = { ...n, size: int.max(n.size, at + count), mtime: now, ctime: now }
   turned(ino)
 }
 
+// No mapping shows the file any more: what its frames hold goes into its chunks.
+fn unshared(ino: Int, now: Int) -> Unit = {
+  let size = get(ino).size
+  for (k, f) in shares.taken_off(shares.of_file(ino)) {
+    let n = int.min(frames.size(), size - k * frames.size())
+    if n > 0 and has(ino) then {
+      var b = bytes.buf(n)
+      frames.read(b, 0, f, n)
+      let held = bytes.freeze(b)
+      if read(ino, k * frames.size(), n) != held then write(ino, k * frames.size(), held, 0, n, now)
+    }
+    frames.given(f)
+  }
+}
+
 // Whether the bytes of a file's chunk were never written, and read as zeros.
-fn hollow(ino: Int, n: Node, k: Int) -> Bool = k * chunk() >= n.base and not map.contains(CHUNKS, ino * 16777216 + k)
+fn hollow(ino: Int, n: Node, k: Int) -> Bool = k * chunk() >= n.base and not map.contains(CHUNKS, ino * 16777216 + k) and not shares.any(shares.of_file(ino))
 
 // Bytes of one file to another, or to another place in it: what was never
 // written there stays so, and takes no memory.
@@ -407,6 +427,7 @@ fn resize(ino: Int, size: Int, now: Int) -> Unit = {
       CHUNKS[key] = bytes.freeze(c)
     }
     drop_chunks(ino, first, n.size)
+    if shares.any(shares.of_file(ino)) then shares.ends_at(shares.of_file(ino), size)
   }
   NODES[ino] = { ...n, size: size, base: int.min(n.base, size), mtime: now, ctime: now }
 }
