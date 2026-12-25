@@ -64,7 +64,7 @@ def ran(name):
     start = ["docker", "run", "--rm", "--platform", "linux/arm64", "--name", box] if args.on == "docker" else [str(pathlib.Path(args.nautra).resolve()), "run", "--linux", "-q", "-i", "-m", "2g"]
     run = f"cd /tmp && python3 -m test --junit-xml /tmp/said.xml -W --timeout {args.limit - 60} {name} 2>&1 | tail -c 12000; echo; echo =====; cat /tmp/said.xml"
     begun = time.monotonic()
-    going = subprocess.Popen([*start, "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tests}:/usr/local/lib/python3.13/test:ro", image, "sh", "-c", run], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    going = subprocess.Popen([*start, "-v", f"{tests}:/usr/local/lib/python3.13/test:ro", image, "sh", "-c", run], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         out = going.communicate(timeout=args.limit)[0]
     except subprocess.TimeoutExpired:
@@ -96,6 +96,7 @@ def judged(name):
 
 # Installing CPython compiles its tests too. Without that, each process a test
 # starts would compile the modules it imports again.
+# (The image has its library uncompiled too: Python writes that down in the box.)
 compiled = tests / "__pycache__/_test_multiprocessing.cpython-313.pyc"
 if not compiled.is_file():
     start = ["docker", "run", "--rm", "--platform", "linux/arm64"] if args.on == "docker" else [args.nautra, "run", "--linux", "-q", "-m", "2g"]
