@@ -646,9 +646,6 @@ fn too_many(t: state.Thread) -> Bool = match list.get(aside.row(aside.limits(), 
   _ => false,
 }
 
-// A copy of a space for fork: its table, and a copy of every frame.
-fn copy_of(m: Span, s: state.Space) -> Bytes = pages.copied(m)
-
 fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: Int, child_at: Int) -> Int = {
   let t = state.me()
   let p = state.us()
@@ -660,7 +657,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
   else if thread and not shares then -22
   else if int.band(flags, 4096) != 0 and (thread or int.band(flags, 1048576) != 0) then -22
   else if int.band(flags, 4096) != 0 and not user.takes(m, parent_at, 4) then -14
-  else if not thread and not shares and not (pool.can(bytes.len(m)) and frames.can(pages.held(m))) then -12
+  else if not thread and not shares and not pool.can(bytes.len(m)) then -12
   else {
     let id = state.new_pid()
     var child = bytes.thaw(bytes.slice(regs, 0, cpu.size()))
@@ -689,7 +686,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
         for r in s.regions {
           maps.stored(m, r)
         }
-        var copy = bytes.thaw(copy_of(m, s))
+        var copy = bytes.thaw(pages.copied(m))
         for a in s.areas {
           if areas.is(a, areas.WIPED) then pages.zero(copy, a.lo, a.hi)
         }

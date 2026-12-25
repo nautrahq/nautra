@@ -396,6 +396,15 @@ fn lookup() -> Bytes = {
   k(out, pages.NO_FRAME)
   o(out, 81)
   fails(out)
+  // A frame another space may hold is copied before it is written to (pages.own).
+  shared_bit(out, 3)
+  g(out, 2)
+  k(out, 16)
+  o(out, 136)
+  o(out, 131)
+  k(out, 0)
+  o(out, 82)
+  fails(out)
   refused(out, 0)
   refused(out, 1)
   g(out, 4)
@@ -425,6 +434,15 @@ fn lookup() -> Bytes = {
   o(out, 11)
   g(out, 3)
   bytes.freeze(out)
+}
+
+// In lookup(): 1 when the page's word, in local l, says others may hold its frame.
+fn shared_bit(mut out: Buf, l: Int) -> Unit = {
+  g(out, l)
+  k(out, 62)
+  o(out, 136)
+  k(out, 1)
+  o(out, 131)
 }
 
 // In lookup(): the code asked for, 2 to read and 3 to write.
@@ -467,7 +485,10 @@ fn remember_piece(mut out: Buf) -> Unit = {
   k(out, 1)
   o(out, 134)
   o(out, 136)
+  // To read only while others may hold the frame.
   k(out, 3)
+  shared_bit(out, 4)
+  o(out, 133)
   o(out, 131)
   o(out, 132)
   wasm.access(out, 55, 3, pages.remembered_pieces())
