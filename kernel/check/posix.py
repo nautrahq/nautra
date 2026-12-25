@@ -1668,6 +1668,20 @@ def where_a_connection_comes_from():
             d.bind((bound, 0))
         d.connect((to, 9))
         said.append(d.getsockname()[0])
+    # One socket taken from address to address, as getaddrinfo does to sort them.
+    libc = ctypes.CDLL(None)
+    for bound in [None, "::1", "::ffff:127.0.0.2"]:
+        d = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        if bound:
+            d.bind((bound, 0))
+        for to in ["::1", "::ffff:127.0.0.1", "::1"]:
+            try:
+                d.connect((to, 9))
+                said.append(d.getsockname()[0])
+            except OSError as e:
+                said.append(errno.errorcode[e.errno])
+            libc.connect(d.fileno(), bytes(16), 16)
+            said.append((d.getsockname()[0], d.getsockname()[1] != 0))
     return said
 
 
