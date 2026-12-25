@@ -101,6 +101,11 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- `/proc` in a Linux guest says what it says in a container on Linux: what is
+  written to `oom_score_adj` is kept (it was taken and forgotten), and there
+  are `config.gz`, `fdinfo`, `sysvipc` and the settings a program looks up,
+  such as `kernel/shmmax` and `fs/inotify`. What is under `/proc/sys` is
+  read-only (`EROFS`); before, a write there seemed to be done.
 - Claude Code, a program compiled with Bun, starts in a Linux
   guest. It asks that nothing be mapped at the lowest addresses, and nautra
   kept two instructions of its own there and said yes to `madvise` and `msync`

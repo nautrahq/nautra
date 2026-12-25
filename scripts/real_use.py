@@ -14,6 +14,8 @@ if not home:
     home = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, home, ignore_errors=True)
 env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": home}
+if os.environ.get("NAUTRA_KERNEL_WASM"):
+    env["NAUTRA_KERNEL_WASM"] = os.environ["NAUTRA_KERNEL_WASM"]
 
 debian = "mirror.gcr.io/library/debian:trixie-slim"
 python = "mirror.gcr.io/library/python:3.13-slim"

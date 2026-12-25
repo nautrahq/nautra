@@ -115,6 +115,7 @@ fn memory(key: Int, size: Int, flags: Int) -> Int = {
   })
   found(key, flags, all, (id) => size <= ((map.get(SEGMENTS, id) |> option.map((s) => s.size)) ?? 0), () => {
     if size < 1 then -22
+    else if map.len(SEGMENTS) >= 4096 then -28
     else if size > 2147418112 or not maps.allowed(state.ours(), size) then -12
     else {
       let id = new_number(0)
@@ -172,7 +173,7 @@ fn highest(all: List[Int]) -> Int = list.fold(all, 0, int.max)
 fn memory_control(mut m: Buf, id: Int, cmd: Int, at: Int) -> Int = {
   swept()
   if id < 0 or cmd < 0 then -22
-  else if cmd == 3 then (if user.give(m, at, user.longs([-1 - int.bshl(1, 24) + 1, 1, 4096, 4096, -1 - int.bshl(1, 24) + 1, 0, 0, 0, 0])) then highest(map.keys(SEGMENTS)) else -14)
+  else if cmd == 3 then (if user.give(m, at, user.longs([-1 - int.bshl(1, 24), 1, 4096, 4096, -1 - int.bshl(1, 24), 0, 0, 0, 0])) then highest(map.keys(SEGMENTS)) else -14)
   else if cmd == 14 then {
     let pages = map.values(SEGMENTS) |> list.fold(0, (n, s) => n + user.page(s.size) / 4096)
     if user.give(m, at, user.words([map.len(SEGMENTS), 0]) + user.longs([pages, pages, 0, 0, 0])) then highest(map.keys(SEGMENTS)) else -14
@@ -205,6 +206,7 @@ fn semaphores(key: Int, n: Int, flags: Int) -> Int =
   if n < 0 or n > 32000 then -22
   else found(key, flags, map.keys(SETS) |> list.map((id) => (id, set_of(id).owner)), (id) => n <= list.len(set_of(id).sems), () => {
     if n == 0 then -22
+    else if map.len(SETS) >= 32000 then -28
     else {
       let id = new_number(1)
       SETS[id] = { owner: owned(key, flags), sems: list.repeat({ value: 0, pid: 0 }, n), used: 0, changed: seconds() }
@@ -383,7 +385,7 @@ fn queue(key: Int, flags: Int) -> Int =
   found(key, flags, map.keys(QUEUES) |> list.flat_map((id) => match map.get(QUEUES, id) {
     some(q) => [(id, q.owner)],
     none => [],
-  }), (_) => true, () => {
+  }), (_) => true, () => if map.len(QUEUES) >= 32000 then -28 else {
     let id = new_number(2)
     QUEUES[id] = { owner: owned(key, flags), all: [], held: 0, room: 16384, sent: 0, received: 0, changed: seconds(), sender: 0, receiver: 0 }
     id
@@ -471,4 +473,36 @@ fn received(mut m: Buf, id: Int, at: Int, n: Int, kind: Int, flags: Int) -> Int 
       }
     },
   }
+}
+
+// The rows of /proc/sysvipc, as Linux lays them out.
+fn wide(n: Int, width: Int) -> String = string.pad_start(int.to_string(n), width, " ")
+
+fn listed(head: String, all: List[(Int, Owner)], row: (Int, Owner) -> String) -> String = {
+  let rows = all |> list.sort_by(((id, _)) => id) |> list.map(((id, o)) => "${wide(user.signed(o.key), 10)} ${wide(id, 10)}  ${string.pad_start(user.octal(o.mode), 4, " ")} " + row(id, o) + "\n")
+  head + "\n" + list.join(rows, "")
+}
+
+fn owners(o: Owner) -> String = "${wide(o.uid, 5)} ${wide(o.gid, 5)} ${wide(o.cuid, 5)} ${wide(o.cgid, 5)}"
+
+fn memory_listed() -> String = {
+  swept()
+  let all = map.keys(SEGMENTS) |> list.filter_map((id) => map.get(SEGMENTS, id) |> option.map((s) => (id, s.owner)))
+  listed("       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap", all, (id, o) => match map.get(SEGMENTS, id) {
+    none => "",
+    some(s) => "${wide(s.size, 21)} ${wide(s.maker, 5)} ${wide(s.last, 5)}  ${wide(attaches(s), 5)} ${owners(o)} ${wide(s.attached, 10)} ${wide(s.detached, 10)} ${wide(s.changed, 10)} ${wide(user.page(s.size), 21)} ${wide(0, 21)}",
+  })
+}
+
+fn semaphores_listed() -> String = {
+  let all = map.keys(SETS) |> list.map((id) => (id, set_of(id).owner))
+  listed("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime", all, (id, o) => "${wide(list.len(set_of(id).sems), 10)} ${owners(o)} ${wide(set_of(id).used, 10)} ${wide(set_of(id).changed, 10)}")
+}
+
+fn queues_listed() -> String = {
+  let all = map.keys(QUEUES) |> list.filter_map((id) => map.get(QUEUES, id) |> option.map((q) => (id, q.owner)))
+  listed("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime", all, (id, o) => match map.get(QUEUES, id) {
+    none => "",
+    some(q) => " ${wide(q.held, 10)} ${wide(list.len(q.all), 10)} ${wide(q.sender, 5)} ${wide(q.receiver, 5)} ${owners(o)} ${wide(q.sent, 10)} ${wide(q.received, 10)} ${wide(q.changed, 10)}",
+  })
 }
