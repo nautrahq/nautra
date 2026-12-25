@@ -4,6 +4,7 @@
 - parallel/test-child-process-set-blocking.js needs Python, which the image has not
 - parallel/test-cli-node-options-docs.js reads parts of the source that are not kept, or not in it
 - parallel/test-corepack-version.js reads parts of the source that are not kept, or not in it
+- parallel/test-debugger-heap-profiler.js waits ten seconds for a snapshot that takes nine here on a fast machine, and less than one on Linux
 - parallel/test-debugger-profile-command.js writes beside the tests, which are mounted to be read
 - parallel/test-fs-rmSync-special-char-additional-error.js fails on Linux too
 - parallel/test-icu-minimum-version.js reads parts of the source that are not kept, or not in it
