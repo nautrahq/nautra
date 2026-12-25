@@ -17,6 +17,8 @@ Releases before this file was started are described on the
 - A Linux guest in the browser (`playground/nautra.mjs`) could wait for ever
   for an answer that had already come, when it came at the moment the kernel
   was busy with something else.
+- A value in an `--env-file` lost the spaces at its end. It is the rest of its
+  line, as the documentation says.
 
 ## 0.9.0 — 2026-12-25
 

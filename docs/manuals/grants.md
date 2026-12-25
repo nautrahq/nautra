@@ -61,7 +61,7 @@ HOME=/Users/you
 `--env-file FILE` is one `-e` for each line of the file. A line is
 `NAME=VALUE` or a bare `NAME`; an empty line and a line that starts with `#`
 say nothing. Nothing is unquoted or expanded: what follows the `=` is the
-value. A line that starts with `-` is refused: a file of variables gives
+value, up to the end of the line, spaces included. A line that starts with `-` is refused: a file of variables gives
 variables, and no other option.
 
 ```text

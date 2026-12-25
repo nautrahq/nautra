@@ -801,10 +801,26 @@ local effect fn start_run(args: List[String]) -> Int = match compose.published(a
   none => run_line(args)!,
 }
 
+// A line of an env file without the spaces before the name. After a bare NAME
+// they mean nothing either; after a `=` they are the value's. A carriage
+// return is the end of a line written on Windows.
+local fn env_entry(line: String) -> String = {
+  let entry = string.trim_start(string.strip_suffix(line, "\r") ?? line)
+  if string.contains(entry, "=") then entry else string.trim(entry)
+}
+
+test "a value of an env file keeps the spaces at its end" {
+  assert_eq(env_entry("  A= two words  "), "A= two words  ")
+  assert_eq(env_entry("A=1\r"), "A=1")
+  assert_eq(env_entry(" TOKEN \r"), "TOKEN")
+  assert_eq(env_entry("  \t"), "")
+}
+
 // `--env-file FILE` stands for one `-e` for each line of the file: NAME=VALUE
 // sets a variable, a bare NAME copies the host's, and a line that is empty or
-// starts with `#` says nothing. The file is read where the line is read, so
-// a background run and a replay read it again.
+// starts with `#` says nothing. The value is the rest of its line, spaces at
+// its end too. The file is read where the line is read, so a background run
+// and a replay read it again.
 local effect fn env_files(args: List[String]) -> List[String] = {
   let n = grants.option_count(args)
   var out: List[String] = []
@@ -819,7 +835,7 @@ local effect fn env_files(args: List[String]) -> List[String] = {
     match named {
       some(file) => {
         let text = fs.read_text(file) |> result.map_err((e) => "cannot read --env-file ${file}: ${e}")!
-        for entry in string.lines(text) |> list.map((l) => string.trim(l)) |> list.filter((l) => l != "" and not string.starts_with(l, "#")) {
+        for entry in string.lines(text) |> list.map(env_entry) |> list.filter((l) => l != "" and not string.starts_with(l, "#")) {
           // A line is a variable and nothing else: one that is spelled like
           // an option is a mistake in the file, or somebody's attempt.
           guard not string.starts_with(entry, "-") else err("--env-file ${file}: '${image.printable(entry)}' is not NAME or NAME=VALUE")!
