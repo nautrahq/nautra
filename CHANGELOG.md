@@ -7,6 +7,12 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+### Fixed
+
+- A Linux guest in the browser (`playground/nautra.mjs`) could wait for ever
+  for an answer that had already come, when it came at the moment the kernel
+  was busy with something else.
+
 ## 0.9.0 — 2026-12-25
 
 ### Added

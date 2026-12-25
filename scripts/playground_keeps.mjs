@@ -11,13 +11,28 @@ import { gunzipSync } from "node:zlib";
 const site = resolve(process.argv[2] ?? "site/public/playground");
 const chain = !process.argv.includes("unchained");
 globalThis.fetch = async (name) => new Response(await readFile(join(site, name)), { headers: { "content-type": "application/wasm" } });
+// The worst time for an answer: the kernel has looked, and its wait has not begun. The wait
+// (net_wait_us) is the one suspended call of a single 64-bit number.
+let answer = null;
+const { Suspending } = WebAssembly;
+WebAssembly.Suspending = function (f) {
+  return new Suspending(async (...given) => {
+    if (answer && given.length === 1 && typeof given[0] === "bigint") {
+      const go = answer;
+      answer = null;
+      go();
+      await new Promise((r) => setTimeout(r));
+    }
+    return f(...given);
+  });
+};
 const { createLinux } = await import(pathToFileURL(join(site, "nautra.mjs")));
 const tars = await Promise.all([0, 1, 2, 3].map(async (n) => new Uint8Array(gunzipSync(await readFile(join(site, `layer${n}.tar.gz`))))));
 const whole = tars.reduce((n, tar) => n + tar.length, 0);
 
 const kept = new Map();
 let told = [];
-async function run(script, input = new Uint8Array()) {
+async function run(script, input = new Uint8Array(), connect = async () => {}) {
   let read = 0;
   const wrote = { 1: [], 2: [] };
   told = [];
@@ -29,7 +44,8 @@ async function run(script, input = new Uint8Array()) {
     env: ["PATH=/usr/local/bin:/usr/bin:/bin"],
     shelf: { guest: "/kept", files: kept, saved: (path, data) => { told.push(path); data === undefined ? kept.delete(path) : kept.set(path, data); } },
     output: (fd, bytes) => wrote[fd].push(bytes),
-    connect: async () => {},
+    names: ["api.test"],
+    connect,
   });
   for (let at = 0; at < input.length; at += 65536) vm.input(input.subarray(at, at + 65536));
   vm.end();
@@ -63,5 +79,15 @@ let from = performance.now();
 got = await run("cat > /kept/big; cat /kept/big", every);
 const took = (performance.now() - from) / 1000;
 check(`bytes go in, are kept and come out as they are (3 MB in ${took.toFixed(1)} s, told ${told.length} times)`, got.code === 0 && got.out.equals(Buffer.from(every)) && Buffer.from(kept.get("big")).equals(Buffer.from(every)), { code: got.code, out: got.out.length, kept: kept.get("big")?.length });
+
+got = await Promise.race([
+  run("wget -qO- http://api.test/", undefined, async ({ read, write }) => {
+    await read();
+    await new Promise((go) => (answer = go));
+    await write(new TextEncoder().encode("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\npong\n"));
+  }),
+  new Promise((r) => setTimeout(() => r({ code: "still waiting", out: "" }), 30000)),
+]);
+check("an answer that comes just before the kernel waits is heard", got.code === 0 && got.out.toString() === "pong\n", { ...got, out: got.out.toString() });
 
 process.exit(failed ? 1 : 0);
