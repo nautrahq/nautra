@@ -1479,6 +1479,11 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         else if what > 1 then state.raise_at(1, asked, { code: 0, pid: 0, uid: 0, value: 0 })
       }
     }
+    if pages.SPENT then {
+      pages.SPENT = false
+      say("pid ${state.pid()}: ended, as there was no more memory for it (-m)")!
+      state.raise_at(state.pid(), 9, { code: 128, pid: 0, uid: 0, value: 0 })
+    }
     if WOKEN then {
       WOKEN = false
       if not keeps_its_turn() then left = 0
@@ -1757,7 +1762,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             _ => (5, { code: 1, pid: 0, uid: 0, value: cpu.pc(regs) }),
           }
           let (number, told) = fault
-          if number != 0 then {
+          if pages.SPENT then state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
+          else if number != 0 then {
             state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
             state.raise_on(state.tid(), number, told)
             if int.band(state.me().mask, state.sig_bit(number)) != 0 then state.put_thread({ ...state.me(), mask: int.band(state.me().mask, int.bnot(state.sig_bit(number))), bits: 1 })

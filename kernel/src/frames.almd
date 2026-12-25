@@ -73,6 +73,15 @@ var GENTLE: Bool = true
 // them writes to it (pages.own). As long as the frames it was ever asked to count.
 var MORE: Buf = bytes.buf(0)
 
+// Frames that hold what a layer of the image does, by which bytes of it: every
+// space that maps those shows the one frame, as one of its own shared since a
+// fork, and copies it before it writes there. They hold them here too, so that
+// a program that is started again finds them; those no space shows are given
+// back when there is no other frame, and when there are more than LOOK of all.
+var LENT: Map[Int, Int] = map.new()
+
+var LOOK: Int = 4096
+
 fn size() -> Int = 65536
 
 // The most bytes the frames of all spaces may take together. In the kernel's
@@ -90,10 +99,35 @@ fn expect(allowed: Int) -> Unit = {
     let _ = widened()
   }
   KEEP = int.min(268435456, allowed / 4)
+  LOOK = KEEP / size()
+}
+
+fn lent(key: Int) -> Int = map.get(LENT, key) ?? 0
+
+// The frame f holds what key says from now on.
+fn lend(key: Int, f: Int) -> Unit = {
+  if map.len(LENT) >= LOOK then {
+    let _ = called_in()
+    LOOK = int.max(KEEP / size(), map.len(LENT) * 2)
+  }
+  LENT[key] = f
+}
+
+// Gives back the lent frames that no space shows. How many there were.
+fn called_in() -> Int = {
+  let idle = map.to_list(LENT) |> list.filter(((_, f)) => more(f) == 0)
+  for (key, f) in idle {
+    LENT = map.remove(LENT, key)
+    given(f)
+  }
+  list.len(idle)
 }
 
 // How many frames are in use.
 fn held() -> Int = HELD
+
+// Whether a space that holds n frames has all it is allowed.
+fn enough(n: Int) -> Bool = ALLOWED > 0 and n * size() >= ALLOWED
 
 // n more frames can be handed out.
 fn can(n: Int) -> Bool = FREE + (most() - NEXT) / size() >= n
@@ -161,7 +195,9 @@ fn found(filled: Bool) -> Int = {
     NEXT = NEXT + size()
     HELD = HELD + 1
     f
-  } else 0
+  }
+  else if called_in() > 0 then found(filled)
+  else 0
 }
 
 // A frame of zeros, or 0 when there is room for no more.

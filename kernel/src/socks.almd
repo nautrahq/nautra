@@ -197,6 +197,23 @@ fn seen(family: Int, from: Bytes, port: Int) -> Bytes = {
   if family == 10 and not six(from) then mapped(ip, port) else said(family, ip, port)
 }
 
+// Whether a socket was bound to an address, kept among its options below them all
+// (and at -2 whether to a port). One that has an address only from what it is
+// connected to loses it with that.
+fn placed(s: Sock) -> Bool = map.contains(s.options, -1)
+
+fn unplaced(s: Sock) -> Bytes = if placed(s) or s.key == "" then s.name else ported(blank_name(s.family), port_of(s.name))
+
+// The name a socket has once it is connected to an address: the one it was bound
+// to, or else the interface's that leads there.
+fn name_towards(s: Sock, to: Bytes, port: Int) -> Bytes = {
+  let ip = ip_of(to)
+  if placed(s) then ported(s.name, port)
+  else if not here(ip) then seen(s.family, inet(own(), 0), port)
+  else if six(to) or ip == own() then seen(s.family, to, port)
+  else seen(s.family, inet(2130706433, 0), port)
+}
+
 fn mapped(ip: Int, port: Int) -> Bytes = {
   var b = bytes.thaw(inet6(0, port))
   bytes.put_int(b, 18, 65535, U16Le)
@@ -212,6 +229,11 @@ fn ported(address: Bytes, port: Int) -> Bytes = {
 
 fn hears(id: Int) -> Unit = {
   PORTS[get(id).key] = (map.get(PORTS, get(id).key) ?? []) + [id]
+}
+
+fn unheard(key: String, id: Int) -> Unit = {
+  let left = list.filter(map.get(PORTS, key) ?? [], (x) => x != id)
+  if left == [] then PORTS = map.remove(PORTS, key) else PORTS[key] = left
 }
 
 fn said(family: Int, ip: Int, port: Int) -> Bytes = if family == 10 then inet6(ip, port) else inet(ip, port)
@@ -249,7 +271,7 @@ fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
   else if not here(ip_of(address)) then -99
   else {
     let port = if port_of(address) == 0 then free_port(s) else port_of(address)
-    let new = { ...s, key: "${letter(s)}:${port}", name: ported(address, port), stage: int.max(s.stage, bound()) }
+    let new = { ...s, key: "${letter(s)}:${port}", name: ported(address, port), stage: int.max(s.stage, bound()), options: map.merge(s.options, map.from_list((if ip_of(address) != 0 then [(-1, 1)] else []) + (if port_of(address) != 0 then [(-2, 1)] else []))) }
     if port < 1024 and not state.able(state.us(), 10) then -13
     else if list.any(holders(letter(s), port), (other) => refuses(new, get(other))) then -98
     else {
@@ -333,19 +355,25 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
   if s.family == 16 then 0
   else if bytes.len(address) < (if family == 0 or s.family == 1 then 2 else if s.family == 10 and family == 10 then 24 else 16) then -22
   else if s.kind == 2 then {
-    if family == 0 then SOCKS[id] = { ...s, peer: bytes.new(), other: 0, stage: if s.key == "" then fresh() else bound() }
+    if family == 0 and s.family != 1 and s.key != "" and not map.contains(s.options, -2) then {
+      unheard(s.key, id)
+      SOCKS[id] = { ...s, key: "", name: ported(unplaced(s), 0), peer: bytes.new(), other: 0, stage: fresh() }
+    }
+    else if family == 0 then SOCKS[id] = { ...s, name: if s.family == 1 then s.name else unplaced(s), peer: bytes.new(), other: 0, stage: if s.key == "" then fresh() else bound() }
     else if s.family == 1 then {
       let key = if path_key != "" then path_key else "a:" + names.text(bytes.slice(address, 2, bytes.len(address)))
       let there = map.get(KEYS, key) ?? 0
       if there != 0 and get(there).kind != 2 then wrong = -91
       else SOCKS[id] = { ...s, peer: address, other: there, stage: connected() }
     }
+    // From an IPv6 address there is no way to an IPv4 one, nor the other way.
+    else if s.family == 10 and placed(s) and six(s.name) != six(address) then wrong = if six(s.name) then -101 else -97
     else {
       if s.key == "" then {
-        let _ = bind(id, blank_name(s.family), "")
+        let _ = bind(id, if placed(s) then s.name else blank_name(s.family), "")
       }
       let now = get(id)
-      SOCKS[id] = { ...now, peer: address, name: if here(ip_of(address)) then seen(s.family, address, port_of(now.name)) else seen(s.family, inet(own(), 0), port_of(now.name)), stage: connected() }
+      SOCKS[id] = { ...now, peer: address, name: name_towards(now, address, port_of(now.name)), stage: connected() }
     }
     if wrong != 0 then wrong else if s.family == 1 and family != 0 and get(id).other == 0 then -111 else 0
   }
@@ -364,7 +392,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
       else if there == 0 or server.stage != listening() then -111
       else if list.len(server.backlog) > server.limit then -11
       else {
-        if s.family != 1 then SOCKS[id] = { ...s, name: seen(s.family, address, if s.key == "" then free_port(s) else port_of(s.name)) }
+        if s.family != 1 then SOCKS[id] = { ...s, name: name_towards(s, address, if s.key == "" then free_port(s) else port_of(s.name)) }
         let now = get(id)
         let new = made(server.family, server.kind, server.proto)
         SOCKS[new] = { ...get(new), stage: connected(), other: id, name: if s.family == 1 then server.name else seen(server.family, address, port_of(address)), peer: if s.family == 1 then now.name else seen(server.family, now.name, port_of(now.name)), cred: server.cred, their: cred() }
@@ -389,7 +417,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         let conn = net.open(name, port_of(address))
         if conn < 0 then conn
         else {
-          SOCKS[id] = { ...s, stage: connected(), host: conn, peer: address, name: seen(s.family, inet(own(), 0), if s.key == "" then free_port(s) else port_of(s.name)) }
+          SOCKS[id] = { ...s, stage: connected(), host: conn, peer: address, name: name_towards(s, address, if s.key == "" then free_port(s) else port_of(s.name)) }
           0
         }
       }
@@ -413,7 +441,7 @@ fn parted(id: Int) -> Int = {
       state.came(object(s.other))
       state.went(object(s.other))
     }
-    SOCKS[id] = { ...s, stage: if s.key == "" then fresh() else bound(), name: if s.key == "" then blank_name(s.family) else s.name, peer: bytes.new(), other: 0, host: 0, buf: bytes.new(), head: 0, ended: false, shut: false, trouble: 0 }
+    SOCKS[id] = { ...s, stage: if s.key == "" then fresh() else bound(), name: if s.key == "" then blank_name(s.family) else unplaced(s), peer: bytes.new(), other: 0, host: 0, buf: bytes.new(), head: 0, ended: false, shut: false, trouble: 0 }
     0
   }
 }
@@ -724,10 +752,7 @@ fn close(id: Int) -> List[Int] = {
   if s.family == 1 then {
     if s.key != "" and map.get(KEYS, s.key) == some(id) then KEYS = map.remove(KEYS, s.key)
   }
-  else if s.key != "" then {
-    let left = list.filter(map.get(PORTS, s.key) ?? [], (x) => x != id)
-    if left == [] then PORTS = map.remove(PORTS, s.key) else PORTS[s.key] = left
-  }
+  else if s.key != "" then unheard(s.key, id)
   if s.host != 0 then {
     let _ = net.close(s.host)
   }
@@ -811,6 +836,15 @@ fn optionless(id: Int, level: Int, name: Int, setting: Bool) -> Int = {
 
 fn set_option(id: Int, level: Int, name: Int, value: Int) -> Int =
   if level == 41 and name == 1 then turned_four(id, value)
+  // SO_SNDBUF and SO_RCVBUF: twice what is asked for, half of it for the kernel.
+  else if level == 1 and (name == 7 or name == 8) then {
+    let s = get(id)
+    let asked = int.min(int.band(value, 4294967295), 212992) * 2
+    SOCKS[id] = { ...s, options: map.set(s.options, 65536 + name, int.max(asked, if name == 7 then 4608 else 2304)) }
+    0
+  }
+  // IPV6_MULTICAST_IF: there is one interface.
+  else if level == 41 and name == 17 and value != 0 and value != 1 then -19
   else {
     let s = get(id)
     SOCKS[id] = { ...s, options: map.set(s.options, level * 65536 + name, value) }

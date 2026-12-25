@@ -288,6 +288,13 @@ fn read(ino: Int, at: Int, count: Int) -> Bytes = {
   }
 }
 
+// Which bytes of which layer a file's from at up to count more are, as one
+// number, or -1 where they are not all as a layer has them. A layer never changes.
+fn lasting(ino: Int, at: Int, count: Int) -> Int = {
+  let n = get(ino)
+  if n.layer >= 0 and at >= 0 and n.base >= at + count and untouched(ino, at, count) and not shares.any(shares.of_file(ino)) then n.layer * 1099511627776 + n.at + at else -1
+}
+
 fn untouched(ino: Int, at: Int, count: Int) -> Bool =
   not list.any(list.range(at / chunk(), (at + count - 1) / chunk() + 1), (k) => map.contains(CHUNKS, ino * 16777216 + k))
 

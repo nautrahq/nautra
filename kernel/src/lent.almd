@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+// What of a file a program has mapped for itself. Where a whole page of it is as a
+// layer of the image has it, the page shows the frame that all who map it show
+// (frames.LENT), so that a program run many times at once is in memory once. The
+// rest is a copy.
+
+import self.frames
+import self.nodes
+import self.pages
+import self.user
+
+// The file's bytes from off, up to size of them, are the guest's at at; past its end, zeros.
+fn filled(mut m: Buf, ino: Int, off: Int, at: Int, size: Int) -> Unit = {
+  let to = at + int.max(0, int.min(size, nodes.get(ino).size - off))
+  // What is copied is copied in one go, from here.
+  var from = at
+  var page = int.band(at + pages.size() - 1, int.bnot(pages.size() - 1))
+  while page + pages.size() <= to {
+    let f = if pages.framed(m, page) then 0 else one_for_all(ino, off + page - at)
+    if f != 0 then {
+      // First, as a copy may need a frame, and one that nobody shows can be taken for it.
+      pages.borrow(m, page, f)
+      copied(m, ino, off + from - at, from, page)
+      from = page + pages.size()
+    }
+    page = page + pages.size()
+  }
+  copied(m, ino, off + from - at, from, to)
+}
+
+fn copied(mut m: Buf, ino: Int, off: Int, at: Int, to: Int) -> Unit = if to > at then {
+  var got = bytes.buf(to - at)
+  let n = nodes.fill(got, ino, off, 0, to - at)
+  user.copy_in(m, at, got, 0, n)
+}
+
+// The frame with the page of a file that starts at off, or 0 where it cannot be lent.
+fn one_for_all(ino: Int, off: Int) -> Int = {
+  let key = nodes.lasting(ino, off, pages.size())
+  if key < 0 then 0
+  else if frames.lent(key) != 0 then frames.lent(key)
+  else {
+    let f = frames.taken_to_fill()
+    if f != 0 then {
+      var got = bytes.buf(pages.size())
+      let _ = nodes.fill(got, ino, off, 0, pages.size())
+      frames.write(f, got, 0, pages.size())
+      frames.lend(key, f)
+    }
+    f
+  }
+}
+
+test "a page of a layer is one frame for all who map it, until one writes there" {
+  let layer = nodes.add_layer_bytes(bytes.from_list(list.range(0, 200000) |> list.map((k) => k % 251)))
+  let ino = nodes.made({ ...nodes.blank(nodes.regular(), 420), layer: layer, base: 200000, size: 200000 })
+  var a = bytes.thaw(pages.fresh(0))
+  var b = bytes.thaw(pages.fresh(0))
+  let at = 1048576
+  pages.mark(a, at, at + 196608)
+  pages.mark(b, at, at + 196608)
+  let held = frames.held()
+  filled(a, ino, 0, at, 196608)
+  assert_eq(frames.held(), held + 3)
+  filled(b, ino, 0, at, 196608)
+  assert_eq(frames.held(), held + 3)
+  assert_eq(user.at_u8(b, at + 70000), 70000 % 251)
+  user.copy_in(b, at + 70000, bytes.from_list([255]), 0, 1)
+  assert_eq(frames.held(), held + 4)
+  assert_eq((user.at_u8(a, at + 70000), user.at_u8(b, at + 70000), user.at_u8(b, at + 70001)), (70000 % 251, 255, 70001 % 251))
+  // Where the file's bytes do not lie in a page as they do in the layer's, or it
+  // was written to, there is a copy.
+  pages.mark(a, at * 2, at * 2 + 65536)
+  filled(a, ino, 100, at * 2 + 100, 65436)
+  assert_eq((frames.held(), user.at_u8(a, at * 2 + 100)), (held + 5, 100))
+  assert(nodes.lasting(ino, 0, 65536) >= 0)
+  nodes.write(ino, 5, bytes.from_list([9]), 0, 1, 0)
+  assert_eq(nodes.lasting(ino, 0, 65536), -1)
+  // What no space shows any more is given back when it is asked for.
+  pages.given_back(a)
+  pages.given_back(b)
+  assert_eq(frames.called_in(), 3)
+  assert_eq(frames.held(), held)
+}

@@ -730,7 +730,14 @@ effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int)
   },
 }
 
-fn timed_change(secs: Int, ns: Int, had: Int) -> Int = if ns == 1073741822 then had else if ns == 1073741823 then state.now() else secs * 1000000000 + ns
+// What a file's time becomes. One further off than can be kept, before 1901 (as on
+// ext4) or after 2262 (where 64 bits of nanoseconds end), is the nearest that can.
+fn timed_change(secs: Int, ns: Int, had: Int) -> Int =
+  if ns == 1073741822 then had
+  else if ns == 1073741823 then state.now()
+  else if secs <= -2147483648 then -2147483648 * 1000000000
+  else if secs >= 9223372036 then 9223372036 * 1000000000
+  else secs * 1000000000 + ns
 
 fn fs_stats(ino: Int) -> Bytes = {
   let kind = if procfs.is(ino) then 40864 else 61267
@@ -1127,6 +1134,15 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if not user.fits(m, at, 16) then -14
     else if us < 0 or us >= 1000000 then -33
     else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
+  }
+  // IP_MULTICAST_IF: the address of an interface, with what may come before and after it.
+  else if level == 0 and name == 32 then {
+    let from = if len >= 8 then at + 4 else at
+    if len < 4 then -22
+    else if not user.fits(m, at, int.min(len, 12)) then -14
+    else if len >= 12 and user.word(m, at + 8) != 0 then (if user.word(m, at + 8) == 1 then socks.set_option(id, level, name, user.int32(m, from)) else -99)
+    else if big_word(m, from) == 0 or socks.here(big_word(m, from)) then socks.set_option(id, level, name, user.int32(m, from))
+    else -99
   }
   // SO_LINGER: whether to, and for how long, kept as one number.
   else if level == 1 and name == 13 then {
