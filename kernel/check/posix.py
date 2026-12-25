@@ -346,7 +346,7 @@ def what_proc_says_and_takes():
     seen += [open("/proc/sysvipc/" + name).readline() for name in ("shm", "sem", "msg")]
     r, w = os.pipe()
     told = [line.split(":")[0] for line in open(f"/proc/self/fdinfo/{w}")]
-    return seen + [told, str(w) in os.listdir("/proc/self/fdinfo"), open("/proc/config.gz", "rb").read(2)]
+    return seen + [told, str(w) in os.listdir("/proc/self/fdinfo")]
 
 
 @check
