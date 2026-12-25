@@ -154,6 +154,7 @@ var CLOCK: Int = 1
 fn start() -> Unit = {
   PROCS = map.new()
   THREADS = map.new()
+  GRIPS = map.new()
   SPACES = map.new()
   CODES = map.new()
   JITS = map.new()
@@ -398,7 +399,26 @@ fn opened(v: Desc) -> Int = {
   d
 }
 
-fn slot_of(p: Int, fd: Int) -> Int = if fd < 0 or fd >= 1048576 then 0 else map.get(FDS, key(p, fd)) ?? 0
+fn slot_of(p: Int, fd: Int) -> Int = if fd < 0 then 0 else if fd >= 1048576 then (if p == PID and fd == 1048576 + TID then grip_of(TID) * 2 else 0) else map.get(FDS, key(p, fd)) ?? 0
+
+// Files that were closed while a thread waits on them, by the thread. It names its
+// own by a number above all there are.
+var GRIPS: Map[Int, Int] = map.new()
+
+fn grip(t: Int, d: Int) -> Int = {
+  GRIPS[t] = d
+  1048576 + t
+}
+
+fn grip_of(t: Int) -> Int = map.get(GRIPS, t) ?? 0
+
+fn ungrip(t: Int) -> Unit = {
+  GRIPS = map.remove(GRIPS, t)
+}
+
+fn any_grips() -> Bool = map.len(GRIPS) > 0
+
+fn many_threads() -> Bool = map.len(THREADS) > map.len(PROCS)
 
 fn desc_of(fd: Int) -> Int = slot_of(PID, fd) / 2
 

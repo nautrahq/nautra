@@ -349,6 +349,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
     trace.ended(t, if t == me then state.us().ppid else 0, status)
     locks_left(m, t)
     if t != me then aside.gone(t)
+    files.loosened(t)
     state.drop_thread(t)
   }
   files.close_all(me)
@@ -1338,6 +1339,7 @@ fn settled(mut regs: Buf, r: Int, nr: Int) -> Unit = {
       }
     } else {
       cpu.set_x(regs, 0, r)
+      if state.any_grips() then files.loosened(t.tid)
       state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
     }
   }
@@ -1620,6 +1622,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if t1.clear != 0 and user.give_word(m, t1.clear, 0) then {
               let _ = futex_wake(maps.place_of(t1.clear, false), 1, all_bits())
             }
+            files.loosened(t1.tid)
             state.drop_thread(t1.tid)
             if t1.tid == state.pid() then state.put_proc({ ...state.us(), code: int.bshl(int.band(a0, 255), 8) })
             left = 0
@@ -1655,6 +1658,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                 else {
                   let me = state.tid()
                   for other in state.threads_of(state.pid()) {
+                    if other != me then files.loosened(other)
                     if other != me then state.drop_thread(other)
                   }
                   if me != state.pid() then {
@@ -1662,6 +1666,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     aside.gone(me)
                     trace.renamed(me, state.pid())
                     state.put_thread({ ...state.me(), tid: state.pid() })
+                    files.loosened(me)
                     state.drop_thread(me)
                     state.become(state.pid())
                   }

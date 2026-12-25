@@ -67,6 +67,8 @@ fn told(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] = {
   let (pid, uid, gid) = got.said.cred
   if got.count < 0 then []
   else if s.family == 1 then (if s.kind == 2 then time else []) + (if asked(1, 16) then [(1, 2, user.words([pid, uid, gid]))] else [])
+  // How much is left to receive comes after the time; 1 says that nothing more will.
+  else if socks.tcp(s) then (if got.count > 0 then time else []) + (if asked(6, 36) then [(6, 36, user.words([if socks.queued(id) == 0 and s.ended then 1 else socks.queued(id)]))] else [])
   else if s.kind != 2 or got.said.hops < 0 then []
   else if s.family == 2 then {
     let to = bytes.slice(socks.seen(2, got.said.to, 0), 4, 8)
@@ -80,6 +82,16 @@ fn told(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] = {
     + (if asked(41, 51) then [(41, 52, user.words([got.said.hops]))] else [])
     + (if asked(41, 66) then [(41, 67, user.words([got.said.class]))] else [])
 }
+
+// What comes with a message that was sent in vain: why, and who said so
+// (struct sock_extended_err, ip(7)): port unreachable, by ICMP.
+fn in_vain(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] =
+  if got.count < 0 then []
+  else {
+    let six = socks.get(id).family == 10
+    let why = user.words([111]) + bytes.from_list(if six then [3, 1, 4, 0] else [2, 3, 3, 0]) + bytes.zeros(8)
+    [(if six then 41 else 0, if six then 25 else 11, why + socks.seen(if six then 10 else 2, got.from, 0))]
+  }
 
 // Writes them to the room bytes at at. Gives how many bytes they took, and
 // whether some did not fit: the last is then cut, as Linux cuts it.

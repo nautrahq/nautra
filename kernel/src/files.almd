@@ -9,6 +9,7 @@ import self.procfs
 import self.pty
 import self.socks
 import self.state
+import self.cpu
 import self.user
 import self.vfs
 import io
@@ -115,9 +116,33 @@ fn let_go(d: Int) -> Unit = {
   }
 }
 
+// Calls that wait on the file their first argument names.
+let WAITS_ON: List[Int] = [22, 63, 64, 65, 66, 202, 203, 206, 207, 211, 212, 242, 243, 269]
+
+// A thread that waits on a file has hold of it until its call is over, though it is
+// closed meanwhile: its call names it by a number nobody else can.
+fn gripped(p: Int, fd: Int, d: Int) -> Unit =
+  for t in state.threads_of(p) {
+    let q = state.thread(t)
+    if t != state.tid() and q.state == state.waiting() and q.futex == 0 and list.contains(WAITS_ON, q.inside) and user.signed(cpu.x(q.regs, 0)) == fd then {
+      var regs = bytes.thaw(q.regs)
+      cpu.set_x(regs, 0, state.grip(t, state.held_again(d)))
+      state.put_thread(state.holding(q, bytes.freeze(regs)))
+    }
+  }
+
+fn loosened(t: Int) -> Unit = {
+  let d = state.grip_of(t)
+  if d != 0 then {
+    state.ungrip(t)
+    let_go(d)
+  }
+}
+
 fn close_at(p: Int, fd: Int) -> Unit = {
   let d = state.slot_of(p, fd) / 2
   let v = state.desc(d)
+  if state.many_threads() then gripped(p, fd, d)
   state.clear_slot(p, fd)
   locks.closed(p, v)
   if notices.any() then notices.closed(p, d)
@@ -197,7 +222,14 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
     n
   }
   else if v.kind == state.pipe_kind() then (if reads(v) then pipe_read(v, m, buf, count) else -9)
-  else if v.kind == state.socket_kind() then socks.recv_guest(v.id, m, buf, count, false, false).count
+  else if v.kind == state.socket_kind() then {
+    // Files that came with it are for recvmsg, and lost here.
+    let got = socks.recv_guest(v.id, m, buf, count, false, false)
+    for d in got.said.fds {
+      let_go(d)
+    }
+    got.count
+  }
   else if v.kind == state.event_kind() then event_read(v, m, buf, count)
   else if v.kind == state.timer_kind() then timer_read(v, m, buf, count)
   else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)

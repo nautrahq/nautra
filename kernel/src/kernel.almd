@@ -315,7 +315,7 @@ effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int =
   }
 }
 
-effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = {
+effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = if state.desc(d).kind == state.socket_kind() and to < 0 then send_by(state.desc(d), src, at, count, bytes.new(), "", socks.alone(), 0) else {
   let v = state.desc(d)
   let waits = int.band(v.flags, state.nonblock()) == 0
   var done = state.me().done
@@ -369,8 +369,20 @@ fn scattered(mut m: Buf, all: List[(Int, Int)], b: Span, n: Int) -> Unit = {
   }
 }
 
+// A socket's messages are each received once, into all of the pieces.
+fn read_socket(mut m: Buf, v: state.Desc, all: List[(Int, Int)]) -> Int = {
+  var b = bytes.buf(int.min(list.fold(all, 0, (acc, (_, len)) => acc + len), 4194304))
+  let got = socks.recv(v.id, b, 0, bytes.len(b), false)
+  for d in got.said.fds {
+    files.let_go(d)
+  }
+  if got.count > 0 then scattered(m, all, b, got.count)
+  if got.count == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20) else got.count
+}
+
 effect fn read_vector(mut m: Buf, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
   none => vector_error(m, iov, n),
+  some(all) if at < 0 and list.len(all) > 1 and state.file(fd).kind == state.socket_kind() => read_socket(m, state.file(fd), all),
   some(all) => {
     var total = 0
     var answer = -1000000
@@ -1177,13 +1189,13 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
   else if level == 1 and name == 13 then {
     if len < 8 then -22
     else if not user.fits(m, at, 8) then -14
-    else socks.set_option(id, level, name, if user.word(m, at) == 0 then 0 else 1 + 2 * user.word(m, at + 4))
+    else socks.set_option(id, level, name, (if user.word(m, at) == 0 then 0 else 1) + 2 * user.word(m, at + 4))
   }
   else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
 }
 
 // Waits on a socket for as long as it was told to: -11 once that is over.
-fn socket_waits(id: Int, name: Int) -> Int = {
+fn socket_waits(id: Int, name: Int) -> Int = if name == 20 and socks.get(id).kind == 2 and socks.get(id).ended then 0 else {
   let r = pause(socks.patience(id, name))
   if r == 0 then -11 else r
 }
@@ -1252,14 +1264,17 @@ fn area_asked(mut m: Buf, all: List[areas.Area], at: Int) -> Int = {
   }
 }
 
-fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, said: socks.With, flags: Int) -> Int = {
-  let v = state.file(fd)
-  let id = socket_of(fd)
+fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, said: socks.With, flags: Int) -> Int =
+  if socket_of(fd) < 0 then socket_of(fd) else send_by(state.file(fd), src, at, count, dest, key, said, flags)
+
+fn send_by(v: state.Desc, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, said: socks.With, flags: Int) -> Int = {
+  let id = v.id
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
   var done = state.me().done
   let whole = id > 0 and socks.get(id).kind == 2 and socks.get(id).family != 16
   var answer = if whole and int.band(flags, 1) != 0 then -95
     else if whole and count > socks.longest(socks.get(id)) then -90
+    else if socks.holds_back(id) then together(id, src, at, count, dest, key, int.bor(flags, 32768), waits)
     else if socks.corks() or int.band(flags, 32768) != 0 then together(id, src, at, count, dest, key, flags, waits)
     else -1000000
   while id > 0 and answer == -1000000 {
@@ -1344,7 +1359,7 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
 // sent ahead of the others (MSG_OOB), or errors kept in a line (MSG_ERRQUEUE).
 fn not_queued(fd: Int, flags: Int) -> Int = {
   let s = socks.get(socket_of(fd))
-  if s.family != 1 and s.family != 16 and int.band(flags, 8192) != 0 then -11
+  if s.family != 1 and s.family != 16 and int.band(flags, 8192) != 0 then (if map.contains(socks.WRONGS, socket_of(fd)) then 0 else -11)
   else if int.band(flags, 1) == 0 then 0
   else if s.kind == 1 then -22
   else if s.family == 1 then -95
@@ -1418,12 +1433,12 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
     some(all) => {
       let total = list.fold(all, 0, (acc, (_, len)) => acc + len)
       let (n, got) = match all {
-        [(p, len)] => receive(m, fd, p, len, flags)!,
+        [(p, len)] if int.band(flags, 8192) == 0 => receive(m, fd, p, len, flags)!,
         _ => {
           let id = socket_of(fd)
           var b = bytes.buf(total)
           let waits = int.band(state.file(fd).flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
-          let g = if id < 0 then socks.nothing_got(id) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
+          let g = if id < 0 then socks.nothing_got(id) else if int.band(flags, 8192) != 0 then socks.wrong_got(id, b, 0, total) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
           let lost = int.band(flags, 32) != 0
           if g.count > 0 and not (lost and socks.tcp(socks.get(id))) then scattered(m, all, b, g.count)
           (if g.count == -11 and waits then socket_waits(id, 20) else if lost and g.count >= 0 and socks.get(id).kind != 1 then g.size else g.count, g)
@@ -1439,11 +1454,12 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
         }
         let room = user.long(m, at + 40)
         let control_at = user.long(m, at + 32)
+        let told = if int.band(flags, 8192) != 0 then ancillary.in_vain(socket_of(fd), got) else ancillary.told(socket_of(fd), got)
         let ready = control_at != 0 and room >= ancillary.head() and user.takes(m, control_at, room)
-        let (before, cut) = if ready then ancillary.written(m, control_at, room, ancillary.told(socket_of(fd), got)) else (0, room > 0 and ancillary.told(socket_of(fd), got) != [])
+        let (before, cut) = if ready then ancillary.written(m, control_at, room, told) else (0, room > 0 and told != [])
         let (files, few) = given_files(m, control_at + before, if ready then room - before else 0, got.said.fds, int.band(flags, 1073741824) != 0)
         user.set_i64(m, at + 40, before + files)
-        user.set_u32(m, at + 48, int.bor(int.bor(if got.size > total then 32 else 0, if cut or few then 8 else 0), int.band(flags, 1073741824) + (if got.whole and socks.get(socket_of(fd)).proto == 132 then 128 else 0)))
+        user.set_u32(m, at + 48, int.bor(int.bor(if got.size > total then 32 else 0, if cut or few then 8 else 0), int.band(flags, 1073750016) + (if got.whole and socks.get(socket_of(fd)).proto == 132 then 128 else 0)))
       }
       n
     },
