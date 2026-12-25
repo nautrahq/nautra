@@ -1596,6 +1596,11 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let t1 = state.me()
             trace.ended(t1.tid, 0, int.bshl(int.band(a0, 255), 8))
             locks_left(m, t1.tid)
+            // Who asked to be told of its parent's end (PR_SET_PDEATHSIG) is told of the end of the thread that made it.
+            for k in state.all_procs() {
+              let last = aside.first(aside.told_of_end(), k)
+              if last != 0 and aside.first(aside.made_by(), k) == t1.tid and state.proc(k).ppid == state.pid() then state.raise_at(k, last, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+            }
             let lender = aside.first(aside.lends(), t1.tid)
             aside.gone(t1.tid)
             state.stir()
