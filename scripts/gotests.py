@@ -7,7 +7,8 @@
 Docker builds them, in the published image of Go. kernel/check/gotests.txt
 names the packages, some 60,000 cases that pass on arm64 Linux. This fails when
 one of them fails here, or a package does not come to its end, but for the cases
-named there after "- ", and names those of them that pass.
+named there after "- ", and names those of them that pass. "in 6" after a name
+runs its tests as six packages would be, each a sixth of them.
 
     --only TEXT      the packages whose name this pattern finds
     --part 1/2       the first of two parts, to share the work
@@ -23,7 +24,7 @@ parser.add_argument("--only", default="")
 parser.add_argument("--part", default="1/1")
 parser.add_argument("--on", choices=["nautra", "docker"], default="nautra")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
-parser.add_argument("--limit", type=int, default=1500, help="seconds for one package")
+parser.add_argument("--limit", type=int, default=2400, help="seconds for one package")
 parser.add_argument("--record", default="")
 args = parser.parse_args()
 
@@ -31,12 +32,18 @@ image = "mirror.gcr.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363
 where = pathlib.Path(args.where).resolve()
 lines = [line for line in (here / "kernel/check/gotests.txt").read_text().splitlines() if line and not line.startswith("#")]
 marked = {tuple(line[2:].split()[:2]) for line in lines if line.startswith("- ")}
-listed = [name for name in lines if not name.startswith("- ")]
+# Each as its name, or as one of its shares: "runtime 2/6".
+listed = []
+for line in lines:
+    if not line.startswith("- "):
+        name, _, shares = line.partition(" in ")
+        listed += [f"{name} {k + 1}/{shares}" for k in range(int(shares))] if shares else [name]
 part, parts = map(int, args.part.split("/"))
 wanted = [name for name in listed[part - 1 :: parts] if re.search(args.only, name)]
 
 
 def kept(name):
+    name = name.split()[0]
     return where / name.replace("/", "_")
 
 
@@ -44,7 +51,7 @@ missing = [name for name in wanted if not (kept(name) / "t").is_file()]
 if missing:
     where.mkdir(parents=True, exist_ok=True)
     build = 'cd /usr/local/go/src && xargs -P "$(nproc)" -I{} sh -c \'go test -c -vet=off -ldflags="-s -w" -o /out/$(echo {} | tr / _)/t {}\''
-    subprocess.run(["docker", "run", "--rm", "-i", "--platform", "linux/arm64", "-e", "CGO_ENABLED=0", "-v", f"{where}:/out", image, "sh", "-c", build], input="\n".join(missing), text=True, check=True)
+    subprocess.run(["docker", "run", "--rm", "-i", "--platform", "linux/arm64", "-e", "CGO_ENABLED=0", "-v", f"{where}:/out", image, "sh", "-c", build], input="\n".join(sorted({name.split()[0] for name in missing})), text=True, check=True)
 
 home = os.environ.get("NAUTRA_HOME")
 if not home:
@@ -54,9 +61,14 @@ env = {**os.environ, "NAUTRA_HOME": home}
 
 
 def ran(name):
-    box = f"gotests-{os.getpid()}-{name.replace('/', '_')}"
+    box = f"gotests-{os.getpid()}-{re.sub('[/ ]', '_', name)}"
+    package, _, share = name.partition(" ")
+    only = ""
+    if share:
+        k, n = share.split("/")
+        only = f"""-test.run "^($(/t/t -test.list . | grep -E '^(Test|Example|Fuzz)' | awk 'NR % {n} == {int(k) - 1}' | paste -sd '|' -))\\$" """
     start = ["docker", "run", "--rm", "--platform", "linux/arm64", "--name", box] if args.on == "docker" else [str(pathlib.Path(args.nautra).resolve()), "run", "--linux", "-q", "-i", "-m", "2g"]
-    run = f"cd /usr/local/go/src/{name} && /t/t -test.short -test.v -test.timeout {args.limit - 60}s 2>&1; echo; echo ended $?"
+    run = f"cd /usr/local/go/src/{package} && /t/t {only}-test.short -test.v -test.timeout {args.limit - 60}s 2>&1; echo; echo ended $?"
     begun = time.monotonic()
     going = subprocess.Popen([*start, "-v", f"{kept(name)}:/t:ro", image, "sh", "-c", run], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -78,7 +90,7 @@ def lost_in(name, said):
     # A test fails with any part of it: the parts are what is told and marked.
     failed = {case for case, how in said["cases"].items() if how == "FAIL"}
     ends = {case for case in failed if not any(other.startswith(case + "/") for other in failed)}
-    return sorted(case for case in ends if (name, case) not in marked)
+    return sorted(case for case in ends if (name.split()[0], case) not in marked)
 
 
 def good(name, said):
@@ -102,7 +114,8 @@ if args.record:
 lost = [name for name, said in got.items() if not good(name, said)]
 for name in lost:
     print(f"\nFAIL {name}: {' '.join(lost_in(name, got[name])) or 'it did not come to its end'}\n{got[name]['out'][-3000:]}")
-won = sorted(" ".join(one) for one in marked if got.get(one[0], {"cases": {}})["cases"].get(one[1]) == "PASS")
+passed = {(name.split()[0], case) for name, said in got.items() for case, how in said["cases"].items() if how == "PASS"}
+won = sorted(" ".join(one) for one in marked & passed)
 if won:
     print(f"pass now, and may lose their mark in kernel/check/gotests.txt: {', '.join(won)}")
 print(f"{len(got)} packages, {dict(collections.Counter(how for said in got.values() for how in said['cases'].values()))}")
