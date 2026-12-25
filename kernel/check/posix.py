@@ -1567,6 +1567,64 @@ def children_that_end_without_a_signal():
 
 
 @check
+def a_woken_thread_runs_before_it_is_stopped_again():
+    libc = ctypes.CDLL(None)
+    page = mmap.mmap(-1, 4096)
+    word = ctypes.c_int.from_buffer(page)
+    # Lets the other go and stops it again at once, over and over: it has to see
+    # the word let go some time, as it does where the woken one is run first.
+    pid = os.fork()
+    if pid == 0:
+        seen = 0
+        while seen < 20:
+            if word.value == 1:
+                seen += 1
+            libc.syscall(98, ctypes.byref(word), 0, word.value if word.value != 1 else 2, None)
+        os._exit(7)
+    until = time.monotonic() + 20
+    ended = 0
+    while not ended and time.monotonic() < until:
+        word.value = 1
+        libc.syscall(98, ctypes.byref(word), 1, 1)
+        word.value = 0
+        time.sleep(0.0001)
+        ended, status = os.waitpid(pid, os.WNOHANG)
+    if not ended:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        return "never ran while it was let go"
+    return os.waitstatus_to_exitcode(status)
+
+
+@check
+def threads_that_ask_for_a_lock_back_at_once():
+    # Each that has the interpreter's lock is asked for it a microsecond later, and
+    # wakes another both when it gives it and when it gets it; the calls take a
+    # second lock, which one may have to give the first up with.
+    from unittest import mock
+
+    counted = mock.ThreadingMock()
+    until = time.monotonic() + 20
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def calls():
+        for _ in range(50):
+            if time.monotonic() < until:
+                counted()
+
+    try:
+        threads = [threading.Thread(target=calls) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(before)
+    return counted.call_count
+
+
+@check
 def names_of_unix_sockets():
     a, b = socket.socketpair()
     server = socket.socket(socket.AF_UNIX)

@@ -44,6 +44,23 @@ var MEMORY: Map[Int, Bytes] = map.new()
 
 fn slice() -> Int = 200000
 
+// Whether a thread was woken at a word (futex) since this was last put back. The
+// one that woke it then may end its turn, as one on Linux with one processor does:
+// one that stops the others and lets them go again, over and over, would with the
+// rest of its turn have stopped them before any had run.
+var WOKEN: Bool = false
+
+// Which of those that woke another keep their turn all the same, three in four, in
+// no order: threads that hand a lock around, each asking for it back as soon as it
+// has given it, would do nothing but hand it around if every one ended its turn
+// there, and in any fixed order they could fall into step with it.
+var DRAWN: Int = 1
+
+fn keeps_its_turn() -> Bool = {
+  DRAWN = int.band(DRAWN * 1103515245 + 12345, 2147483647)
+  int.band(int.bshr(DRAWN, 16), 3) != 0
+}
+
 effect fn say(text: String) -> Unit = match io.stderr() {
   ok(h) => io.write(h, bytes.from_string("nautra: ${text}\n")) ?? (),
   err(_) => (),
@@ -513,6 +530,7 @@ fn futex_wake(key: Int, most: Int, bits: Int) -> Int = {
       woke = woke + 1
     }
   }
+  if woke > 0 then WOKEN = true
   woke
 }
 
@@ -1460,6 +1478,10 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         if what == 0 then result = some(128 + asked)
         else if what > 1 then state.raise_at(1, asked, { code: 0, pid: 0, uid: 0, value: 0 })
       }
+    }
+    if WOKEN then {
+      WOKEN = false
+      if not keeps_its_turn() then left = 0
     }
     let cur = state.tid_at(turns)
     let t0 = state.thread(cur)

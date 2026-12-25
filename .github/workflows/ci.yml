@@ -267,6 +267,31 @@ jobs:
       - name: CPython's own tests, as many as run on Linux
         run: python3 scripts/cpython.py target/nautra target/cpython --part ${{ matrix.part }}
 
+  gotests:
+    name: gotests (${{ matrix.part }})
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/3, 2/3, 3/3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The musl target and its C compiler
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      - name: Built as a release is
+        run: .tools/almide/almide build src/main.almd --release --target-cpu portable --target linux-musl -o target/nautra
+      - name: The tests of Go's standard library, as many as pass on Linux
+        run: python3 scripts/gotests.py target/nautra target/gotests --part ${{ matrix.part }}
+
   real-use:
     needs: scope
     if: needs.scope.outputs.engine == 'true'
