@@ -76,7 +76,8 @@ below 4 GiB, chosen by nautra. It is replaced by the table before step 6,
 and nothing outside the memory module knows which one it is.
 
 `fork` copies an address space, page by page, when a page is first written;
-`execve` replaces it. Threads share one. Files, pipes, signals and waiting are
+`execve` replaces it. Threads share one, and what `MAP_SHARED` maps is the same
+pages in every space that maps it. Files, pipes, signals and waiting are
 nautra's own tables, per run, and nothing in them is a resource of this
 machine but what a grant names.
 

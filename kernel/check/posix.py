@@ -333,6 +333,51 @@ def memory_given_back_and_moved():
 
 
 @check
+def shown_at_more_places():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_uint64, [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64]
+    libc.munmap.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    libc.mremap.restype, libc.mremap.argtypes = ctypes.c_uint64, [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int]
+    S, P, F, A = 1, 2, 16, 32
+    seen = []
+    say = lambda *what: seen.append(what)
+    def put(a, b): ctypes.memmove(a, b, len(b))
+    def get(a, n): return ctypes.string_at(a, n)
+    def other(f):
+        r, w = os.pipe(); p = os.fork()
+        if p == 0:
+            try: os.write(w, repr(f()).encode())
+            except BaseException as e: os.write(w, repr(e).encode())
+            os._exit(0)
+        os.close(w); os.waitpid(p, 0); s = os.read(r, 4000); os.close(r); return s.decode()
+    fd = os.open("/tmp/shown-twice", os.O_RDWR | os.O_CREAT); os.write(fd, bytes(range(256)) * 1024)  # 256 KiB
+    a = libc.mmap(0, 200000, 3, S, fd, 0)
+    b = libc.mmap(0, 8192, 3, S, fd, 4096)            # the same bytes at another place
+    put(a + 4100, b"one"); say(get(b + 4, 3), os.pread(fd, 3, 4100))
+    put(b + 8, b"two"); say(get(a + 4104, 3), other(lambda: (get(a + 4104, 3), os.pread(os.open("/tmp/shown-twice", 0), 3, 4104))))
+    say(other(lambda: put(a + 70000, b"child")), get(a + 70000, 5), os.pread(fd, 5, 70000))
+    os.pwrite(fd, b"written", 100000); say(get(a + 100000, 7), other(lambda: get(a + 100000, 7)))
+    # a hole in the middle, and something private in it
+    say(libc.munmap(a + 65536 + 4096, 8192)); q = libc.mmap(a + 65536 + 4096, 4096, 3, P | A | F, -1, 0); put(q, b"mine")
+    say(get(a + 65536, 4), get(a + 65536 + 12288, 4), get(q, 8), os.pread(fd, 4, 65536 + 4096))
+    put(a + 65536, b"edge"); say(other(lambda: os.pread(fd, 4, 65536)), other(lambda: put(a + 65540, b"chld")), get(a + 65536, 8), get(q, 4))
+    # at an address its frames do not fit
+    r = libc.mmap(0, 1 << 20, 0, P | A, -1, 0); base = (r + 65535) // 65536 * 65536 + 4096
+    c = libc.mmap(base, 12288, 3, S | F, fd, 131072); say(c == base, get(c, 4)); put(c, b"skew"); say(os.pread(fd, 4, 131072), other(lambda: get(a + 131072, 4)))
+    say(other(lambda: put(a + 131076, b"back")), get(c, 8))
+    # the file grows, and is cut
+    os.ftruncate(fd, 1 << 20); d = libc.mmap(0, 1 << 20, 3, S, fd, 0); put(d + 1000000, b"far"); os.ftruncate(fd, 150000); os.ftruncate(fd, 1 << 20)
+    say(get(d + 149998, 4), get(d + 1000000, 3), os.pread(fd, 3, 1000000))
+    e = libc.mmap(0, 65536, 3, S | A, -1, 0); put(e + 65530, b"moved!"); g = libc.mremap(e, 65536, 131072, 1); say(get(g + 65530, 6))
+    say(other(lambda: put(g + 5, b"kid")), get(g + 5, 3))
+    libc.madvise(ctypes.c_uint64(g), ctypes.c_size_t(4096), 4); say(get(g + 5, 3))
+    for x, n in ((a, 200000), (b, 8192), (c, 12288), (d, 1 << 20)): libc.munmap(x, n)
+    say(os.pread(fd, 8, 131072), os.pread(fd, 3, 4100), os.pread(fd, 8, 65536)); os.close(fd); say(open("/tmp/shown-twice", "rb").read()[4100:4107])
+    os.unlink("/tmp/shown-twice")
+    return seen
+
+
+@check
 def a_fork_shares_until_written():
     # What either side writes the other does not see, whoever writes first, and
     # what nobody writes is there for both, however many there are.

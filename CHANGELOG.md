@@ -74,6 +74,10 @@ Releases before this file was started are described on the
 
 ### Changed
 
+- Memory that processes of a Linux guest share (`MAP_SHARED`, System V
+  segments, a file mapped by more than one) is the same memory for all of
+  them. Before, it was copied each time another process ran: with 64 MiB
+  shared, a round trip between two processes took 8 ms and takes 0.15.
 - In a Linux guest `fork` no longer copies a process's memory: the two share
   it until one writes. A Python process of 30 MB forks in 0.2 ms rather than
   0.9, and 200 such processes at once take 470 MiB, where they did not fit in
@@ -117,6 +121,23 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- A Linux guest is held to CPython's own tests in CI, some 43,000 cases
+  ([`scripts/cpython.py`](scripts/cpython.py)). What they found:
+  - Two processes that map one file could each miss what the other wrote:
+    Python's `multiprocessing` stopped for good with `spawn` and `forkserver`.
+  - A file's name that is not UTF-8 was changed, and two such names could
+    become one.
+  - A file under `-v` had no date, so it was as old as 1970. It has its date
+    on the host, which `make` and archivers go by.
+  - A socket gives what goes with a message besides its bytes: hops, class and
+    destination of a datagram, the sender's numbers, times, and every file
+    descriptor of several lists. UDP-Lite, names given to unix sockets that ask
+    for none, `SO_LINGER`, and connections that are broken off are as on Linux.
+  - `epoll` with `EPOLLET` says all that is ready, not only what is new.
+  - A terminal's output can be stopped, let go on and forgotten (`tcflow`,
+    `tcflush`, Ctrl-S and Ctrl-Q), and `ttyname` finds its name.
+  - Opening a FIFO could wait for ever when the other end was opened and closed
+    at once, and a fused multiply-add at the edge of infinity could round wrong.
 - What nautra translated of a Linux image's code is used again only by the
   very version of nautra's kernel that made it. Before, a number written by
   hand told the versions apart, and one that was not raised in time let a

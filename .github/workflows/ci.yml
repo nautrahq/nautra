@@ -242,6 +242,31 @@ jobs:
       - name: The system calls that pass on Linux and are listed as passing here
         run: python3 scripts/ltp.py target/nautra target/ltp
 
+  cpython:
+    name: cpython (${{ matrix.part }})
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/3, 2/3, 3/3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The musl target and its C compiler
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      - name: Built as a release is
+        run: .tools/almide/almide build src/main.almd --release --target-cpu portable --target linux-musl -o target/nautra
+      - name: CPython's own tests, as many as run on Linux
+        run: python3 scripts/cpython.py target/nautra target/cpython --part ${{ matrix.part }}
+
   real-use:
     needs: scope
     if: needs.scope.outputs.engine == 'true'
