@@ -286,12 +286,12 @@ fn take_state() -> Unit = {
     let groups = take_row()
     let acts = take_row()
     let handlers = list.range(0, list.len(acts) / 5) |> list.fold(map.new(), (acc, k) => map.set(acc, nth(acts, k * 5), { handler: nth(acts, k * 5 + 1), flags: nth(acts, k * 5 + 2), restorer: nth(acts, k * 5 + 3), mask: nth(acts, k * 5 + 4) }))
-    state.put_proc({ pid: nth(v, 0), ppid: nth(v, 1), pgid: nth(v, 2), sid: nth(v, 3), space: nth(v, 4), cwd: nth(v, 5), exe: exe, args: args, uid: nth(v, 6), euid: nth(v, 7), suid: nth(v, 8), gid: nth(v, 9), egid: nth(v, 10), sgid: nth(v, 11), groups: groups, caps: nth(v, 12), umask: nth(v, 13), handlers: handlers, pending: nth(v, 14), low: nth(v, 15), high: nth(v, 16), files: nth(v, 17), hard: nth(v, 18), state: nth(v, 19), code: nth(v, 20), told: nth(v, 21) == 1, lender: nth(v, 22), born: nth(v, 23), spent: nth(v, 24), served: nth(v, 25) })
+    state.put_proc({ pid: nth(v, 0), ppid: nth(v, 1), pgid: nth(v, 2), sid: nth(v, 3), space: nth(v, 4), cwd: nth(v, 5), exe: exe, args: args, env: bytes.new(), uid: nth(v, 6), euid: nth(v, 7), suid: nth(v, 8), gid: nth(v, 9), egid: nth(v, 10), sgid: nth(v, 11), groups: groups, caps: nth(v, 12), umask: nth(v, 13), handlers: handlers, pending: nth(v, 14), low: nth(v, 15), high: nth(v, 16), files: nth(v, 17), hard: nth(v, 18), state: nth(v, 19), code: nth(v, 20), told: nth(v, 21) == 1, lender: nth(v, 22), born: nth(v, 23), spent: nth(v, 24), served: nth(v, 25) })
   }
   for _ in 0..<take() {
     let v = take_row()
     let regs = take_data()
-    state.put_thread({ tid: nth(v, 0), pid: nth(v, 1), regs: regs, mask: nth(v, 2), pending: nth(v, 3), restore: nth(v, 4), state: nth(v, 5), deadline: nth(v, 6), seen: 0, done: nth(v, 7), futex: nth(v, 8), bits: nth(v, 9), clear: nth(v, 10), alt: nth(v, 11), alt_size: nth(v, 12), inside: nth(v, 13), name: take_text() })
+    state.put_thread({ tid: nth(v, 0), pid: nth(v, 1), regs: regs, mask: nth(v, 2), pending: nth(v, 3), restore: nth(v, 4), state: nth(v, 5), deadline: nth(v, 6), seen: 0, done: nth(v, 7), futex: nth(v, 8), bits: nth(v, 9), clear: nth(v, 10), alt: nth(v, 11), alt_size: nth(v, 12), inside: nth(v, 13), name: take_text(), reads: 0, got: 0, writes: 0, gave: 0 })
   }
   for _ in 0..<take() {
     let v = take_row()

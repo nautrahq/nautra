@@ -7,6 +7,7 @@ import self.bits
 import self.control
 import self.cpu
 import self.elf
+import self.elsewhere
 import self.files
 import self.locks
 import self.maps
@@ -106,7 +107,12 @@ effect fn open_at(m: Span, fd: Int, at: Int, all: Int, mode: Int) -> Int = {
   if int.band(flags, 16448) == 16448 and int.band(flags, 4194304) == 0 then -22 else open_named(m, fd, at, flags, mode)!
 }
 
-effect fn open_named(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
+effect fn open_named(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = {
+  elsewhere.seen(m)
+  open_told(m, fd, at, flags, mode)!
+}
+
+effect fn open_told(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
   none => if user.fits(m, at, 1) then -36 else -14,
   some(raw) => {
     let path = names.text(raw)
@@ -307,7 +313,7 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   let v = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)
   let closing = int.band(flags, state.cloexec()) != 0
   let kept = control.kept(flags)
-  if procfs.space_of(ino) != none then (if int.band(flags, 3) != 0 then -30 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: ino, flags: kept, name: procfs.link(ino) }, closing))
+  if procfs.space_of(ino) != none then (if int.band(flags, 515) != 0 then -1 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: ino, flags: kept, name: procfs.link(ino) }, closing))
   // One that only names a file (O_PATH) leads to that file.
   else if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
   else if int.band(flags, 16384) != 0 then -20
@@ -320,12 +326,25 @@ effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int =
   let d = state.desc_of(fd)
   let v = state.desc(d)
   if v.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, v.ino)
+  if v.kind == state.text_kind() and procfs.is_memory(v.ino) then memory_moved(m, d, buf, count, at, false)
+  else if v.kind == state.text_kind() and procfs.is(v.ino) and procfs.gone(v.ino) and not procfs.outlives(v.ino) then -3
+  else {
   let n = files.read_some(d, m, buf, int.min(count, 2147479552), at)!
   if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else blocked())
   else {
     if n > 0 then maps.touched(buf, buf + n)
     n
   }
+  }
+}
+
+// A process's memory as a file (/proc/PID/mem), where an address is a place in it.
+fn memory_moved(mut m: Buf, d: Int, buf: Int, count: Int, at: Int, writes: Bool) -> Int = {
+  let v = state.desc(d)
+  let n = if not (if writes then files.writes(v) else files.reads(v)) then -9
+    else elsewhere.moved(m, procfs.whose(procfs.pid_of(v.ino)).pid, if at >= 0 then at else v.at, buf, int.min(count, 2147479552), writes)
+  if n > 0 and at < 0 then files.moved(d, v.at + n)
+  n
 }
 
 effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = if state.desc(d).kind == state.socket_kind() and to < 0 then send_by(state.desc(d), src, at, count, bytes.new(), "", socks.alone(), 0) else {
@@ -430,6 +449,7 @@ fn dents(mut m: Buf, fd: Int, buf: Int, asked: Int) -> Int = {
   let v0 = state.desc(d)
   if v0.kind < 0 or v0.kind == state.path_kind() then -9
   else if v0.kind != state.dir_kind() then -20
+  else if procfs.is(v0.ino) and procfs.gone(v0.ino) then -2
   else if int.band(asked, 2147483648) != 0 then -22
   else {
     let v = if v0.at == 0 then { ...v0, names: [".", ".."] + vfs.names(v0.ino) } else v0
@@ -660,7 +680,7 @@ fn vmspliced(mut m: Buf, fd: Int, iov: Int, n: Int, flags: Int) -> Int = {
 }
 
 fn linked_text(m: Span, fd: Int, at: Int) -> Result[String, Int] =
-  if user.cstring(m, at) == some("") and state.file(fd).kind == state.path_kind() then ok(vfs.node(state.file(fd).ino).link)
+  if user.cstring(m, at) == some("") and state.file(fd).kind == state.path_kind() then (if procfs.is(state.file(fd).ino) and procfs.gone(state.file(fd).ino) then err(3) else ok(vfs.node(state.file(fd).ino).link))
   else match found(m, fd, at, false) {
     err(e) => err(e),
     ok(ino) => if vfs.node(ino).kind != nodes.symlink() then err(22) else ok(vfs.node(ino).link),
@@ -748,6 +768,7 @@ effect fn made_node(m: Span, fd: Int, at: Int, mode: Int, rdev: Int) -> Int = {
 effect fn added_name(m: Span, fd: Int, at: Int, n: nodes.Node) -> Int = match spot(m, fd, at) {
   err(e) => state.errno(e),
   ok(p) => if p.ino != 0 then -17
+    else if procfs.is(p.dir) then -2
     else if p.slash and n.kind != nodes.directory() then -2
     else match vfs.create(p.dir, p.name, n, state.now()) {
       err(e) => state.errno(e),
@@ -766,7 +787,7 @@ effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int)
   ok((ino, n)) => match spot(m, to_fd, to_at) {
     err(e) => state.errno(e),
     ok(p) => if p.ino != 0 then -17
-      else if p.slash then -2
+      else if p.slash or procfs.is(p.dir) then -2
       else if n.kind == nodes.directory() then -1
       else if vfs.frozen(p.dir) then -30
       else if procfs.is(ino) or procfs.is(p.dir) then -18
@@ -1988,6 +2009,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   35 => if int.band(a2, int.bnot(512)) != 0 then -22 else match spot(m, a0, a1) {
     err(e) => state.errno(e),
     ok(p) => if p.ino == 0 then -2
+      else if procfs.is(p.dir) and procfs.unchangeable(p.dir) != 30 then (if state.able(state.us(), 1) then -1 else -13)
       else if p.name == "" then (if int.band(a2, 512) != 0 then -22 else -21)
       else if p.slash and int.band(a2, 512) == 0 and not vfs.is_dir(p.ino) then -20
       else {
@@ -2012,7 +2034,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   44 => if not state.is_open(a0) then -9 else if user.give(m, a1, open_stats(state.file(a0))) then 0 else -14,
   45 => if a1 < 0 then -22 else match found(m, -100, a0, true) {
     err(e) => state.errno(e),
-    ok(ino) => if vfs.is_dir(ino) then -21 else if vfs.node(ino).kind != nodes.regular() then -22 else if frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 2) then -13 else if locks.is_run(ino) then -26 else {
+    ok(ino) => if procfs.is(ino) and procfs.space_of(ino) != none then -1 else if vfs.is_dir(ino) then -21 else if vfs.node(ino).kind != nodes.regular() then -22 else if frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 2) then -13 else if locks.is_run(ino) then -26 else {
       let given = locks.breaks(ino, true, true)
       if given != 0 then given else cut_to(ino, a1)
     },
@@ -2104,11 +2126,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   61 => dents(m, a0, a1, a2),
   62 => seek(a0, a1, a2),
   63 => if state.is_open(a0) then read_call(m, a0, a1, a2, -1)! else -9,
-  64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, -1)!,
+  64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else if state.file(a0).kind == state.text_kind() and procfs.is_memory(state.file(a0).ino) then memory_moved(m, state.desc_of(a0), a1, a2, -1, true) else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, -1)!,
   65 => if state.is_open(a0) then read_vector(m, a0, a1, a2, -1)! else -9,
   66 => if state.is_open(a0) then write_vector(m, a0, a1, a2, -1)! else -9,
   67 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_call(m, a0, a1, a2, a3)!,
-  68 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
+  68 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else if state.file(a0).kind == state.text_kind() and procfs.is_memory(state.file(a0).ino) then memory_moved(m, state.desc_of(a0), a1, a2, a3, true) else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
   69 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
   70 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
   286 => if not usable(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
@@ -2612,7 +2634,8 @@ fn allowed(m: Span, fd: Int, at: Int, want: Int, flags: Int) -> Int = match targ
   ok((ino, n)) => {
     let p = state.us()
     if want == 0 then 0
-    else if int.band(want, 2) != 0 and n.kind != nodes.character() and frozen(ino) then -30
+    else if int.band(want, 2) != 0 and procfs.is(ino) and procfs.unchangeable(ino) != 0 then 0 - procfs.unchangeable(ino)
+    else if int.band(want, 2) != 0 and n.kind != nodes.character() and not procfs.is(ino) and frozen(ino) then -30
     else {
       // Asked for the real user, whatever that user is trusted with counts.
       let seen = aside.row(aside.to_files(), p.pid)

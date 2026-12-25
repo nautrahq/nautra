@@ -5,6 +5,7 @@ import self.aside
 import self.cpu
 import self.dump
 import self.elf
+import self.elsewhere
 import self.files
 import self.frames
 import self.jit
@@ -40,7 +41,6 @@ type Fresh = { ino: Int, path: String, args: List[String], envs: List[String], m
 
 let START = 67108864
 
-var MEMORY: Map[Int, Bytes] = map.new()
 
 fn slice() -> Int = 200000
 
@@ -75,27 +75,13 @@ effect fn clock() -> Unit = {
   state.timed(if ahead then datetime.now_ms() * 1000000 else told, mono)
 }
 
-fn stored(s: Int) -> Bytes = {
-  let m = map.get(MEMORY, s) ?? bytes.new()
-  MEMORY = map.remove(MEMORY, s)
-  m
-}
-
-fn store(s: Int, m: Bytes) -> Unit = {
-  MEMORY[s] = m
-}
-
 // What the spaces that do not run wrote to the file ino names, and have not
 // told: only while one of them alone has it mapped.
 fn told_by_others(ino: Int) -> Unit = {
   let object = maps.file_object(ino)
-  if ino != 0 and state.users(object) == 1 then for s in map.keys(MEMORY) {
-    maps.told_elsewhere(map.get(MEMORY, s) ?? bytes.new(), s, object)
+  if ino != 0 and state.users(object) == 1 then for s in map.keys(elsewhere.MEMORY) {
+    maps.told_elsewhere(map.get(elsewhere.MEMORY, s) ?? bytes.new(), s, object)
   }
-}
-
-fn unstore(s: Int) -> Unit = {
-  MEMORY = map.remove(MEMORY, s)
 }
 
 fn kill_bits() -> Int = int.bor(state.sig_bit(9), state.sig_bit(19))
@@ -205,13 +191,13 @@ fn across(mut m: Buf, pid: Int, iov: Int, n: Int, far_iov: Int, far_n: Int, flag
     else if q.pid == 0 or q.state == state.zombie() then -3
     else if q.pid != p.pid and not same_owner then -1
     else if q.space == p.space then {
-      let done = carried(m, here, there, writes)
+      let done = elsewhere.carried(m, here, there, writes)
       if done == 0 then -14 else done
     }
     else {
-      var far = bytes.thaw(stored(q.space))
-      let done = carried_between(m, far, here, there, writes)
-      store(q.space, bytes.freeze(far))
+      var far = bytes.thaw(elsewhere.stored(q.space))
+      let done = elsewhere.carried_between(m, far, here, there, writes)
+      elsewhere.store(q.space, bytes.freeze(far))
       if writes and done > 0 then {
         let me = state.tid()
         state.become(list.first(state.threads_of(q.pid)) ?? me)
@@ -223,62 +209,6 @@ fn across(mut m: Buf, pid: Int, iov: Int, n: Int, far_iov: Int, far_n: Int, flag
       if done == 0 then -14 else done
     }
   }
-
-// The next stretch both sides can do at once: no more than either has left,
-// and inside one page of each.
-fn step_of(a: Int, a_left: Int, b: Int, b_left: Int) -> Int =
-  int.min(int.min(a_left, b_left), 4096 - int.max(int.band(a, 4095), int.band(b, 4095)))
-
-fn past(all: List[(Int, Int)], by: Int) -> List[(Int, Int)] = match all {
-  [(a, len), ..rest] => if len <= by then past(rest, by - len) else [(a + by, len - by)] + rest,
-  [] => [],
-}
-
-fn carried(mut m: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
-  var (near, far) = (past(here, 0), past(there, 0))
-  var done = 0
-  while near != [] and far != [] {
-    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
-    let k = step_of(a, a_left, b, b_left)
-    if not user.fits(m, if writes then a else b, k) or not user.takes(m, if writes then b else a, k) then near = []
-    else {
-      let data = user.span(m, if writes then a else b, (if writes then a else b) + k)
-      let to = if writes then b else a
-      user.copy_in(m, to, data, 0, k)
-      maps.touched(to, to + k)
-      done = done + k
-      near = past(near, k)
-      far = past(far, k)
-    }
-  }
-  done
-}
-
-fn carried_between(mut m: Buf, mut other: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
-  var (near, far) = (past(here, 0), past(there, 0))
-  var done = 0
-  while near != [] and far != [] {
-    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
-    let k = step_of(a, a_left, b, b_left)
-    if (if writes then not user.fits(m, a, k) or not user.takes(other, b, k) else not user.fits(other, b, k) or not user.takes(m, a, k)) then near = []
-    else {
-      if writes then {
-        let data = user.span(m, a, a + k)
-        user.copy_in(other, b, data, 0, k)
-      } else {
-        let data = user.span(other, b, b + k)
-        user.copy_in(m, a, data, 0, k)
-        maps.touched(a, a + k)
-      }
-      done = done + k
-      near = past(near, k)
-      far = past(far, k)
-    }
-  }
-  done
-}
-
-
 
 fn told_parent(p: state.Proc, code: Int, value: Int) -> Unit = {
   let own = aside.row(aside.ends_with(), p.pid)
@@ -306,7 +236,7 @@ fn leave_space(mut m: Buf) -> Bool = {
   } else {
     maps.emptied(m, s)
     state.drop_space(s)
-    unstore(s)
+    elsewhere.unstore(s)
     true
   }
 }
@@ -736,7 +666,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
         if int.band(flags, 16777216) != 0 then {
           let _ = user.give_word(copy, child_at, id)
         }
-        store(space, bytes.freeze(copy))
+        elsewhere.store(space, bytes.freeze(copy))
         state.put_space(space, { ...s, users: 1, areas: if areas.locked(s.areas) == 0 then s.areas else areas.changed(s.areas, 0, abi.TASK_SIZE, (a) => { ...a, kind: int.band(a.kind, int.bnot(areas.LOCKED)) }) })
         state.share_code(p.space, space)
         maps.copied(space)
@@ -787,7 +717,7 @@ fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes,
     let p = state.us()
     state.put_space(p.space, { users: 1, size: state.space(p.space).size, brk: floor, floor: floor, stack: img.stack, top: user.page(img.top), high: user.page(img.top), peak: floor, gaps: [], clean: [], regions: [], areas: img.areas })
     state.put_code(p.space, jit.fresh(code, heat))
-    state.put_proc({ ...p, exe: shown, args: joined(ex.args) })
+    state.put_proc({ ...p, exe: shown, args: joined(ex.args), env: joined(ex.envs) })
     let t = state.me()
     state.put_thread({ ...state.no_thread(), tid: t.tid, pid: t.pid, mask: t.mask, pending: t.pending, state: state.running(), name: short_name(ex.path) })
     bytes.copy_from(regs, cpu.fresh(), 0, 0, cpu.size())
@@ -1204,9 +1134,9 @@ fn stands(t: state.Thread) -> Bool = {
 fn far_word(m: Span, q: state.Proc, at: Int) -> Option[Int] =
   if q.space == state.us().space then (if user.fits(m, at, 8) then some(user.long(m, at)) else none)
   else {
-    let far = stored(q.space)
+    let far = elsewhere.stored(q.space)
     let v = if user.fits(far, at, 8) then some(user.long(far, at)) else none
-    store(q.space, far)
+    elsewhere.store(q.space, far)
     v
   }
 
@@ -1214,9 +1144,9 @@ fn put_far_word(mut m: Buf, q: state.Proc, at: Int, v: Int) -> Int = {
   let me = state.tid()
   let there = if q.space == state.us().space then user.poke_long(m, at, v)
     else {
-      var far = bytes.thaw(stored(q.space))
+      var far = bytes.thaw(elsewhere.stored(q.space))
       let wrote = user.poke_long(far, at, v)
-      store(q.space, bytes.freeze(far))
+      elsewhere.store(q.space, bytes.freeze(far))
       wrote
     }
   if there then {
@@ -1342,7 +1272,11 @@ fn settled(mut regs: Buf, r: Int, nr: Int) -> Unit = {
     } else {
       cpu.set_x(regs, 0, r)
       if state.any_grips() then files.loosened(t.tid)
-      state.put_thread({ ...state.holding(t, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
+      // What a thread reads and writes is counted (/proc/PID/io).
+      let took = nr == 63 or nr == 65 or nr == 67 or nr == 69 or nr == 286
+      let sent = nr == 64 or nr == 66 or nr == 68 or nr == 70 or nr == 287
+      let q = if took then { ...t, reads: t.reads + 1, got: t.got + int.max(r, 0) } else if sent then { ...t, writes: t.writes + 1, gave: t.gave + int.max(r, 0) } else t
+      state.put_thread({ ...state.holding(q, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
     }
   }
 }
@@ -1381,7 +1315,7 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
       let code = if translating()! then state.new_code() else 0
       let heat = threshold()!
       let wrong = begun(m, regs, ex, vfs.located(f.cwd, ex.binary, 0), random.bytes(16), code, heat)
-      store(1, bytes.freeze(m))
+      elsewhere.store(1, bytes.freeze(m))
       if wrong != "" then err(wrong) else ok(bytes.freeze(regs))
     },
   }
@@ -1402,7 +1336,7 @@ fn restored(data: Bytes) -> Result[Unit, String] = match keep.restored(data) {
   err(e) => err(e),
   ok(memories) => {
     for (s, m) in memories {
-      store(s, m)
+      elsewhere.store(s, m)
     }
     ok(())
   },
@@ -1431,7 +1365,7 @@ effect fn kept(m: Bytes, regs: Span, to: String) -> Int = {
     1
   } else {
     let here = state.us().space
-    let others = state.all_spaces() |> list.filter((s) => s != here) |> list.map((s) => (s, map.get(MEMORY, s) ?? bytes.new()))
+    let others = state.all_spaces() |> list.filter((s) => s != here) |> list.map((s) => (s, map.get(elsewhere.MEMORY, s) ?? bytes.new()))
     match fs.write_bytes(to, keep.saved([(here, m)] + others)) {
       ok(_) => 0,
       err(e) => {
@@ -1453,7 +1387,7 @@ effect fn report() -> Unit = {
 effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   var held = state.us().space
   var m = bytes.new_buf()
-  m = bytes.thaw(stored(held))
+  m = bytes.thaw(elsewhere.stored(held))
   var regs = bytes.thaw(first_regs)
   var left = slice()
   var result: Option[Int] = none
@@ -1519,10 +1453,10 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if space != held then {
         if state.space(held).users > 0 then {
           maps.left(m, held)
-          store(held, bytes.freeze(m))
+          elsewhere.store(held, bytes.freeze(m))
         }
         m = bytes.new_buf()
-        m = bytes.thaw(stored(space))
+        m = bytes.thaw(elsewhere.stored(space))
         held = space
         maps.entered(m, held)
       }
@@ -1679,7 +1613,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   if v.users > 1 then {
                     state.put_space(held, { ...v, users: v.users - 1 })
                     maps.left(m, held)
-                    store(held, bytes.freeze(m))
+                    elsewhere.store(held, bytes.freeze(m))
                     held = state.new_id()
                     m = bytes.new_buf()
                     m = bytes.thaw(pages.fresh(0))

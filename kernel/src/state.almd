@@ -15,9 +15,9 @@ type Region = { at: Int, size: Int, object: Int, off: Int, writes: Bool, direct:
 
 type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region], areas: List[areas.Area] }
 
-type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, exe: String, args: Bytes, uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int, umask: Int, handlers: Map[Int, Action], pending: Int, low: Int, high: Int, files: Int, hard: Int, state: Int, code: Int, told: Bool, lender: Int, born: Int, spent: Int, served: Int }
+type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, exe: String, args: Bytes, env: Bytes, uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int, umask: Int, handlers: Map[Int, Action], pending: Int, low: Int, high: Int, files: Int, hard: Int, state: Int, code: Int, told: Bool, lender: Int, born: Int, spent: Int, served: Int }
 
-type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restore: Int, state: Int, deadline: Int, seen: Int, done: Int, futex: Int, bits: Int, clear: Int, alt: Int, alt_size: Int, inside: Int, name: String }
+type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restore: Int, state: Int, deadline: Int, seen: Int, done: Int, futex: Int, bits: Int, clear: Int, alt: Int, alt_size: Int, inside: Int, reads: Int, got: Int, writes: Int, gave: Int, name: String }
 
 // room is how much a pipe holds. packets is empty but for a pipe written to with
 // O_DIRECT: what each write left there is read alone, and a run of other bytes
@@ -86,9 +86,9 @@ fn pause(ns: Int) -> Int = {
   }
 }
 
-fn no_one() -> Proc = { pid: 0, ppid: 0, pgid: 0, sid: 0, space: 0, cwd: 1, exe: "", args: bytes.new(), uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, groups: [], caps: 0, umask: 18, handlers: map.new(), pending: 0, low: 0, high: 0, files: 1024, hard: 1048576, state: zombie(), code: 0, told: false, lender: 0, born: 0, spent: 0, served: 0 }
+fn no_one() -> Proc = { pid: 0, ppid: 0, pgid: 0, sid: 0, space: 0, cwd: 1, exe: "", args: bytes.new(), env: bytes.new(), uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, groups: [], caps: 0, umask: 18, handlers: map.new(), pending: 0, low: 0, high: 0, files: 1024, hard: 1048576, state: zombie(), code: 0, told: false, lender: 0, born: 0, spent: 0, served: 0 }
 
-fn no_thread() -> Thread = { tid: 0, pid: 0, regs: bytes.new(), mask: 0, pending: 0, restore: -1, state: zombie(), deadline: 0, seen: 0, done: 0, futex: 0, bits: 0, clear: 0, alt: 0, alt_size: 0, inside: 0, name: "" }
+fn no_thread() -> Thread = { tid: 0, pid: 0, regs: bytes.new(), mask: 0, pending: 0, restore: -1, state: zombie(), deadline: 0, seen: 0, done: 0, futex: 0, bits: 0, clear: 0, alt: 0, alt_size: 0, inside: 0, reads: 0, got: 0, writes: 0, gave: 0, name: "" }
 
 fn no_desc() -> Desc = { kind: -1, ino: 0, at: 0, flags: 0, holders: 0, dir: 0, name: "", id: 0, names: [], text: bytes.new() }
 

@@ -109,7 +109,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if names.too_long(name) then wrong = 36
+    else if names.too_long(name) then wrong = if procfs.is(cur) then 2 else 36
     else if name == "." then ahead = rest
     else if name == ".." then {
       cur = if cur == home() then cur else up(cur)
@@ -157,10 +157,9 @@ fn place(base: Int, path: String) -> Result[Place, Int] =
       err(e) => err(e),
       ok(ino) => ok({ dir: up(ino), name: "", ino: ino, slash: true }),
     }
-    else if names.too_long(name) then err(36)
     else match walk(from, list.take(words, list.len(words) - 1) |> list.filter((p) => p != "."), true, 0) {
       err(e) => err(e),
-      ok(dir) => if not is_dir(dir) then err(20) else if not may(node(dir), 1) then err(13) else ok({ dir: real(dir), name: name, ino: child(dir, name), slash: string.ends_with(path, "/") }),
+      ok(dir) => if not is_dir(dir) then err(20) else if not may(node(dir), 1) then err(13) else if names.too_long(name) and not procfs.is(real(dir)) then err(36) else ok({ dir: real(dir), name: name, ino: child(dir, name), slash: string.ends_with(path, "/") }),
     }
   }
 
@@ -182,7 +181,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if names.too_long(name) then wrong = 36
+    else if names.too_long(name) then wrong = if procfs.is(cur) then 2 else 36
     else if name == "." then ahead = rest
     else if name == ".." then {
       if inside and cur == base then wrong = if asks(8) then 18 else 0
@@ -297,7 +296,8 @@ fn held_back(dir: Int, ino: Int) -> Int = {
 }
 
 fn create(dir: Int, name: String, n: nodes.Node, now: Int) -> Result[Int, Int] =
-  if frozen(dir) then err(30)
+  if procfs.is(dir) then err(2)
+  else if frozen(dir) then err(30)
   else if not may(node(dir), 3) then err(13)
   else if nodes.get(dir).nlink <= 0 then err(2)
   else {
@@ -363,6 +363,10 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
   let dir = moving.kind == nodes.directory()
   if (mount_of(a.dir) |> option.map(((m, _)) => m.ino)) != (mount_of(b.dir) |> option.map(((m, _)) => m.ino)) or procfs.is(a.dir) != procfs.is(b.dir) then 18
   else if a.name == "" or b.name == "" then 16
+  // Nothing is moved in /proc: what is there keeps its place.
+  else if procfs.is(a.dir) and a.ino != 0 then (
+    if procfs.fixed(a.dir) then 30 else if b.ino == 0 then 2 else if int.band(flags, 1) != 0 then 17 else if a.ino == b.ino then 0 else if procfs.pid_of(a.dir) != 0 then 1 else 13
+  )
   else if frozen(a.dir) or frozen(b.dir) then 30
   else if a.ino == 0 then 2
   else if held_back(a.dir, a.ino) != 0 then held_back(a.dir, a.ino)

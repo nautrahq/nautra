@@ -620,10 +620,13 @@ fn seconds_of(ns: Int) -> Int = (ns - past_second(ns)) / 1000000000
 
 fn past_second(ns: Int) -> Int = (ns % 1000000000 + 1000000000) % 1000000000
 
+// The top of /proc is its first file.
+fn shown_ino(ino: Int) -> Int = if ino == procfs.top() then 1 else ino
+
 fn stat_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   var b = bytes.buf(128)
   bytes.put_int(b, 0, if procfs.is(ino) then 22 else 2049, I64Le)
-  bytes.put_int(b, 8, ino, I64Le)
+  bytes.put_int(b, 8, shown_ino(ino), I64Le)
   bytes.put_int(b, 16, n.kind + n.mode, U32Le)
   bytes.put_int(b, 20, n.nlink, U32Le)
   bytes.put_int(b, 24, n.uid, U32Le)
@@ -647,7 +650,7 @@ fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   bytes.put_int(b, 20, n.uid, U32Le)
   bytes.put_int(b, 24, n.gid, U32Le)
   bytes.put_int(b, 28, n.kind + n.mode, U16Le)
-  bytes.put_int(b, 32, ino, I64Le)
+  bytes.put_int(b, 32, shown_ino(ino), I64Le)
   bytes.put_int(b, 40, size_of(n), I64Le)
   bytes.put_int(b, 48, blocks(n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.ctime, n.ctime, n.mtime]) {

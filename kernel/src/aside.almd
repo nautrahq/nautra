@@ -36,6 +36,8 @@ fn small_pages() -> Int = 20
 fn locks_later() -> Int = 21
 // The signal a process ends with that was not made to end with SIGCHLD, 0 for none.
 fn ends_with() -> Int = 22
+// What of its memory a core of it is to hold (/proc/PID/coredump_filter).
+fn core_filter() -> Int = 23
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -81,7 +83,7 @@ fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn
 
 fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
   new_thread(thread, to)
-  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages()])
+  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages(), core_filter()])
   if not shares then passed(thread, to, [rseq()])
   // A thread's own slack is its child's usual one.
   let slack_now = row(slack(), to)
@@ -97,7 +99,7 @@ fn new_program(who: Int) -> Unit = {
 }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<23 {
+  for what in 1..<24 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

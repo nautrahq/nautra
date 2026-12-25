@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+// The memory of processes that do not run now, and what is read and written of
+// another's: by number (process_vm_readv) and through /proc/PID/mem.
+import self.maps
+import self.pages
+import self.state
+import self.user
+
+var MEMORY: Map[Int, Bytes] = map.new()
+
+fn stored(s: Int) -> Bytes = {
+  let m = map.get(MEMORY, s) ?? bytes.new()
+  MEMORY = map.remove(MEMORY, s)
+  m
+}
+
+fn store(s: Int, m: Bytes) -> Unit = {
+  MEMORY[s] = m
+}
+
+fn unstore(s: Int) -> Unit = {
+  MEMORY = map.remove(MEMORY, s)
+}
+
+// How much of its memory the process that runs has touched, and had at most, in
+// KiB, as it was when it last opened a file.
+var OURS: (Int, Int) = (0, 0)
+
+fn seen(m: Span) -> Unit = {
+  OURS = in_kib(m)
+}
+
+fn in_kib(m: Span) -> (Int, Int) = if bytes.len(m) < 4096 then (0, 0) else (pages.held(m) * 64, pages.most_held(m) * 64)
+
+fn touched(space: Int) -> (Int, Int) = if space == state.us().space then OURS else in_kib(map.get(MEMORY, space) ?? bytes.new())
+
+// The next stretch both sides can do at once: no more than either has left,
+// and inside one page of each.
+fn step_of(a: Int, a_left: Int, b: Int, b_left: Int) -> Int =
+  int.min(int.min(a_left, b_left), 4096 - int.max(int.band(a, 4095), int.band(b, 4095)))
+
+fn past(all: List[(Int, Int)], by: Int) -> List[(Int, Int)] = match all {
+  [(a, len), ..rest] => if len <= by then past(rest, by - len) else [(a + by, len - by)] + rest,
+  [] => [],
+}
+
+fn carried(mut m: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
+  var (near, far) = (past(here, 0), past(there, 0))
+  var done = 0
+  while near != [] and far != [] {
+    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
+    let k = step_of(a, a_left, b, b_left)
+    if not user.fits(m, if writes then a else b, k) or not user.takes(m, if writes then b else a, k) then near = []
+    else {
+      let data = user.span(m, if writes then a else b, (if writes then a else b) + k)
+      let to = if writes then b else a
+      user.copy_in(m, to, data, 0, k)
+      maps.touched(to, to + k)
+      done = done + k
+      near = past(near, k)
+      far = past(far, k)
+    }
+  }
+  done
+}
+
+fn carried_between(mut m: Buf, mut other: Buf, here: List[(Int, Int)], there: List[(Int, Int)], writes: Bool) -> Int = {
+  var (near, far) = (past(here, 0), past(there, 0))
+  var done = 0
+  while near != [] and far != [] {
+    let ((a, a_left), (b, b_left)) = (list.first(near) ?? (0, 0), list.first(far) ?? (0, 0))
+    let k = step_of(a, a_left, b, b_left)
+    if (if writes then not user.fits(m, a, k) or not user.takes(other, b, k) else not user.fits(other, b, k) or not user.takes(m, a, k)) then near = []
+    else {
+      if writes then {
+        let data = user.span(m, a, a + k)
+        user.copy_in(other, b, data, 0, k)
+      } else {
+        let data = user.span(other, b, b + k)
+        user.copy_in(m, a, data, 0, k)
+        maps.touched(a, a + k)
+      }
+      done = done + k
+      near = past(near, k)
+      far = past(far, k)
+    }
+  }
+  done
+}
+
+// Reads n bytes of a process's memory at at into ours at buf, or writes them there:
+// up to the first that is not there, and none of a process that is no more.
+fn moved(mut m: Buf, pid: Int, at: Int, buf: Int, n: Int, writes: Bool) -> Int = {
+  let q = state.proc(pid)
+  if q.pid == 0 or q.space == 0 or n == 0 then 0
+  else if (if writes then not user.fits(m, buf, 1) else not user.takes(m, buf, 1)) then -14
+  else {
+    let done = if q.space == state.us().space then carried(m, [(buf, n)], [(at, n)], writes) else {
+      var other = bytes.thaw(stored(q.space))
+      let k = carried_between(m, other, [(buf, n)], [(at, n)], writes)
+      store(q.space, bytes.freeze(other))
+      if writes and k > 0 then {
+        let me = state.tid()
+        state.become(list.first(state.threads_of(q.pid)) ?? me)
+        maps.touched(at, at + k)
+        state.become(me)
+      }
+      k
+    }
+    if done == 0 then -5 else done
+  }
+}

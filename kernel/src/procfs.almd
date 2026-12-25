@@ -1,6 +1,7 @@
 import self.abi
 import self.areas
 import self.aside
+import self.elsewhere
 import self.names
 import self.nodes
 import self.procnet
@@ -21,7 +22,40 @@ fn is(ino: Int) -> Bool = ino >= floor()
 
 fn at(pid: Int, entry: Int) -> Int = floor() + pid * 1048576 + entry
 
-fn pid_of(ino: Int) -> Int = (ino - floor()) / 1048576
+fn pid_of(ino: Int) -> Int = (ino - floor()) / 1048576 % THREAD
+
+// What is added to the number of a thread where it is one of a process's (/proc/PID/task/TID).
+let THREAD: Int = 8388608
+
+fn as_thread(ino: Int) -> Bool = (ino - floor()) / 1048576 >= THREAD
+
+// The entry e of the same process or thread as ino's.
+fn beside(ino: Int, e: Int) -> Int = ino - entry_of(ino) + e
+
+// Whether the process ino is of is no more.
+fn gone(ino: Int) -> Bool = pid_of(ino) != 0 and whose(pid_of(ino)).pid == 0
+
+fn is_memory(ino: Int) -> Bool = is(ino) and pid_of(ino) != 0 and entry_of(ino) == 27
+
+// What still says something of a process that is no more.
+fn outlives(ino: Int) -> Bool = list.contains([21, 28, 29, 30], entry_of(ino))
+
+// Why a file or a directory here cannot be changed whoever asks, or 0: /proc/sys is
+// mounted to be read, and a process's own directory and its namespaces are immutable.
+fn unchangeable(ino: Int) -> Int =
+  if pid_of(ino) == 0 then (if fixed(ino) then 30 else 0)
+  else if entry_of(ino) == 1 or space_of(ino) != none then 1
+  else 0
+
+// Where a file is, from /proc.
+fn path(ino: Int) -> String =
+  if ino == top() then "/proc"
+  else {
+    let e = entry_of(ino)
+    let name = if e == 1 then int.to_string(pid_of(ino)) else if is_fd(e) then int.to_string(e - first_fd()) else if e >= first_info() then int.to_string(e - first_info())
+      else (list.find(table(pid_of(ino)), (x) => x.id == e) |> option.map((x) => x.name)) ?? ""
+    path(parent(ino)) + "/" + name
+  }
 
 fn entry_of(ino: Int) -> Int = (ino - floor()) % 1048576
 
@@ -90,6 +124,7 @@ fn common() -> List[Entry] = [
   { id: 65, up: 1, name: "cmdline", kind: 32768 },
   { id: 66, up: 1, name: "devices", kind: 32768 },
   { id: 67, up: 15, name: "file-nr", kind: 32768 },
+  { id: 68, up: 1, name: "fs", kind: 16384 },
 ] + (SETTINGS |> list.enumerate |> list.map(((k, (up, name, _))) => { id: first_setting() + k, up: up, name: name, kind: 32768 }))
 
 fn first_setting() -> Int = 1000
@@ -194,6 +229,13 @@ fn own() -> List[Entry] = [
   { id: 23, up: 1, name: "timerslack_ns", kind: 32768 },
   { id: 24, up: 1, name: "ns", kind: 16384 },
   { id: 25, up: 1, name: "net", kind: 16384 },
+  { id: 26, up: 1, name: "io", kind: 32768 },
+  { id: 27, up: 1, name: "mem", kind: 32768 },
+  { id: 28, up: 1, name: "uid_map", kind: 32768 },
+  { id: 29, up: 1, name: "gid_map", kind: 32768 },
+  { id: 30, up: 1, name: "setgroups", kind: 32768 },
+  { id: 31, up: 1, name: "oom_score", kind: 32768 },
+  { id: 32, up: 1, name: "coredump_filter", kind: 32768 },
 ] + (procnet.FILES |> list.enumerate |> list.map(((k, name)) => { id: first_table() + k, up: 25, name: name, kind: 32768 }))
   + (SPACES |> list.enumerate |> list.map(((k, (name, _, _))) => { id: first_space() + k, up: 24, name: name, kind: 40960 }))
 
@@ -245,11 +287,11 @@ fn kind_of(ino: Int) -> Int = {
 fn parent(ino: Int) -> Int = {
   let e = entry_of(ino)
   let p = pid_of(ino)
-  if e == 1 then (if p == 0 then nodes.root() else if alive(p) then top() else at(state.thread(p).pid, 12))
-  else if is_fd(e) then at(p, 11)
-  else if e >= first_info() then at(p, 22)
+  if e == 1 then (if p == 0 then nodes.root() else if as_thread(ino) then at(whose(p).pid, 12) else top())
+  else if is_fd(e) then beside(ino, 11)
+  else if e >= first_info() then beside(ino, 22)
   else match list.find(table(p), (x) => x.id == e) {
-    some(x) => at(p, x.up),
+    some(x) => beside(ino, x.up),
     none => top(),
   }
 }
@@ -259,21 +301,25 @@ fn fixed(ino: Int) -> Bool = pid_of(ino) == 0 and entry_of(ino) != 1 and (entry_
 
 fn alive(pid: Int) -> Bool = state.proc(pid).pid != 0
 
-fn number(name: String) -> Int = if string.len(name) > 0 and string.len(name) < 8 then int.parse(name) ?? -1 else -1
+fn number(name: String) -> Int = if string.len(name) > 0 and string.len(name) < 8 then {
+  let n = int.parse(name) ?? -1
+  if int.to_string(n) == name then n else -1
+} else -1
 
 fn child(dir: Int, name: String) -> Int = {
   let p = pid_of(dir)
   let e = entry_of(dir)
   if p == 0 and e == 1 and number(name) > 0 then {
     let n = number(name)
-    let group = if alive(n) then n else state.thread(n).pid
-    if group > 0 then at(group, 1) else 0
+    if alive(n) or state.thread(n).tid != 0 then at(n, 1) else 0
   }
-  else if p != 0 and e == 11 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then at(whose(p).pid, first_fd() + number(name)) else 0)
-  else if p != 0 and e == 22 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then at(whose(p).pid, first_info() + number(name)) else 0)
-  else if p != 0 and e == 12 then (if number(name) > 0 and state.thread(number(name)).pid == whose(p).pid then at(number(name), 1) else 0)
+  else if p != 0 and e == 11 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then beside(dir, first_fd() + number(name)) else 0)
+  else if p != 0 and e == 22 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then beside(dir, first_info() + number(name)) else 0)
+  else if p != 0 and e == 12 then (if number(name) > 0 and state.thread(number(name)).pid == whose(p).pid then at(number(name) + THREAD, 1) else 0)
+  // A thread has no threads.
+  else if as_thread(dir) and name == "task" then 0
   else match list.find(table(p), (x) => x.up == e and x.name == name) {
-    some(x) => at(p, x.id),
+    some(x) => beside(dir, x.id),
     none => 0,
   }
 }
@@ -281,25 +327,37 @@ fn child(dir: Int, name: String) -> Int = {
 fn names(dir: Int) -> List[String] = {
   let p = pid_of(dir)
   let e = entry_of(dir)
-  let fixed = table(p) |> list.filter((x) => x.up == e) |> list.map((x) => x.name)
+  let fixed = table(p) |> list.filter((x) => x.up == e and not (e == 1 and x.name == "task" and as_thread(dir))) |> list.map((x) => x.name)
   if p == 0 and e == 1 then fixed + (state.all_procs() |> list.sort |> list.map(int.to_string))
   else if p != 0 and (e == 11 or e == 22) then state.fds_of(whose(p).pid) |> list.map(int.to_string)
   else if p != 0 and e == 12 then state.threads_of(whose(p).pid) |> list.map(int.to_string)
   else fixed
 }
 
+// Who may read and write a file: most of what is under /proc/sys says that root may
+// write to it, though it is mounted to be read.
+fn mode_of(pid: Int, e: Int) -> Int =
+  if pid != 0 then (if e == 27 then 384 else if e == 26 then 256 else if list.contains([7, 17, 28, 29, 30, 32], e) then 420 else 292)
+  else if e >= first_setting() then (if list.contains(["version", "tcp_available_congestion_control"], list.get(SETTINGS, e - first_setting()) |> option.map(((_, name, _)) => name) |> option.unwrap_or("")) then 292 else 420)
+  else if (e >= 30 and e <= 44) and not list.contains([31, 32, 35, 36], e) then 420
+  else 292
+
 fn node(ino: Int) -> nodes.Node = {
   let kind = kind_of(ino)
   let p = whose(pid_of(ino))
-  { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then 365 else 292), nlink: if kind == nodes.directory() then 2 else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
+  let e = entry_of(ino)
+  let threads = if pid_of(ino) != 0 and e == 12 then list.len(state.threads_of(p.pid)) else 0
+  { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then 365 else mode_of(pid_of(ino), e)), nlink: if kind == nodes.directory() then 2 + threads else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
 }
 
 fn named(d: state.Desc) -> String = {
   if d.kind == state.file_kind() or d.kind == state.dir_kind() then {
     if d.kind == state.dir_kind() and not is(d.ino) then nodes.path_of(d.ino)
+    else if is(d.ino) then path(d.ino)
     else if nodes.get(d.ino).nlink <= 0 then "${d.name} (deleted)"
     else d.name
   }
+  else if d.kind == state.text_kind() and space_of(d.ino) == none then path(d.ino)
   else if d.kind == state.pipe_kind() then "pipe:[${1000000 + d.id}]"
   else if d.kind == state.socket_kind() then "socket:[${procnet.inode(d.id)}]"
   else d.name
@@ -356,10 +414,10 @@ fn maps_total(s: state.Space) -> Int = {
   s.top - s.stack - list.fold(s.gaps, 0, (acc, (lo, hi)) => acc + hi - lo) - reserved
 }
 
-fn resident(p: state.Proc) -> Int = {
-  let s = state.space(p.space)
-  if s.size == 0 then 0 else (s.brk - s.floor + maps_total(s)) / 1024
-}
+// How much of its memory a process has touched, and all it may use, in KiB.
+fn resident(p: state.Proc) -> Int = if p.space == 0 then 0 else int.min(elsewhere.touched(p.space).0, mapped(p))
+
+fn mapped(p: state.Proc) -> Int = state.space(p.space).areas |> list.fold(0, (acc, a) => acc + a.hi - a.lo) |> ((n) => n / 1024)
 
 fn line(k: String, v: String) -> String = "${k}:\t${v}\n"
 
@@ -380,9 +438,9 @@ fn status(t: Int) -> String = {
   }
   line("Name", short(t)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${t}") + line("PPid", "${p.ppid}") + line("TracerPid", "${trace.of(t).by}")
     + line("Uid", "${p.uid}\t${p.euid}\t${p.suid}\t${owner}") + line("Gid", "${p.gid}\t${p.egid}\t${p.sgid}\t${group}") + line("FDSize", "256") + line("Groups", (p.groups |> list.map(int.to_string) |> list.join(" ")) + " ")
-    + line("VmPeak", "${rss + 4096} kB") + line("VmSize", "${rss + 4096} kB") + line("VmLck", "${areas.locked(state.space(p.space).areas) / 1024} kB") + line("VmPin", "0 kB") + line("VmHWM", "${rss} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB")
+    + (if p.space == 0 or letter(t) == "Z" then "" else line("VmPeak", "${mapped(p)} kB") + line("VmSize", "${mapped(p)} kB") + line("VmLck", "${areas.locked(state.space(p.space).areas) / 1024} kB") + line("VmPin", "0 kB") + line("VmHWM", "${int.max(rss, elsewhere.touched(p.space).1)} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB"))
     + line("Threads", "${int.max(list.len(state.threads_of(p.pid)), 1)}") + line("SigQ", "0/31000") + line("SigPnd", hex(state.thread(t).pending, 16)) + line("ShdPnd", hex(p.pending, 16)) + line("SigBlk", hex(state.thread(p.pid).mask, 16)) + line("SigIgn", hex(ignored, 16)) + line("SigCgt", hex(caught, 16))
-    + line("CapInh", hex(more.inheritable, 16)) + line("CapPrm", hex(rights.permitted(p), 16)) + line("CapEff", hex(rights.effective(p), 16)) + line("CapBnd", hex(rights.bounding(p.pid), 16)) + line("CapAmb", hex(more.ambient, 16)) + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), p.pid)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
+    + line("CapInh", hex(more.inheritable, 16)) + line("CapPrm", hex(rights.permitted(p), 16)) + line("CapEff", hex(rights.effective(p), 16)) + line("CapBnd", hex(rights.bounding(p.pid), 16)) + line("CapAmb", hex(more.ambient, 16)) + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), t)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
 }
 
 fn stat_line(t: Int) -> String = {
@@ -390,8 +448,8 @@ fn stat_line(t: Int) -> String = {
   let s = state.space(p.space)
   let kin = aside.row(aside.children_spent(), p.pid)
   let ticks = [p.spent, p.served, list.first(kin) ?? 0, list.get(kin, 1) ?? 0] |> list.map((ns) => int.to_string(ns / 10000000)) |> list.join(" ")
-  let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 4194304 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
-  front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
+  let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 ${if letter(t) == "Z" then 4194308 else 4194304} 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
+  front + " ${mapped(p) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
 // What a maps file shows, or none for any other.
@@ -449,7 +507,7 @@ effect fn common_text(e: Int) -> String = {
   match e {
     2 => "MemTotal:       ${total} kB\nMemFree:        ${free} kB\nMemAvailable:   ${free} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:         ${used} kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:                 0 kB\nShmem:                 0 kB\nCommitLimit:    ${total} kB\nCommitted_AS:   ${used} kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n",
     3 => "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: fp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: 0xd0c\nCPU revision\t: 1\n\n",
-    4 => "cpu  ${up / 10000000} 0 0 0 0 0 0 0 0 0\ncpu0 ${up / 10000000} 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ${state.apart() / 1000000000}\nprocesses ${list.len(state.all_procs())}\nprocs_running 1\nprocs_blocked 0\n",
+    4 => "cpu  ${up / 10000000} 0 0 0 0 0 0 0 0 0\ncpu0 ${up / 10000000} 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ${state.apart() / 1000000000}\nprocesses ${list.len(state.all_procs())}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n",
     5 => "${tenths(up)} 0.00\n",
     6 => "0.00 0.00 0.00 1/${list.len(state.all_threads())} ${state.pid()}\n",
     7 => "Linux version 6.12.0-nautra (nautra) #1 SMP\n",
@@ -502,6 +560,7 @@ effect fn text(ino: Int) -> Bytes = {
   else if e >= first_table() and e < first_table() + list.len(procnet.FILES) then names.raw(procnet.text(list.get(procnet.FILES, e - first_table()) ?? ""))
   else if e >= first_info() then names.raw(info(p.pid, e - first_info()))
   else if e == 5 then p.args
+  else if e == 6 then p.env
   else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))
   else names.raw(match e {
     2 => status(t),
@@ -512,10 +571,20 @@ effect fn text(ino: Int) -> Bytes = {
     13 => "1 0 8:1 / / rw,relatime - overlay overlay rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n3 1 0:3 / /dev rw,nosuid - tmpfs tmpfs rw\n",
     14 => "overlay / overlay rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\n",
     15 => limits(p),
-    16 => "${resident(p) / 4 + 1024} ${resident(p) / 4} 512 1 0 ${resident(p) / 4} 0\n",
+    16 => "${mapped(p) / 4} ${resident(p) / 4} 512 1 0 ${resident(p) / 4} 0\n",
     17 => "${aside.first(aside.killed_sooner(), p.pid)}\n",
     18 => "0::/\n",
     19 => "4294967295\n",
+    26 => {
+      let all = if as_thread(ino) then [state.thread(t)] else state.threads_of(p.pid) |> list.map(state.thread)
+      let sum = (f: (state.Thread) -> Int) => list.fold(all, 0, (acc, q) => acc + f(q))
+      "rchar: ${sum((q) => q.got)}\nwchar: ${sum((q) => q.gave)}\nsyscr: ${sum((q) => q.reads)}\nsyscw: ${sum((q) => q.writes)}\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n"
+    },
+    28 => "         0          0 4294967295\n",
+    29 => "         0          0 4294967295\n",
+    30 => "allow\n",
+    31 => "${int.max(666 + aside.first(aside.killed_sooner(), p.pid) * 2 / 3, 0)}\n",
+    32 => if p.space == 0 then "" else "${hex(list.first(aside.row(aside.core_filter(), p.pid)) ?? 51, 8)}\n",
     23 => "${list.first(aside.row(aside.slack(), t)) ?? 50000}\n",
     _ => "",
   })
@@ -526,8 +595,28 @@ effect fn text(ino: Int) -> Bytes = {
 // later than it started with takes CAP_SYS_RESOURCE, which a container has not.
 fn written(ino: Int, said: Bytes) -> Int = {
   let who = whose(pid_of(ino)).pid
-  if who == 0 or entry_of(ino) != 17 then bytes.len(said)
-  else match int.parse(string.trim(bytes.to_string_lossy(said))) {
+  let text = string.trim(string.replace(bytes.to_string_lossy(said), "\u{0}", ""))
+  if who == 0 then (if pid_of(ino) != 0 then -3 else bytes.len(said))
+  // The name of a thread, for one of its own process to set.
+  else if entry_of(ino) == 7 then {
+    let t = state.thread(if state.thread(pid_of(ino)).tid != 0 then pid_of(ino) else who)
+    if who != state.pid() then -22
+    else {
+      let end = list.find(list.range(0, int.min(bytes.len(said), 15)), (k) => bytes.get(said, k) == some(0)) ?? int.min(bytes.len(said), 15)
+      state.put_thread({ ...t, name: names.text(bytes.slice(said, 0, end)) })
+      bytes.len(said)
+    }
+  }
+  else if entry_of(ino) == 32 then match (if string.starts_with(text, "0x") then int.parse_radix(text, 16) else int.parse(text)) {
+    ok(v) => {
+      aside.put(aside.core_filter(), who, [int.band(v, 511)])
+      bytes.len(said)
+    },
+    err(_) => -22,
+  }
+  else if entry_of(ino) == 28 or entry_of(ino) == 29 or entry_of(ino) == 30 then -1
+  else if entry_of(ino) != 17 then bytes.len(said)
+  else match int.parse(text) {
     ok(v) => if v < -1000 or v > 1000 then -22 else if v < 0 then -13 else {
       aside.put(aside.killed_sooner(), who, if v == 0 then [] else [v])
       bytes.len(said)
