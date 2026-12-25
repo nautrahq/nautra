@@ -2,12 +2,15 @@
 // POSIX message queues: named, each message with a priority, and read through a
 // descriptor that can be waited on like any other.
 import self.rights
+import self.socks
 import self.state
 import self.user
 
 type Message = { priority: Int, data: Bytes }
 
-type Notify = { pid: Int, how: Int, sig: Int, value: Int }
+// Who is to be told of a message: by a signal, or (how 2) by the bytes that
+// stand for it, sent to a netlink socket of the process's own.
+type Notify = { pid: Int, how: Int, sig: Int, value: Int, cookie: Bytes }
 
 type Queue = { name: String, mode: Int, uid: Int, gid: Int, most: Int, size: Int, all: List[Message], linked: Bool, open: Int, tell: Notify }
 
@@ -19,7 +22,11 @@ fn start() -> Unit = {
 
 fn any() -> Bool = map.len(QUEUES) > 0
 
-fn no_one() -> Notify = { pid: 0, how: 0, sig: 0, value: 0 }
+fn no_one() -> Notify = { pid: 0, how: 0, sig: 0, value: 0, cookie: bytes.new() }
+
+// Tells who waits by a socket: 1 that a message came, 2 that it is forgotten.
+fn told(t: Notify, why: Int) -> Unit =
+  if t.pid != 0 and t.how == 2 and socks.get(t.sig).family == 16 then socks.arrived(t.sig, { from: socks.netlink_name(), data: bytes.slice(t.cookie, 0, 31) + bytes.from_list([why]), fds: [], cred: 0 })
 
 fn by_name(name: String) -> Int = map.keys(QUEUES) |> list.find((id) => match map.get(QUEUES, id) {
   some(q) => q.linked and q.name == name,
@@ -120,6 +127,7 @@ fn sent(m: Span, v: state.Desc, at: Int, n: Int, priority: Int, timeout: Int) ->
         let tells = first and q.tell.pid != 0
         QUEUES[v.id] = { ...q, all: before + [{ priority: priority, data: user.span(m, at, at + n) }] + list.drop(q.all, list.len(before)), tell: if tells then no_one() else q.tell }
         if tells and q.tell.how == 0 then state.raise_at(q.tell.pid, q.tell.sig, { code: -3, pid: state.pid(), uid: state.us().uid, value: q.tell.value })
+        if tells then told(q.tell, 1)
         state.came(state.object(v))
         0
       },
@@ -148,16 +156,24 @@ fn notify(m: Span, v: state.Desc, at: Int) -> Int =
   else {
     let how = if at == 0 then 1 else user.int32(m, at + 12)
     let sig = if at == 0 then 0 else user.int32(m, at + 8)
-    if at != 0 and (not list.contains([0, 1], how) or (how == 0 and (sig < 0 or sig > 64))) then -22
+    let by = state.file(sig)
+    let cookie = if how == 2 then user.take(m, user.long(m, at), 32) else some(bytes.new())
+    if at != 0 and (not list.contains([0, 1, 2], how) or (how == 0 and (sig < 0 or sig > 64))) then -22
+    else if cookie == none then -14
+    else if how == 2 and by.kind != state.socket_kind() then (if by.kind < 0 then -9 else -88)
+    else if how == 2 and socks.get(by.id).family != 16 then -22
     else match of(v) {
       none => -9,
       some(q) => if at == 0 then {
-        if q.tell.pid == state.pid() then QUEUES[v.id] = { ...q, tell: no_one() }
+        if q.tell.pid == state.pid() then {
+          QUEUES[v.id] = { ...q, tell: no_one() }
+          told(q.tell, 2)
+        }
         0
       }
       else if q.tell.pid != 0 then -16
       else {
-        QUEUES[v.id] = { ...q, tell: { pid: state.pid(), how: how, sig: sig, value: user.long(m, at) } }
+        QUEUES[v.id] = { ...q, tell: { pid: state.pid(), how: how, sig: if how == 2 then by.id else sig, value: user.long(m, at), cookie: cookie ?? bytes.new() } }
         0
       },
     }
@@ -166,6 +182,7 @@ fn notify(m: Span, v: state.Desc, at: Int) -> Int =
 fn left_by(p: Int, id: Int) -> Unit = match map.get(QUEUES, id) {
   some(q) if q.tell.pid == p => {
     QUEUES[id] = { ...q, tell: no_one() }
+    told(q.tell, 2)
   },
   _ => (),
 }

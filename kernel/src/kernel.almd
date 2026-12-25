@@ -685,6 +685,8 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
     _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
       else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
+      else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
+      else if v.kind == state.process_kind() and int.band(request, 3221291007) == 3221290763 then process_told(m, v, int.band(int.bshr(request, 16), 16383), at)
       else if request == 21531 and v.kind == state.socket_kind() then (if user.give_word(m, at, socks.queued(v.id)) then 0 else -14)
       else if request == 21531 and v.kind == state.file_kind() then (if user.give_word(m, at, int.max(nodes.get(v.ino).size - v.at, 0)) then 0 else -14)
       else -25,
@@ -952,6 +954,9 @@ fn epoll_wait(mut m: Buf, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -> 
 
 fn address_at(m: Span, at: Int, len: Int) -> Option[Bytes] = if len < 0 or len > 128 then none else if len == 0 then some(bytes.new()) else user.take(m, at, len)
 
+// Why there is no address at such a place.
+fn wrong_address(len: Int) -> Int = if len < 0 or len > 128 then -22 else -14
+
 fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
   if bytes.try_get_int(a, 0, U16Le) != some(1) or bytes.len(a) <= 2 or bits.byte(a, 2) == 0 then ok("")
   else match from(-100) {
@@ -964,16 +969,16 @@ fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
 
 effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else match address_at(m, at, len) {
-    none => -22,
-    some(a) => if bytes.len(a) < 2 then -22
-      else if bytes.try_get_int(a, 0, U16Le) == some(1) and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
+    none => wrong_address(len),
+    some(a) => if bytes.len(a) < 2 or (socks.get(v.id).family == 1 and bytes.try_get_int(a, 0, U16Le) != some(1)) then -22
+      else if socks.get(v.id).family == 1 and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
         err(e) => state.errno(e),
         ok(dir) => match vfs.place(dir, vfs.text(a, 2, bytes.len(a) - 2)) {
           err(e) => state.errno(e),
           ok(p) => if p.ino != 0 then -98
+            else if socks.get(v.id).key != "" then -22
             else match vfs.create(p.dir, p.name, nodes.blank(nodes.socket(), int.band(511, int.bnot(state.us().umask))), state.now()) {
               err(e) => state.errno(e),
               ok(ino) => socks.bind(v.id, a, "u:${ino}"),
@@ -986,10 +991,9 @@ effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
 
 fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else match address_at(m, at, len) {
-    none => -22,
+    none => wrong_address(len),
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
       ok(key) => {
@@ -1002,8 +1006,7 @@ fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
 
 fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else {
     let fd_room = state.free_fd(0)
     let r = if fd_room < 0 then fd_room else socks.accept(v.id)
@@ -1021,8 +1024,9 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
 
 fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
   if not user.fits(m, len_at, 4) then -14
+  else if user.int32(m, len_at) < 0 then -22
   else {
-    let n = int.min(int.max(user.int32(m, len_at), 0), bytes.len(a))
+    let n = int.min(user.int32(m, len_at), bytes.len(a))
     if not user.give(m, at, bytes.slice(a, 0, n)) then -14
     else {
       user.set_u32(m, len_at, bytes.len(a))
@@ -1032,25 +1036,24 @@ fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
 
 fn socket_of(fd: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9 else if v.kind != state.socket_kind() then -88 else v.id
+  if v.kind < 0 or v.kind == state.path_kind() then -9 else if v.kind != state.socket_kind() then -88 else v.id
 }
 
 fn new_socket(family: Int, kind: Int, proto: Int) -> Int = {
   let base = int.band(kind, 15)
   if int.band(kind, int.bnot(526351)) != 0 then -22
-  else if not list.contains([1, 2, 10, 16], family) then -97
-  else if not list.contains([1, 2, 5], base) and not (family == 16 and base == 3) then -94
-  else if family != 1 and family != 16 and base == 5 then -94
-  else files.added({ ...state.no_desc(), kind: state.socket_kind(), id: socks.made(family, if family == 16 then 2 else base, proto), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }, int.band(kind, state.cloexec()) != 0)
+  else if socks.unmakeable(family, base, proto) != 0 then socks.unmakeable(family, base, proto)
+  else files.added({ ...state.no_desc(), kind: state.socket_kind(), id: socks.made(family, if family == 16 or base == 3 then 2 else base, proto), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }, int.band(kind, state.cloexec()) != 0)
 }
 
-fn socket_pair(mut m: Buf, family: Int, kind: Int, at: Int) -> Int = {
+fn socket_pair(mut m: Buf, family: Int, kind: Int, proto: Int, at: Int) -> Int = {
   let base = int.band(kind, 15)
   if int.band(kind, int.bnot(526351)) != 0 then -22
-  else if family != 1 then -95
   else if not user.fits(m, at, 8) then -14
+  else if socks.unmakeable(family, base, proto) != 0 then socks.unmakeable(family, base, proto)
+  else if family != 1 then -95
   else {
-    let (a, b) = socks.paired(1, base)
+    let (a, b) = socks.paired(1, if base == 3 then 2 else base)
     let v = { ...state.no_desc(), kind: state.socket_kind(), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }
     let closing = int.band(kind, state.cloexec()) != 0
     let one = files.added({ ...v, id: a }, closing)
@@ -1064,12 +1067,54 @@ fn socket_pair(mut m: Buf, family: Int, kind: Int, at: Int) -> Int = {
   }
 }
 
+fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int = {
+  let wrong = socks.optionless(id, level, name, true)
+  // Names are given as they are; the rest are numbers, which IP takes as one
+  // byte as well.
+  let least = if (level == 6 and (name == 13 or name == 31)) or (level == 1 and name == 25) then 0 else if level == 1 or level == 6 then 4 else 1
+  let joins = name == 35 or name == 42
+  if len < least then -22
+  else if wrong != 0 then wrong
+  else if not user.fits(m, at, int.min(len, 4)) then -14
+  else if level == 0 and (joins or name == 36 or name == 45) then {
+    let wide = name >= 42
+    if len < (if wide then 136 else 8) then -22
+    else if not user.fits(m, at, if wide then 136 else 8) then -14
+    else if wide then (if user.at_u16(m, at + 8) != 2 then -99 else socks.membership(id, big_word(m, at + 12), user.word(m, at), joins))
+    else socks.membership(id, big_word(m, at), if len >= 12 then user.word(m, at + 8) else 0, joins)
+  }
+  else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
+}
+
+// Four bytes as the network has them, the highest first.
+fn big_word(m: Span, at: Int) -> Int = list.range(0, 4) |> list.fold(0, (v, k) => v * 256 + user.at_u8(m, at + k))
+
+// The one interface there is, lo, as the ioctls of a socket tell of it.
+fn interface_asked(mut m: Buf, request: Int, at: Int) -> Int =
+  if not user.fits(m, at, 40) then -14
+  else if request == 35088 then (if user.word(m, at + 16) != 1 then -19 else if user.give(m, at, bytes.from_string("lo") + bytes.zeros(14)) then 0 else -14)
+  else if user.cstring(m, at) != some("lo") then -19
+  else {
+    let told = match request {
+      35123 => user.words([1]) + bytes.zeros(12),
+      35091 => bytes.from_list([73, 0]),
+      35093 => bytes.slice(socks.inet(2130706433, 0), 0, 16),
+      35099 => bytes.slice(socks.inet(4278190080, 0), 0, 16),
+      _ => user.words([65536]),
+    }
+    if user.give(m, at + 16, told) then 0 else -14
+  }
+
 fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
   let v = state.file(fd)
   let id = socket_of(fd)
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
   var done = state.me().done
-  var answer = -1000000
+  let whole = id > 0 and socks.get(id).kind == 2 and socks.get(id).family != 16
+  var answer = if whole and int.band(flags, 1) != 0 then -95
+    else if whole and count > socks.longest(socks.get(id)) then -90
+    else if socks.corks() or int.band(flags, 32768) != 0 then together(id, src, at, count, dest, key, flags, waits)
+    else -1000000
   while id > 0 and answer == -1000000 {
     let n = socks.send(id, src, at + done, count - done, dest, key, if done == 0 then fds else [])
     if n == -11 then answer = if waits then blocked() else if done > 0 then done else -11
@@ -1086,8 +1131,35 @@ fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds:
   if id < 0 then id else answer
 }
 
-fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
+// A message that more is to come after (MSG_MORE), or that comes after such a
+// one: its answer, or -1000000 where it is to be sent as any other.
+fn together(id: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, flags: Int, waits: Bool) -> Int = {
+  let s = socks.get(id)
+  let sends = id > 0 and (s.family == 2 or s.family == 10) and (s.kind == 2 or (s.stage == socks.connected() and not s.shut))
+  let open = sends and state.me().done == 0
+  if open and int.band(flags, 32768) != 0 and (s.kind == 1 or bytes.len(dest) > 0 or bytes.len(s.peer) > 0) then socks.corked(id, bytes.slice(src, at, at + count), dest, key)
+  else if not open or not socks.is_corked(id) then -1000000
+  else if s.kind == 2 then {
+    let added = socks.corked(id, bytes.slice(src, at, at + count), dest, key)
+    if added >= 0 then {
+      let _ = socks.let_out(id)
+    }
+    added
+  }
+  else if socks.let_out(id) then -1000000
+  else if waits then blocked()
+  else -11
+}
+
+// A message's header is not one: its name's length, or how many pieces it has.
+fn wrong_header(m: Span, at: Int) -> Int =
   if not user.fits(m, at, 56) then -14
+  else if user.long(m, at) != 0 and user.int32(m, at + 8) < 0 then -22
+  else if user.long(m, at + 24) < 0 or user.long(m, at + 24) > 1024 then -90
+  else 0
+
+fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
+  if wrong_header(m, at) != 0 then wrong_header(m, at)
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
     some(all) => {
@@ -1116,11 +1188,23 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
     },
   }
 
+// What a socket answers that is asked for what never comes to one here: bytes
+// sent ahead of the others (MSG_OOB), or errors kept in a line (MSG_ERRQUEUE).
+fn not_queued(fd: Int, flags: Int) -> Int = {
+  let s = socks.get(socket_of(fd))
+  if s.family != 1 and s.family != 16 and int.band(flags, 8192) != 0 then -11
+  else if int.band(flags, 1) == 0 then 0
+  else if s.kind == 1 then -22
+  else if s.family == 1 then -95
+  else 0
+}
+
 effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int, socks.Got) = {
   let v = state.file(fd)
   let id = socket_of(fd)
   if id < 0 then (id, socks.nothing_got(id))
   else if not user.fits(m, buf, count) then (-14, socks.nothing_got(-14))
+  else if not_queued(fd, flags) != 0 then (not_queued(fd, flags), socks.nothing_got(-11))
   else {
     let all = int.band(flags, 256) != 0 and socks.get(id).kind == 1 and int.band(flags, 2) == 0
     var done = if all then state.me().done else 0
@@ -1153,7 +1237,8 @@ effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at
 }
 
 effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
-  if not user.fits(m, at, 56) then -14
+  if wrong_header(m, at) != 0 then wrong_header(m, at)
+  else if not_queued(fd, flags) != 0 then not_queued(fd, flags)
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
     some(all) => {
@@ -1401,12 +1486,51 @@ fn mark_call(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int) -
 // What a pidfd names: a process, or below 0 a thread.
 fn process_of(fd: Int) -> Int = if state.file(fd).kind == state.process_kind() then state.file(fd).at else 0
 
+// The process whose directory in /proc is open: a way to name one that is
+// older than pidfds.
+fn process_or_directory(fd: Int) -> Int = {
+  let v = state.file(fd)
+  if v.kind == state.dir_kind() and procfs.is(v.ino) and procfs.entry_of(v.ino) == 1 and procfs.pid_of(v.ino) != 0 then procfs.pid_of(v.ino) else process_of(fd)
+}
+
+// Who has been waited for is told of by the pidfds that name it, with how it
+// ended.
+var FOLLOWED: Bool = false
+
+fn followed(p: Int, code: Int) -> Unit =
+  if FOLLOWED then for d in state.all_descs() {
+    let v = state.desc(d)
+    if v.kind == state.process_kind() and v.at == p then state.put_desc(d, { ...v, dir: code + 1 })
+  }
+
+// PIDFD_GET_INFO: who a pidfd names, and once it has been waited for how it
+// ended (PIDFD_INFO_EXIT).
+fn process_told(mut m: Buf, v: state.Desc, size: Int, at: Int) -> Int = {
+  let who = if v.at < 0 then 0 - v.at else v.at
+  let q = state.proc(if v.at < 0 then state.thread(who).pid else who)
+  let (owner, group) = rights.to_files(q)
+  let asked = user.long(m, at)
+  if size < 64 then -22
+  else if not user.fits(m, at, size) then -14
+  else if q.pid == 0 and (int.band(asked, 8) == 0 or v.dir == 0) then -3
+  else {
+    let all = if q.pid == 0 then user.longs([8, 0]) + bytes.zeros(44) + user.words([v.dir - 1])
+      else user.longs([7, 1]) + user.words([who, q.pid, q.ppid, q.uid, q.gid, q.euid, q.egid, q.suid, q.sgid, owner, group, 0])
+    if user.give(m, at, all) then 0 else -14
+  }
+}
+
 fn process_open(pid: Int, flags: Int) -> Int = {
   let one = int.band(flags, 128) != 0
   if pid <= 0 or int.band(flags, int.bnot(2176)) != 0 then -22
   else if state.thread(pid).tid == 0 and state.proc(pid).pid == 0 then -3
   else if not one and state.proc(pid).pid == 0 then -2
-  else files.added({ ...state.no_desc(), kind: state.process_kind(), id: state.new_id(), at: if one and state.proc(pid).pid == 0 then 0 - pid else pid, flags: int.band(flags, 2048) + 2, name: "anon_inode:[pidfd]" }, true)
+  else followed_by({ ...state.no_desc(), kind: state.process_kind(), id: state.new_id(), at: if one and state.proc(pid).pid == 0 then 0 - pid else pid, flags: int.band(flags, 2048) + 2, name: "anon_inode:[pidfd]" })
+}
+
+fn followed_by(v: state.Desc) -> Int = {
+  FOLLOWED = true
+  files.added(v, true)
 }
 
 fn root_moved(m: Span, at: Int) -> Int = match found(m, -100, at, true) {
@@ -1962,7 +2086,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if user.give(m, a0, b) then 0 else -14
   },
   198 => new_socket(a0, a1, a2),
-  199 => socket_pair(m, a0, a1, a3),
+  199 => socket_pair(m, a0, a1, a2, a3),
   200 => {
     let r = bind(m, a0, a1, a2)!
     r
@@ -1983,20 +2107,21 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if id < 0 then id else if socks.get(id).stage != socks.connected() then -107 else give_address(m, a1, a2, socks.get(id).peer)
   },
   206 => if not user.fits(m, a1, a2) then -14 else match address_at(m, a4, if a4 == 0 then 0 else a5) {
-    none => -22,
+    none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
       ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, [], a3),
     },
   },
   207 => receive_from(m, a0, a1, a2, a3, a4, a5)!,
-  208 => {
-    let id = socket_of(a0)
-    if id < 0 then id else if a3 != 0 and not user.fits(m, a3, int.min(a4, 4)) then -14 else socks.set_option(id, a1, a2, if a4 >= 4 then user.int32(m, a3) else if a4 > 0 then user.at_u8(m, a3) else 0)
-  },
+  208 => if socket_of(a0) < 0 then socket_of(a0) else option_set(m, socket_of(a0), a1, a2, a3, a4),
   209 => {
     let id = socket_of(a0)
-    if id < 0 then id else if not user.fits(m, a4, 4) then -14 else {
+    if id < 0 then id
+    else if not user.fits(m, a4, 4) then -14
+    else if user.int32(m, a4) < 0 then -22
+    else if socks.optionless(id, a1, a2, false) != 0 then socks.optionless(id, a1, a2, false)
+    else {
       let b = user.words(socks.option(id, a1, a2))
       let n = int.min(user.int32(m, a4), bytes.len(b))
       if user.give(m, a3, bytes.slice(b, 0, n)) and user.give_word(m, a4, n) then 0 else -14
@@ -2096,7 +2221,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   290 => if a0 == 0 then 0 else -22,
   293 => restartable(m, a0, a1, a2, a3),
   424 => {
-    let who = process_of(a0)
+    let who = process_or_directory(a0)
     let info = user.take(m, a2, 128)
     let code = user.int32(m, a2 + 8)
     if int.band(a3, int.bnot(7)) != 0 or (a3 != 0 and list.contains([1, 2, 4], a3) == false) then -22
@@ -2125,7 +2250,20 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   444 => -95,
   445 => -95,
   446 => -95,
-  448 => if a1 != 0 then -22 else if process_of(a0) == 0 then -9 else if files.ended(process_of(a0)) then -3 else -22,
+  // The memory of a process that was killed is given back as it ends, so this
+  // waits for that; one that is not ending keeps its own.
+  448 => {
+    let who = process_of(a0)
+    let killed = int.band(state.proc(who).pending, state.sig_bit(9)) != 0
+    if a1 != 0 then -22
+    else if who == 0 then -9
+    else if files.ended(who) then (if state.me().done == 1 then 0 else -3)
+    else if not killed and state.me().done != 1 then -22
+    else {
+      state.put_thread({ ...state.me(), done: 1 })
+      blocked()
+    }
+  },
   451 => cached(m, a0, a1, a2, a3),
   453 => -95,
   // Docker answers this so that a C library makes its threads with clone, whose

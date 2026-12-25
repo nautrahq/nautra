@@ -132,6 +132,8 @@ fn earliest() -> Int = {
   }
   let ticks = tickers.earliest()
   if ticks > 0 and (at == 0 or ticks < at) then at = ticks
+  let held_back = socks.earliest()
+  if held_back > 0 and (at == 0 or held_back < at) then at = held_back
   at
 }
 
@@ -352,6 +354,7 @@ fn taken_in_by(p: Int) -> Int =
 // Nothing is left of a process that ended.
 fn buried(p: Int) -> Unit = {
   aside.put(aside.children_spent(), p, [])
+  kernel.followed(p, state.proc(p).code)
   state.drop_proc(p)
 }
 
@@ -1396,6 +1399,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
     alarm_due()
     timers_due()
     tickers.due()
+    socks.corks_due()
     files.noticed()
     turns = turns + 1
     if turns % 64 == 0 and (socks.busy() or net.asked_at(turns)) then {
