@@ -107,6 +107,11 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- What nautra translated of a Linux image's code is used again only by the
+  very version of nautra's kernel that made it. Before, a number written by
+  hand told the versions apart, and one that was not raised in time let a
+  guest end at once with `trapped: error while executing`. Translations nobody
+  used for 30 days are removed.
 - Memory in a Linux guest has the rights it was given, 4 KiB at a time. Before,
   a page that was read-only or not to be touched (`PROT_READ`, `PROT_NONE`)
   could be written, and a small hole could be read. `/proc/PID/maps` shows what

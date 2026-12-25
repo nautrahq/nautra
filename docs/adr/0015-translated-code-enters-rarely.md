@@ -166,7 +166,7 @@ Rails (`scripts/rails.py`), three pairs run at the same time on a busy machine, 
 
 - The interpreter stays the reference: every step is held to `kernel/check/translated.sh` (jitcheck, `differ 0`) on the `cpu.py` and `memory.py` lines, and to the CI jobs `kernel` and `kernel-cpu`.
 - The state block stays the guest's state between units and at every exit to the kernel; only what happens inside a unit changes.
-- Kept translations are kept under a directory named for the layout translated code imports and exports (`translated-12` since a page of the guest may have pieces of its own rights), so code of an older layout is never loaded.
+- Kept translations are for the very kernel that made them: they are kept under a directory named for its digest (`translated-` and 16 digits of it). A kernel lays out what translated code reads, and a layout that changed without the directory's name used to give a guest that failed at its first page. A kernel that starts to keep what it translates removes what others kept and have added nothing to for 30 days.
 
 ## What it costs
 
