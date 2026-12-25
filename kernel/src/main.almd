@@ -1,6 +1,7 @@
 import self.net
 import self.nodes
 import self.pool
+import self.rights
 import self.sched
 import self.state
 import self.vfs
@@ -233,7 +234,7 @@ effect fn main() -> Unit = {
   let c = setup(env.args(), { command: [], envs: [], memory: 67108864, user: "", workdir: "", later: [], keep_to: "", resume: "", layers: [], input: true })!
   vfs.start()
   state.start()
-  state.put_proc({ ...state.no_one(), pid: 1, caps: 5 })
+  state.put_proc({ ...state.no_one(), pid: 1, caps: rights.both(rights.most(), rights.most()) })
   layered(c.layers, c.resume == "")!
   pool.start(nodes.layer_bytes())
   let pem = if net.enabled() then net.trust() else bytes.new()

@@ -3,6 +3,7 @@ import self.bits
 import self.mirror
 import self.nodes
 import self.procfs
+import self.rights
 import self.state
 import self.user
 
@@ -72,8 +73,8 @@ fn is_dir(ino: Int) -> Bool = node(ino).kind == nodes.directory()
 fn in_group(p: state.Proc, gid: Int) -> Bool = p.egid == gid or list.contains(p.groups, gid)
 
 fn may(n: nodes.Node, want: Int) -> Bool = {
-  let p = state.us()
-  if int.band(p.caps, 1) != 0 then want != 1 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
+  let p = rights.filer()
+  if state.able(p, 1) then want != 1 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
   else {
     let shift = if n.uid == p.euid then 6 else if in_group(p, n.gid) then 3 else 0
     int.band(int.bshr(n.mode, shift), want) == want
@@ -82,7 +83,7 @@ fn may(n: nodes.Node, want: Int) -> Bool = {
 
 fn parts_of(path: String) -> List[String] = string.split(path, "/") |> list.filter((p) => p != "" and p != ".")
 
-fn magic(ino: Int) -> Bool = procfs.is(ino) and procfs.is_fd(procfs.entry_of(ino))
+fn magic(ino: Int) -> Bool = procfs.is(ino) and (procfs.is_fd(procfs.entry_of(ino)) or procfs.space_of(ino) != none)
 
 fn through(ino: Int) -> Int = {
   let d = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)
@@ -264,7 +265,7 @@ fn saved(dir: Int, name: String, ino: Int) -> Unit = {
 }
 
 fn made(dir: Int, name: String, n: nodes.Node, now: Int) -> Int = {
-  let p = state.us()
+  let p = rights.filer()
   let above = nodes.get(dir)
   let sticky = int.band(above.mode, 1024) != 0
   let mode = if sticky and n.kind == nodes.directory() then int.bor(n.mode, 1024) else n.mode
@@ -278,10 +279,10 @@ fn made(dir: Int, name: String, n: nodes.Node, now: Int) -> Int = {
 fn touched(dir: Int, now: Int) -> Unit = nodes.put(dir, { ...nodes.get(dir), mtime: now, ctime: now })
 
 fn held_back(dir: Int, ino: Int) -> Int = {
-  let p = state.us()
+  let p = rights.filer()
   let d = nodes.get(dir)
   if not may(d, 3) then 13
-  else if int.band(d.mode, 512) != 0 and int.band(p.caps, 1) == 0 and nodes.get(ino).uid != p.euid and d.uid != p.euid then 1
+  else if int.band(d.mode, 512) != 0 and not state.able(p, 3) and nodes.get(ino).uid != p.euid and d.uid != p.euid then 1
   else 0
 }
 
@@ -617,7 +618,7 @@ fn tar_entry(name: String, flag: Int, link: String, data: String) -> Bytes = {
 test "layers are laid over each other" {
   start()
   state.start()
-  state.put_proc({ ...state.no_one(), pid: 1, caps: 1 })
+  state.put_proc({ ...state.no_one(), pid: 1, caps: rights.most() })
   add_layer(tar_entry("a/", 53, "", "") + tar_entry("a/one", 48, "", "first") + tar_entry("a/two", 48, "", "second") + tar_entry("to", 50, "a", "") + tar_entry("a/same", 49, "a/one", ""))
   assert_eq(bytes.to_string_lossy(nodes.contents(at("/a/one"))), "first")
   assert_eq(at("/to/two"), at("/a/two"))
@@ -637,7 +638,7 @@ test "layers are laid over each other" {
 test "names are looked up as Linux does" {
   start()
   state.start()
-  state.put_proc({ ...state.no_one(), pid: 1, caps: 1 })
+  state.put_proc({ ...state.no_one(), pid: 1, caps: rights.most() })
   add_layer(tar_entry("d/", 53, "", "") + tar_entry("d/f", 48, "", "x") + tar_entry("loop", 50, "loop", "") + tar_entry("d/up", 50, "../d/f", ""))
   furnished()
   assert_eq(resolve(1, "/d/../d/./f", true), ok(at("/d/f")))

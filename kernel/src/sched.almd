@@ -3,6 +3,7 @@ import self.aio
 import self.areas
 import self.aside
 import self.cpu
+import self.dump
 import self.elf
 import self.files
 import self.frames
@@ -17,6 +18,7 @@ import self.nodes
 import self.pages
 import self.pool
 import self.procfs
+import self.rights
 import self.seccomp
 import self.socks
 import self.state
@@ -132,6 +134,8 @@ fn earliest() -> Int = {
   }
   let ticks = tickers.earliest()
   if ticks > 0 and (at == 0 or ticks < at) then at = ticks
+  let held_back = socks.earliest()
+  if held_back > 0 and (at == 0 or held_back < at) then at = held_back
   at
 }
 
@@ -238,7 +242,7 @@ fn carried_between(mut m: Buf, mut other: Buf, here: List[(Int, Int)], there: Li
   done
 }
 
-fn status_word(signal: Int, code: Int) -> Int = if signal != 0 then signal else int.bshl(int.band(code, 255), 8)
+
 
 fn told_parent(p: state.Proc, code: Int, value: Int) -> Unit = {
   if state.proc(p.ppid).pid != 0 then state.raise_at(p.ppid, 17, { code: code, pid: p.pid, uid: p.uid, value: value })
@@ -314,24 +318,46 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   let p = state.us()
   state.put_alarm(me, { next: 0, every: 0, late: 0 })
   tickers.ended(me)
+  tickers.work_ended(me)
   sysv.ended(me)
   aio.ended(me)
+  let kin = aside.row(aside.children_spent(), me)
   aside.gone(me)
+  if kin != [] then aside.put(aside.children_spent(), me, kin)
   trace.alone(me)
   nodes.release(p.cwd)
+  let heir = taken_in_by(p.ppid)
   for k in state.all_procs() {
     let q = state.proc(k)
     if q.ppid == me and k != me then {
-      state.put_proc({ ...q, ppid: 1 })
-      if q.state == state.zombie() then told_parent({ ...q, ppid: 1 }, 1, 0)
+      state.put_proc({ ...q, ppid: heir })
+      if q.state == state.zombie() then told_parent({ ...q, ppid: heir }, 1, 0)
+      else {
+        let last = aside.first(aside.told_of_end(), k)
+        if last != 0 then state.raise_at(k, last, { code: 0, pid: me, uid: p.uid, value: 0 })
+      }
     }
   }
   let a = map.get(state.proc(p.ppid).handlers, 17) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }
   state.put_proc({ ...p, state: state.zombie(), code: status, told: false, space: 0, cwd: 0, pending: 0 })
   let sig = int.band(status, 127)
-  told_parent(p, if sig == 0 then 1 else 2, if sig == 0 then int.bshr(status, 8) else sig)
-  if a.handler == 1 or int.band(a.flags, 2) != 0 then state.drop_proc(me)
+  told_parent(p, if sig == 0 then 1 else if status > 127 then 3 else 2, if sig == 0 then int.bshr(status, 8) else sig)
+  if a.handler == 1 or int.band(a.flags, 2) != 0 then buried(me)
   gone
+}
+
+// Whom the children of one that ends go to: the nearest of those above it that
+// asked for them (PR_SET_CHILD_SUBREAPER), or the first process.
+fn taken_in_by(p: Int) -> Int =
+  if p <= 1 or state.proc(p).pid == 0 then 1
+  else if aside.first(aside.takes_in(), p) != 0 and state.proc(p).state != state.zombie() then p
+  else taken_in_by(state.proc(p).ppid)
+
+// Nothing is left of a process that ended.
+fn buried(p: Int) -> Unit = {
+  aside.put(aside.children_spent(), p, [])
+  kernel.followed(p, state.proc(p).code)
+  state.drop_proc(p)
 }
 
 // The words a thread waits at when it waits at several at once.
@@ -501,13 +527,14 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
   else if op == 1 then futex_wake(maps.place_of(a0), user.signed(a2), all_bits())
   else if op == 10 then (if int.band(a5, 4294967295) == 0 then -22 else futex_wake(maps.place_of(a0), user.signed(a2), int.band(a5, 4294967295)))
   else if op == 3 or op == 4 then {
-    if op == 4 and user.word(m, a0) != int.band(a5, 4294967295) then -11
+    if user.signed(a2) < 0 or user.signed(a3) < 0 then -22
+    else if op == 4 and user.word(m, a0) != int.band(a5, 4294967295) then -11
     else if not user.fits(m, a4, 4) then -14
     else {
       let from = maps.place_of(a0)
       let to = maps.place_of(a4)
       let woke = futex_wake(from, user.signed(a2), all_bits())
-      let moved = requeued(from, to, a3)
+      let moved = requeued(from, to, user.signed(a3))
       woke + (if op == 4 then moved else 0)
     }
   }
@@ -548,7 +575,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
 
 fn may_signal(q: state.Proc) -> Bool = {
   let p = state.us()
-  int.band(p.caps, 1) != 0 or p.euid == q.uid or p.euid == q.suid or p.uid == q.uid or p.uid == q.suid
+  state.able(p, 5) or p.euid == q.uid or p.euid == q.suid or p.uid == q.uid or p.uid == q.suid
 }
 
 fn kill(target: Int, sig: Int) -> Int = {
@@ -578,10 +605,34 @@ fn kill_thread(group: Int, id: Int, sig: Int, what: state.Info) -> Int = {
   else if t.tid == 0 or (group > 0 and t.pid != group) then (if group <= 0 and state.proc(id).pid != 0 then 0 else -3)
   else if sig < 0 or sig > 64 then -22
   else if not may_signal(state.proc(t.pid)) then -1
+  else if sig >= 32 and too_many(t) then -11
   else {
     if sig != 0 then state.raise_on(id, sig, what)
     0
   }
+}
+
+// RT_SIGQUEUEINFO: a signal with what the caller says of it. Any thread's
+// number stands for its process.
+fn queued(m: Span, id: Int, sig: Int, at: Int) -> Int = {
+  let to = state.proc(if state.proc(id).pid != 0 then id else state.thread(id).pid)
+  let code = user.int32(m, at + 8)
+  if not user.fits(m, at, 128) then -14
+  else if (code >= 0 or code == -6) and id != state.pid() then -1
+  else if to.pid == 0 then -3
+  else if sig < 0 or sig > 64 then -22
+  else if not may_signal(to) then -1
+  else {
+    if sig != 0 then state.raise_at(to.pid, sig, { code: code, pid: user.word(m, at + 16), uid: user.word(m, at + 20), value: user.long(m, at + 24) })
+    0
+  }
+}
+
+// More signals wait for a process than it may have waiting (RLIMIT_SIGPENDING);
+// only the later signals, which wait in a line, are refused for that.
+fn too_many(t: state.Thread) -> Bool = match list.get(aside.row(aside.limits(), t.pid), 22) {
+  some(most) if most >= 0 => list.fold(state.threads_of(t.pid), int.count_ones(state.proc(t.pid).pending), (n, id) => n + int.count_ones(state.thread(id).pending)) >= most,
+  _ => false,
 }
 
 // A copy of a space for fork: its table, and a copy of every frame.
@@ -640,7 +691,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
         maps.copied(space)
       }
       nodes.hold(p.cwd)
-      state.put_proc({ ...p, pid: id, ppid: if int.band(flags, 32768) != 0 then p.ppid else p.pid, space: space, pending: 0, lender: if vfork then t.tid else 0, born: state.mono(), spent: 0, told: false, low: 0, high: 0 })
+      state.put_proc({ ...p, pid: id, ppid: if int.band(flags, 32768) != 0 then p.ppid else p.pid, space: space, pending: 0, lender: if vfork then t.tid else 0, born: state.mono(), spent: 0, served: 0, told: false, low: 0, high: 0 })
       files.share_all(p.pid, id)
       aside.new_process(p.pid, t.tid, id, shares)
       if int.band(flags, 4096) != 0 then {
@@ -671,7 +722,7 @@ fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes,
   let bound = aside.first(aside.no_new_rights(), state.tid()) != 0
   let user_id = if int.band(n.mode, 2048) != 0 and not bound then n.uid else p0.euid
   let group_id = if int.band(n.mode, 1032) == 1032 and not bound then n.gid else p0.egid
-  let caps = int.bor(int.band(p0.caps, 0), if user_id == 0 then 5 else 0)
+  let caps = rights.started(p0, user_id, bound)
   state.put_proc({ ...p0, euid: user_id, suid: user_id, egid: group_id, sgid: group_id, caps: caps })
   let img = elf.load(m, ex.ino, ex.loader, state.space(p0.space).size, shown)
   if img.problem != "" then img.problem
@@ -715,8 +766,10 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> 
       let q = state.proc(k)
       if not keep then {
         if q.state == state.zombie() then {
-          state.drop_proc(k)
           let p = state.us()
+          let (own, kin) = (kernel.kin_spent(p.pid), kernel.kin_spent(k))
+          aside.put(aside.children_spent(), p.pid, [own.0 + kin.0 + q.spent, own.1 + kin.1 + q.served])
+          buried(k)
           // One that is watched is still to be seen getting the signal.
           if not trace.is(p.pid) and not list.any(state.all_procs(), (j) => state.proc(j).ppid == p.pid and state.proc(j).state == state.zombie()) then state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(17))) })
         }
@@ -728,14 +781,18 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> 
 }
 
 fn wait_four(mut m: Buf, want: Int, status_at: Int, options: Int, usage_at: Int) -> Int = {
+  let before = kernel.kin_spent(state.pid())
   if int.band(options, int.bnot(3758096395)) != 0 then -22
+  // There is no group with the number this would be the negative of.
+  else if user.signed(want) == -2147483648 then -3
   else if status_at != 0 and not user.takes(m, status_at, 4) then -14
   else {
     let e = reaped(user.signed(want), true, int.band(options, 2) != 0, int.band(options, 8) != 0, false)
     if e.pid != 0 then {
       if status_at != 0 then user.set_u32(m, status_at, e.word)
       if usage_at != 0 then {
-        let _ = user.give(m, usage_at, bytes.zeros(144))
+        let after = kernel.kin_spent(state.pid())
+        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, 0))
       }
       e.pid
     }
@@ -759,8 +816,8 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
     if e.pid != 0 or (e.none == 0 and int.band(options, 1) != 0) then {
       if at != 0 then {
         let sig = int.band(e.word, 127)
-        let code = if e.pid == 0 then 0 else if e.word == 65535 then 6 else if sig == 127 then (if trace.is(e.pid) then 4 else 5) else if sig != 0 then 2 else 1
-        let value = if sig == 127 or sig == 0 then int.bshr(e.word, 8) else sig
+        let code = if e.pid == 0 then 0 else if e.word == 65535 then 6 else if sig == 127 then (if trace.is(e.pid) then 4 else 5) else if int.band(e.word, 128) != 0 then 3 else if sig != 0 then 2 else 1
+        let value = if e.word == 65535 then 18 else if sig == 127 or sig == 0 then int.bshr(e.word, 8) else sig
         let _ = user.give(m, at, user.words([if e.pid == 0 then 0 else 17, 0, code, 0, e.pid, 0, value, 0]) + bytes.zeros(96))
       }
       0
@@ -771,31 +828,34 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
   }
 }
 
+// Waits for one of the signals of a set, which its thread takes this way even
+// where it has a handler for them or lets them end it.
 fn timed_signal(mut m: Buf, set: Int, info_at: Int, timeout: Int) -> Int =
-  if not user.fits(m, set, 8) then -14
+  if not user.fits(m, set, 8) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
+  else if timeout != 0 and user.time_at(m, timeout) == none then -22
   else {
-    let wanted = user.long(m, set)
+    let wanted = int.band(user.long(m, set), kernel.unmaskable())
     let t = state.me()
     let p = state.us()
     let own = int.band(t.pending, wanted)
     let all = int.band(p.pending, wanted)
     if own != 0 or all != 0 then {
       let sig = int.count_trailing_zeros(if own != 0 then own else all) + 1
-      if info_at != 0 then {
-        let _ = user.give(m, info_at, signal_info(sig, state.info(if own != 0 then t.tid else p.pid, sig)))
-      }
+      let what = signal_info(sig, state.info(if own != 0 then t.tid else p.pid, sig))
       if own != 0 then state.put_thread({ ...t, pending: int.band(t.pending, int.bnot(state.sig_bit(sig))) })
       else state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(sig))) })
-      sig
+      if info_at != 0 and not user.give(m, info_at, what) then -14 else sig
     }
     else {
-      let r = if timeout == 0 then state.blocked() else match user.time_at(m, timeout) {
-        none => -22,
-        some(ns) => kernel.pause(ns),
-      }
+      state.put_thread({ ...t, bits: wanted })
+      let r = kernel.pause(if timeout == 0 then -1 else user.time_at(m, timeout) ?? 0)
       if r == 0 then -11 else r
     }
   }
+
+// Whether a thread waits for signals, and one of them has come.
+fn takes_it(t: state.Thread) -> Bool =
+  t.inside == 137 and t.state == state.waiting() and int.band(t.bits, int.bor(t.pending, state.proc(t.pid).pending)) != 0 and int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(9)) == 0
 
 fn signal_info(sig: Int, what: state.Info) -> Bytes = {
   var b = bytes.buf(128)
@@ -879,8 +939,13 @@ fn unframed(m: Span, mut regs: Buf) -> Bool = {
 
 fn always_interrupted(nr: Int) -> Bool = list.contains([72, 73, 22, 441, 101, 115, 133, 137, 98, 27, 4, 292, 188, 189, 192, 193], nr)
 
+// The calls that wait on a socket, which are not made again where the socket
+// was told how long to wait.
+fn on_a_socket(nr: Int) -> Bool = list.contains([63, 65, 202, 206, 207, 211, 212, 242, 243, 269], nr)
+
 fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
   let t = state.me()
+  var answer = -4
   if t.state == state.waiting() then {
     if t.futex != 0 then {
       if restarts and t.deadline == 0 then {
@@ -892,15 +957,13 @@ fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
       cpu.set_x(regs, 0, t.done)
       cpu.set_pc(regs, cpu.pc(regs) + 4)
     }
-    else if restarts and not always_interrupted(t.inside) then ()
+    else if restarts and not always_interrupted(t.inside) and not (t.deadline > 0 and on_a_socket(t.inside)) then ()
     else {
       if (t.inside == 101 or (t.inside == 115 and int.band(cpu.x(regs, 1), 1) == 0)) and t.deadline > 0 then {
         let at = if t.inside == 101 then cpu.x(regs, 1) else cpu.x(regs, 3)
-        if at != 0 then {
-          let _ = user.give(m, at, user.time_bytes(int.max(t.deadline - state.mono(), 0)))
-        }
+        if at != 0 and not user.give(m, at, user.time_bytes(int.max(t.deadline - state.mono(), 0))) then answer = -14
       }
-      cpu.set_x(regs, 0, -4)
+      cpu.set_x(regs, 0, answer)
       cpu.set_pc(regs, cpu.pc(regs) + 4)
     }
     state.put_thread({ ...t, state: state.running(), futex: 0, done: 0, deadline: 0 })
@@ -992,7 +1055,7 @@ effect fn reached(mut m: Buf, mut regs: Buf, sig: Int, what: state.Info) -> Int 
     else {
       let extra = if int.band(a.flags, 1073741824) != 0 then a.mask else int.bor(a.mask, state.sig_bit(sig))
       state.put_thread({ ...now, mask: int.band(int.bor(now.mask, extra), kernel.unmaskable()), restore: -1 })
-      if int.band(a.flags, -2147483648) != 0 then state.put_proc({ ...state.us(), handlers: map.remove(p.handlers, sig) })
+      if int.band(a.flags, -2147483648) != 0 then state.put_proc({ ...state.us(), handlers: map.set(p.handlers, sig, { ...a, handler: 0 }) })
       0
     }
   }
@@ -1230,7 +1293,7 @@ effect fn boot(f: Fresh) -> Result[Bytes, String] = {
   clock()!
   frames.expect(f.memory)
   state.put_space(1, { users: 1, size: int.min(f.memory, frames.most() - frames.size()), brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [], areas: [] })
-  state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, sid: 1, space: 1, cwd: f.cwd, uid: f.uid, euid: f.uid, suid: f.uid, gid: f.gid, egid: f.gid, sgid: f.gid, groups: f.groups, caps: if f.uid == 0 then 5 else 0, state: state.running(), born: state.mono() })
+  state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, sid: 1, space: 1, cwd: f.cwd, uid: f.uid, euid: f.uid, suid: f.uid, gid: f.gid, egid: f.gid, sgid: f.gid, groups: f.groups, caps: if f.uid == 0 then rights.both(rights.most(), rights.most()) else 0, state: state.running(), born: state.mono() })
   state.put_thread({ ...state.no_thread(), tid: 1, pid: 1, state: state.running() })
   state.become(1)
   nodes.hold(f.cwd)
@@ -1326,6 +1389,10 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   var left = slice()
   var result: Option[Int] = none
   var turns = 0
+  // The time since a process last left its program, while the kernel saw to it.
+  var left_at = 0
+  var for_whom = 0
+  var inside = 0
   let tracing = env.get("NAUTRA_KERNEL_TRACE") != none
   state.silence(keep_to != "")
   let counting = env.get("NAUTRA_KERNEL_STATS") != none
@@ -1334,9 +1401,14 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
   while result == none {
     clock()!
+    if left_at != 0 then {
+      inside = state.mono() - left_at
+      left_at = 0
+    }
     alarm_due()
     timers_due()
     tickers.due()
+    socks.corks_due()
     files.noticed()
     turns = turns + 1
     if turns % 64 == 0 and (socks.busy() or net.asked_at(turns)) then {
@@ -1383,7 +1455,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       }
       var died = 0
       let still = trace.is(state.tid()) and stands(state.me())
-      var sig = if still or trace.of(state.tid()).ahead or (trace.is(state.tid()) and tries_again(state.me())) then 0 else next_signal()
+      var sig = if still or takes_it(state.me()) or trace.of(state.tid()).ahead or (trace.is(state.tid()) and tries_again(state.me())) then 0 else next_signal()
       while sig != 0 and died == 0 {
         died = signalled(m, regs, sig)!
         state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
@@ -1393,7 +1465,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if died != 0 then {
         let one = state.pid() == 1
         let was = state.space(held)
-        if end_process(m, died)! then {
+        let ends = if dump.left(m, died) then died + 128 else died
+        if end_process(m, ends)! then {
           pages.given_back(m)
           m = bytes.new_buf()
         }
@@ -1413,7 +1486,12 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         left = left - (after.ran + after.stepped - before) - 1
         state.put_code(held, if single then { ...after, on: code.on } else after)
         clock()!
-        state.put_proc({ ...state.us(), spent: state.us().spent + state.mono() - begin })
+        let ran = state.us()
+        if for_whom != ran.pid and inside > 0 and state.proc(for_whom).pid != 0 then state.put_proc({ ...state.proc(for_whom), served: state.proc(for_whom).served + inside })
+        state.put_proc({ ...ran, spent: ran.spent + state.mono() - begin, served: ran.served + (if for_whom == ran.pid then inside else 0) })
+        inside = 0
+        for_whom = ran.pid
+        left_at = state.mono()
         let why = cpu.stop(regs)
         if why == cpu.system_call() then {
           cpu.resume(regs)
@@ -1570,16 +1648,13 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
               456 => requeue_two(m, a0, a1, a2, a3),
               129 => kill(user.signed(a0), user.signed(a1)),
               130 => kill_thread(0, user.signed(a0), user.signed(a1), { code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
-              131 => kill_thread(user.signed(a0), user.signed(a1), user.signed(a2), { code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
+              131 => if user.signed(a0) <= 0 then -22 else kill_thread(user.signed(a0), user.signed(a1), user.signed(a2), { code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
               133 => if a1 != 8 then -22 else if not user.fits(m, a0, 8) then -14 else {
                 kernel.swapped_mask(m, a0)
                 state.blocked()
               },
               137 => if a3 != 8 then -22 else timed_signal(m, a0, a1, a2),
-              138 => if not user.fits(m, a2, 128) then -14 else if (user.int32(m, a2 + 8) >= 0 or user.int32(m, a2 + 8) == -6) and a0 != state.pid() then -1 else if state.proc(a0).pid == 0 then -3 else {
-                if a1 != 0 then state.raise_at(a0, a1, { code: user.int32(m, a2 + 8), pid: user.word(m, a2 + 16), uid: user.word(m, a2 + 20), value: user.long(m, a2 + 24) })
-                0
-              },
+              138 => queued(m, a0, a1, a2),
               240 => if not user.fits(m, a3, 128) then -14 else kill_thread(a0, a1, a2, { code: user.int32(m, a3 + 8), pid: user.word(m, a3 + 16), uid: user.word(m, a3 + 20), value: user.long(m, a3 + 24) }),
               270 => across(m, a0, a1, a2, a3, a4, a5, false),
               271 => across(m, a0, a1, a2, a3, a4, a5, true),

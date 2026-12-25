@@ -7,7 +7,7 @@ import self.user
 
 type Owner = { key: Int, uid: Int, gid: Int, cuid: Int, cgid: Int, mode: Int }
 
-type Segment = { owner: Owner, size: Int, object: Int, attached: Int, detached: Int, changed: Int, maker: Int, last: Int, ends: Bool }
+type Segment = { owner: Owner, size: Int, object: Int, attached: Int, detached: Int, changed: Int, maker: Int, last: Int, ends: Bool, locked: Bool }
 
 type Sem = { value: Int, pid: Int }
 
@@ -52,23 +52,24 @@ fn new_number(kind: Int) -> Int = {
 
 fn seconds() -> Int = state.now() / 1000000000
 
-fn capable() -> Bool = int.band(state.us().caps, 1) != 0
+
 
 fn owned(key: Int, flags: Int) -> Owner = {
   let p = state.us()
   { key: key, uid: p.euid, gid: p.egid, cuid: p.euid, cgid: p.egid, mode: int.band(flags, 511) }
 }
 
-// want is 4 to read and 2 to change.
+// want is 4 to read and 2 to change. No container is given the rights that
+// pass these by (CAP_IPC_OWNER and CAP_SYS_ADMIN), so its root is asked too.
 fn may(o: Owner, want: Int) -> Bool = {
   let p = state.us()
   let shift = if p.euid == o.uid or p.euid == o.cuid then 6 else if list.any([o.gid, o.cgid], (g) => g == p.egid or list.contains(p.groups, g)) then 3 else 0
-  capable() or int.band(int.bshr(o.mode, shift), want) == want
+  int.band(int.bshr(o.mode, shift), want) == want
 }
 
 fn masters(o: Owner) -> Bool = {
   let p = state.us()
-  capable() or p.euid == o.uid or p.euid == o.cuid
+  p.euid == o.uid or p.euid == o.cuid
 }
 
 fn shown(id: Int, o: Owner, more: Int) -> Bytes = user.words([o.key, o.uid, o.gid, o.cuid, o.cgid, o.mode + more, id / 32768, 0]) + bytes.zeros(16)
@@ -81,8 +82,8 @@ fn found(key: Int, flags: Int, all: List[(Int, Owner)], fits: (Int) -> Bool, mak
   match had {
     none => if key != 0 and int.band(flags, 512) == 0 then -2 else make(),
     some((id, o)) => if int.band(flags, 1536) == 1536 then -17
-      else if not may(o, int.band(int.bor(int.bshr(flags, 6), int.bor(int.bshr(flags, 3), flags)), 6)) then -13
       else if not fits(id) then -22
+      else if not may(o, int.band(int.bor(int.bshr(flags, 6), int.bor(int.bshr(flags, 3), flags)), 6)) then -13
       else id,
   }
 }
@@ -122,7 +123,7 @@ fn memory(key: Int, size: Int, flags: Int) -> Int = {
       let object = state.new_id()
       state.put_shared(object, bytes.zeros(user.page(size)))
       let _ = state.use_shared(object, 1)
-      SEGMENTS[id] = { owner: owned(key, flags), size: size, object: object, attached: 0, detached: 0, changed: seconds(), maker: state.pid(), last: 0, ends: false }
+      SEGMENTS[id] = { owner: owned(key, flags), size: size, object: object, attached: 0, detached: 0, changed: seconds(), maker: state.pid(), last: 0, ends: false, locked: false }
       id
     }
   })
@@ -165,8 +166,26 @@ fn detach(mut m: Buf, at: Int) -> Int = {
   }
 }
 
+// REMAP_FILE_PAGES over the whole of an attached segment lets go of it before
+// it is attached again: one that was removed, and that nothing else has, is
+// gone by then.
+fn lost(mut m: Buf, at: Int, size: Int) -> Bool = {
+  let last = map.values(SEGMENTS) |> list.filter((s) => s.ends and attaches(s) == 1) |> list.map((s) => s.object)
+  match list.find(state.ours().regions, (r) => list.contains(last, r.object) and r.at >= at and r.at + r.size <= at + size) {
+    some(r) => detach(m, r.at - r.off) == 0,
+    none => false,
+  }
+}
+
 fn told_memory(id: Int, s: Segment) -> Bytes =
-  shown(id, s.owner, if s.ends then 512 else 0) + user.longs([s.size, s.attached, s.detached, s.changed]) + user.words([s.maker, s.last]) + user.longs([attaches(s), 0, 0])
+  shown(id, s.owner, (if s.ends then 512 else 0) + (if s.locked then 1024 else 0)) + user.longs([s.size, s.attached, s.detached, s.changed]) + user.words([s.maker, s.last]) + user.longs([attaches(s), 0, 0])
+
+fn marked(id: Int, s: Segment, on: Bool) -> Int =
+  if not masters(s.owner) then -1
+  else {
+    SEGMENTS[id] = { ...s, locked: on }
+    0
+  }
 
 fn highest(all: List[Int]) -> Int = list.fold(all, 0, int.max)
 
@@ -191,8 +210,10 @@ fn memory_control(mut m: Buf, id: Int, cmd: Int, at: Int) -> Int = {
         SEGMENTS[id] = { ...s, owner: regiven(m, at, s.owner), changed: seconds() }
         0
       },
-      11 => if masters(s.owner) then 0 else -1,
-      12 => if masters(s.owner) then 0 else -1,
+      // Nothing here is ever put aside for want of memory, so a segment that is
+      // to stay needs no more than being marked.
+      11 => marked(id, s, true),
+      12 => marked(id, s, false),
       _ => if not list.contains([2, 13, 15], cmd) then -22
         else if cmd != 15 and not may(s.owner, 4) then -13
         else if user.give(m, at, told_memory(id, s)) then (if cmd == 2 then 0 else id) else -14,

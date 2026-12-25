@@ -10,6 +10,7 @@ import self.mq
 import self.nodes
 import self.procfs
 import self.pty
+import self.rights
 import self.seccomp
 import self.socks
 import self.state
@@ -28,7 +29,9 @@ fn blocked() -> Int = state.blocked()
 
 fn handled_by_scheduler(nr: Int) -> Bool = list.contains([93, 94, 95, 98, 117, 99, 100, 449, 454, 455, 456, 270, 271, 129, 130, 131, 133, 137, 138, 139, 220, 221, 240, 260, 281], nr)
 
-fn capable() -> Bool = int.band(state.us().caps, 1) != 0
+// Whether the caller is trusted as root is. A call that Linux asks one right
+// for asks state.able for that one.
+fn capable() -> Bool = state.able(state.us(), 0)
 
 fn pause(ns: Int) -> Int = state.pause(ns)
 
@@ -61,7 +64,8 @@ fn target(m: Span, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, n
   }
   else match found(m, fd, at, follow) {
     err(e) => err(e),
-    ok(ino) => if vfs.magic(ino) and follow then ok(files.node_of(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)) else ok((ino, vfs.node(ino))),
+    ok(ino) => if vfs.magic(ino) and follow and procfs.space_of(ino) != none then ok((ino, { ...vfs.node(ino), kind: nodes.regular(), mode: 292, link: "" }))
+      else if vfs.magic(ino) and follow then ok(files.node_of(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)) else ok((ino, vfs.node(ino))),
   }
 }
 
@@ -87,7 +91,7 @@ fn changed(ino: Int, f: (nodes.Node) -> nodes.Node) -> Int =
 
 fn frozen(ino: Int) -> Bool = procfs.is(ino) or (vfs.mounts() |> list.any((m) => m.readonly and vfs.under(if nodes.is_dir(ino) then ino else nodes.get(ino).up, m.ino)))
 
-fn owner(n: nodes.Node) -> Bool = capable() or n.uid == state.us().euid
+fn owner(n: nodes.Node) -> Bool = state.able(state.us(), 3) or n.uid == rights.filer().euid
 
 effect fn open_at(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
   none => if user.fits(m, at, 1) then -36 else -14,
@@ -140,7 +144,7 @@ effect fn open_from(dir: Int, path: String, flags: Int, mode: Int, hops: Int) ->
   if int.band(flags, 4194304) != 0 then match vfs.resolve(dir, path, true) {
     err(e) => state.errno(e),
     ok(ino) => if int.band(flags, 3) == 0 then -22 else if vfs.frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 3) then -13 else {
-      let new = nodes.made({ ...nodes.blank(nodes.regular(), int.band(mode, int.bnot(state.us().umask))), uid: state.us().euid, gid: state.us().egid, atime: state.now(), mtime: state.now(), ctime: state.now() })
+      let new = nodes.made({ ...nodes.blank(nodes.regular(), int.band(mode, int.bnot(state.us().umask))), uid: rights.filer().euid, gid: rights.filer().egid, atime: state.now(), mtime: state.now(), ctime: state.now() })
       files.added({ ...state.no_desc(), kind: state.file_kind(), ino: new, flags: int.band(flags, 3 + 1024 + 2048), dir: ino, name: "/tmp/#${new}" }, closing)
     },
   }
@@ -250,7 +254,8 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   let v = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)
   let closing = int.band(flags, state.cloexec()) != 0
   let kept = int.band(flags, 3 + 1024 + 2048)
-  if v.kind == state.file_kind() or v.kind == state.dir_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
+  if procfs.space_of(ino) != none then (if int.band(flags, 3) != 0 then -30 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: ino, flags: kept, name: procfs.link(ino) }, closing))
+  else if v.kind == state.file_kind() or v.kind == state.dir_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
   else if v.kind == state.socket_kind() then -6
   else if v.kind == state.text_kind() then open_node(v.dir, v.name, v.ino, vfs.node(v.ino), flags)!
   else files.added({ ...v, flags: kept, holders: 0, at: 0 }, closing)
@@ -261,7 +266,7 @@ effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int =
   let v = state.desc(d)
   if v.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, v.ino)
   let n = files.read_some(d, m, buf, int.min(count, 2147479552), at)!
-  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then blocked()
+  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else blocked())
   else {
     if n > 0 then maps.touched(buf, buf + n)
     n
@@ -656,6 +661,16 @@ effect fn control(mut m: Buf, fd: Int, command: Int, arg: Int) -> Int = {
   }
 }
 
+// What is asked of a namespace: whose it is, what holds it, and which kind.
+// All here are the first of their kind, held by no other.
+fn space_asked(mut m: Buf, ino: Int, kind: Int, request: Int, at: Int) -> Int = match request {
+  46849 => if kind == 268435456 then -1 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: procfs.user_space(ino), name: procfs.link(procfs.user_space(ino)) }, true),
+  46850 => if kind == 268435456 or kind == 536870912 then -1 else -22,
+  46851 => kind,
+  46852 => if kind != 268435456 then -22 else if user.give_word(m, at, 0) then 0 else -14,
+  _ => -25,
+}
+
 fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
@@ -673,8 +688,11 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       state.set_slot(state.pid(), fd, d, false)
       0
     },
-    _ => if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
+    _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
+      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
+      else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
+      else if v.kind == state.process_kind() and int.band(request, 3221291007) == 3221290763 then process_told(m, v, int.band(int.bshr(request, 16), 16383), at)
       else if request == 21531 and v.kind == state.socket_kind() then (if user.give_word(m, at, socks.queued(v.id)) then 0 else -14)
       else if request == 21531 and v.kind == state.file_kind() then (if user.give_word(m, at, int.max(nodes.get(v.ino).size - v.at, 0)) then 0 else -14)
       else -25,
@@ -683,7 +701,7 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
 
 effect fn made_node(m: Span, fd: Int, at: Int, mode: Int, rdev: Int) -> Int = {
   let kind = int.band(mode, 61440)
-  if (kind == nodes.character() or kind == nodes.block()) and not capable() then -1
+  if (kind == nodes.character() or kind == nodes.block()) and not state.able(state.us(), 27) then -1
   else if kind == nodes.directory() then -1
   else added_name(m, fd, at, { ...nodes.blank(if kind == 0 then nodes.regular() else kind, int.band(mode, int.band(4095, int.bnot(state.us().umask)))), rdev: if kind == nodes.fifo() then 0 else rdev })!
 }
@@ -718,50 +736,6 @@ effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int)
 }
 
 fn timed_change(secs: Int, ns: Int, had: Int) -> Int = if ns == 1073741822 then had else if ns == 1073741823 then state.now() else secs * 1000000000 + ns
-
-fn become_user(real: Int, effective: Int, saved: Int) -> Int = {
-  let p = state.us()
-  let allowed = (v: Int) => v == -1 or capable() or v == p.uid or v == p.euid or v == p.suid
-  if not (allowed(real) and allowed(effective) and allowed(saved)) then -1
-  else {
-    let r = if real == -1 then p.uid else real
-    let e = if effective == -1 then p.euid else effective
-    let s = if saved == -1 then p.suid else saved
-    let keeps = int.band(p.caps, 2) != 0
-    let caps = if e == 0 then (if p.euid == 0 or int.band(p.caps, 4) != 0 then int.bor(p.caps, 5) else p.caps)
-      else if r != 0 and s != 0 and not keeps then int.band(p.caps, 2)
-      else if keeps and r != 0 and s != 0 then p.caps
-      else int.band(p.caps, int.bnot(1))
-    state.put_proc({ ...p, uid: r, euid: e, suid: s, caps: caps })
-    0
-  }
-}
-
-fn become_group(real: Int, effective: Int, saved: Int) -> Int = {
-  let p = state.us()
-  let allowed = (v: Int) => v == -1 or capable() or v == p.gid or v == p.egid or v == p.sgid
-  if not (allowed(real) and allowed(effective) and allowed(saved)) then -1
-  else {
-    state.put_proc({ ...p, gid: if real == -1 then p.gid else real, egid: if effective == -1 then p.egid else effective, sgid: if saved == -1 then p.sgid else saved })
-    0
-  }
-}
-
-fn one_id(id: Int, user_id: Bool) -> Int = {
-  let v = user.signed(id)
-  if user_id then (if capable() then become_user(v, v, v) else become_user(-1, v, -1))
-  else if capable() then become_group(v, v, v) else become_group(-1, v, -1)
-}
-
-fn both_ids(real: Int, effective: Int, user_id: Bool) -> Int = {
-  let r = user.signed(real)
-  let e = user.signed(effective)
-  let p = state.us()
-  let had = if user_id then p.uid else p.gid
-  let now = if e == -1 then (if user_id then p.euid else p.egid) else e
-  let saved = if r != -1 or (e != -1 and e != had) then now else -1
-  if user_id then become_user(r, e, saved) else become_group(r, e, saved)
-}
 
 fn fs_stats(ino: Int) -> Bytes = {
   let kind = if procfs.is(ino) then 40864 else 61267
@@ -800,13 +774,15 @@ fn limited(mut m: Buf, who: Int, which: Int, new: Int, old: Int) -> Int = {
   if which < 0 or which > 15 then -22
   else if new != 0 and not user.fits(m, new, 16) then -14
   else if p.pid == 0 then -3
-  else if p.pid != u.pid and not capable() and (p.uid != u.uid or p.euid != u.uid or p.suid != u.uid) then -1
+  // Neither another user's limits nor more than was allowed can be had without
+  // CAP_SYS_RESOURCE, which no container is given.
+  else if p.pid != u.pid and (p.uid != u.uid or p.euid != u.uid or p.suid != u.uid) then -1
   else {
     let s = user.long(m, new)
     let h = user.long(m, new + 8)
     if new != 0 and more(s, h) then -22
     else if new != 0 and which == 7 and more(h, 1048576) then -1
-    else if new != 0 and more(h, hard) and (which != 7 or not capable()) then -1
+    else if new != 0 and more(h, hard) then -1
     else {
       if new != 0 then {
         if which == 7 then state.put_proc({ ...p, files: s, hard: h })
@@ -990,6 +966,9 @@ fn epoll_wait(mut m: Buf, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -> 
 
 fn address_at(m: Span, at: Int, len: Int) -> Option[Bytes] = if len < 0 or len > 128 then none else if len == 0 then some(bytes.new()) else user.take(m, at, len)
 
+// Why there is no address at such a place.
+fn wrong_address(len: Int) -> Int = if len < 0 or len > 128 then -22 else -14
+
 fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
   if bytes.try_get_int(a, 0, U16Le) != some(1) or bytes.len(a) <= 2 or bits.byte(a, 2) == 0 then ok("")
   else match from(-100) {
@@ -1002,16 +981,16 @@ fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
 
 effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else match address_at(m, at, len) {
-    none => -22,
-    some(a) => if bytes.len(a) < 2 then -22
-      else if bytes.try_get_int(a, 0, U16Le) == some(1) and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
+    none => wrong_address(len),
+    some(a) => if bytes.len(a) < 2 or (socks.get(v.id).family == 1 and bytes.try_get_int(a, 0, U16Le) != some(1)) then -22
+      else if socks.get(v.id).family == 1 and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
         err(e) => state.errno(e),
         ok(dir) => match vfs.place(dir, vfs.text(a, 2, bytes.len(a) - 2)) {
           err(e) => state.errno(e),
           ok(p) => if p.ino != 0 then -98
+            else if socks.get(v.id).key != "" then -22
             else match vfs.create(p.dir, p.name, nodes.blank(nodes.socket(), int.band(511, int.bnot(state.us().umask))), state.now()) {
               err(e) => state.errno(e),
               ok(ino) => socks.bind(v.id, a, "u:${ino}"),
@@ -1024,10 +1003,9 @@ effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
 
 fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else match address_at(m, at, len) {
-    none => -22,
+    none => wrong_address(len),
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
       ok(key) => {
@@ -1040,12 +1018,11 @@ fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
 
 fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9
-  else if v.kind != state.socket_kind() then -88
+  if socket_of(fd) < 0 then socket_of(fd)
   else {
     let fd_room = state.free_fd(0)
     let r = if fd_room < 0 then fd_room else socks.accept(v.id)
-    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then blocked()
+    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20)
     else if r < 0 then r
     else {
       let new = files.added({ ...state.no_desc(), kind: state.socket_kind(), id: r, flags: int.bor(2, int.band(flags, 2048)), name: "socket" }, int.band(flags, state.cloexec()) != 0)
@@ -1059,8 +1036,9 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
 
 fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
   if not user.takes(m, len_at, 4) then -14
+  else if user.int32(m, len_at) < 0 then -22
   else {
-    let n = int.min(int.max(user.int32(m, len_at), 0), bytes.len(a))
+    let n = int.min(user.int32(m, len_at), bytes.len(a))
     if not user.give(m, at, bytes.slice(a, 0, n)) then -14
     else {
       user.set_u32(m, len_at, bytes.len(a))
@@ -1070,25 +1048,24 @@ fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
 
 fn socket_of(fd: Int) -> Int = {
   let v = state.file(fd)
-  if v.kind < 0 then -9 else if v.kind != state.socket_kind() then -88 else v.id
+  if v.kind < 0 or v.kind == state.path_kind() then -9 else if v.kind != state.socket_kind() then -88 else v.id
 }
 
 fn new_socket(family: Int, kind: Int, proto: Int) -> Int = {
   let base = int.band(kind, 15)
   if int.band(kind, int.bnot(526351)) != 0 then -22
-  else if not list.contains([1, 2, 10, 16], family) then -97
-  else if not list.contains([1, 2, 5], base) and not (family == 16 and base == 3) then -94
-  else if family != 1 and family != 16 and base == 5 then -94
-  else files.added({ ...state.no_desc(), kind: state.socket_kind(), id: socks.made(family, if family == 16 then 2 else base, proto), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }, int.band(kind, state.cloexec()) != 0)
+  else if socks.unmakeable(family, base, proto) != 0 then socks.unmakeable(family, base, proto)
+  else files.added({ ...state.no_desc(), kind: state.socket_kind(), id: socks.made(family, if family == 16 or base == 3 then 2 else base, proto), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }, int.band(kind, state.cloexec()) != 0)
 }
 
-fn socket_pair(mut m: Buf, family: Int, kind: Int, at: Int) -> Int = {
+fn socket_pair(mut m: Buf, family: Int, kind: Int, proto: Int, at: Int) -> Int = {
   let base = int.band(kind, 15)
   if int.band(kind, int.bnot(526351)) != 0 then -22
-  else if family != 1 then -95
   else if not user.takes(m, at, 8) then -14
+  else if socks.unmakeable(family, base, proto) != 0 then socks.unmakeable(family, base, proto)
+  else if family != 1 then -95
   else {
-    let (a, b) = socks.paired(1, base)
+    let (a, b) = socks.paired(1, if base == 3 then 2 else base)
     let v = { ...state.no_desc(), kind: state.socket_kind(), flags: int.bor(2, int.band(kind, 2048)), name: "socket" }
     let closing = int.band(kind, state.cloexec()) != 0
     let one = files.added({ ...v, id: a }, closing)
@@ -1102,15 +1079,73 @@ fn socket_pair(mut m: Buf, family: Int, kind: Int, at: Int) -> Int = {
   }
 }
 
+fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int = {
+  let wrong = socks.optionless(id, level, name, true)
+  // Names are given as they are; the rest are numbers, which IP takes as one
+  // byte as well.
+  let least = if (level == 6 and (name == 13 or name == 31)) or (level == 1 and name == 25) then 0 else if level == 1 or level == 6 then 4 else 1
+  let joins = name == 35 or name == 42
+  if len < least then -22
+  else if wrong != 0 then wrong
+  else if not user.fits(m, at, int.min(len, 4)) then -14
+  else if level == 0 and (joins or name == 36 or name == 45) then {
+    let wide = name >= 42
+    if len < (if wide then 136 else 8) then -22
+    else if not user.fits(m, at, if wide then 136 else 8) then -14
+    else if wide then (if user.at_u16(m, at + 8) != 2 then -99 else socks.membership(id, big_word(m, at + 12), user.word(m, at), joins))
+    else socks.membership(id, big_word(m, at), if len >= 12 then user.word(m, at + 8) else 0, joins)
+  }
+  else if level == 1 and (name == 20 or name == 21) then {
+    let (s, us) = (user.long(m, at), user.long(m, at + 8))
+    if len < 16 then -22
+    else if not user.fits(m, at, 16) then -14
+    else if us < 0 or us >= 1000000 then -33
+    else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
+  }
+  else socks.set_option(id, level, name, if len >= 4 then user.int32(m, at) else if len > 0 then user.at_u8(m, at) else 0)
+}
+
+// Waits on a socket for as long as it was told to: -11 once that is over.
+fn socket_waits(id: Int, name: Int) -> Int = {
+  let r = pause(socks.patience(id, name))
+  if r == 0 then -11 else r
+}
+
+// Four bytes as the network has them, the highest first.
+fn big_word(m: Span, at: Int) -> Int = list.range(0, 4) |> list.fold(0, (v, k) => v * 256 + user.at_u8(m, at + k))
+
+// The one interface there is, lo, as the ioctls of a socket tell of it.
+fn interface_asked(mut m: Buf, request: Int, at: Int) -> Int =
+  if not user.fits(m, at, 40) then -14
+  else if request == 35088 then (if user.word(m, at + 16) != 1 then -19 else if user.give(m, at, bytes.from_string("lo") + bytes.zeros(14)) then 0 else -14)
+  else if user.cstring(m, at) != some("lo") then -19
+  else {
+    let told = match request {
+      35123 => user.words([1]) + bytes.zeros(12),
+      35091 => bytes.from_list([73, 0]),
+      35093 => bytes.slice(socks.inet(2130706433, 0), 0, 16),
+      35099 => bytes.slice(socks.inet(4278190080, 0), 0, 16),
+      _ => user.words([65536]),
+    }
+    if user.give(m, at + 16, told) then 0 else -14
+  }
+
 fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
   let v = state.file(fd)
   let id = socket_of(fd)
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
   var done = state.me().done
-  var answer = -1000000
+  let whole = id > 0 and socks.get(id).kind == 2 and socks.get(id).family != 16
+  var answer = if whole and int.band(flags, 1) != 0 then -95
+    else if whole and count > socks.longest(socks.get(id)) then -90
+    else if socks.corks() or int.band(flags, 32768) != 0 then together(id, src, at, count, dest, key, flags, waits)
+    else -1000000
   while id > 0 and answer == -1000000 {
     let n = socks.send(id, src, at + done, count - done, dest, key, if done == 0 then fds else [])
-    if n == -11 then answer = if waits then blocked() else if done > 0 then done else -11
+    if n == -11 then {
+      let r = if waits then socket_waits(id, 21) else -11
+      answer = if r == -11 and done > 0 then done else r
+    }
     else if n < 0 then {
       if n == -32 and done == 0 and int.band(flags, 16384) == 0 then state.raise_on(state.tid(), 13, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
       answer = if done > 0 then done else n
@@ -1124,8 +1159,35 @@ fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds:
   if id < 0 then id else answer
 }
 
-fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
+// A message that more is to come after (MSG_MORE), or that comes after such a
+// one: its answer, or -1000000 where it is to be sent as any other.
+fn together(id: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, flags: Int, waits: Bool) -> Int = {
+  let s = socks.get(id)
+  let sends = id > 0 and (s.family == 2 or s.family == 10) and (s.kind == 2 or (s.stage == socks.connected() and not s.shut))
+  let open = sends and state.me().done == 0
+  if open and int.band(flags, 32768) != 0 and (s.kind == 1 or bytes.len(dest) > 0 or bytes.len(s.peer) > 0) then socks.corked(id, bytes.slice(src, at, at + count), dest, key)
+  else if not open or not socks.is_corked(id) then -1000000
+  else if s.kind == 2 then {
+    let added = socks.corked(id, bytes.slice(src, at, at + count), dest, key)
+    if added >= 0 then {
+      let _ = socks.let_out(id)
+    }
+    added
+  }
+  else if socks.let_out(id) then -1000000
+  else if waits then blocked()
+  else -11
+}
+
+// A message's header is not one: its name's length, or how many pieces it has.
+fn wrong_header(m: Span, at: Int) -> Int =
   if not user.fits(m, at, 56) then -14
+  else if user.long(m, at) != 0 and user.int32(m, at + 8) < 0 then -22
+  else if user.long(m, at + 24) < 0 or user.long(m, at + 24) > 1024 then -90
+  else 0
+
+fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
+  if wrong_header(m, at) != 0 then wrong_header(m, at)
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
     some(all) => {
@@ -1154,11 +1216,23 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
     },
   }
 
+// What a socket answers that is asked for what never comes to one here: bytes
+// sent ahead of the others (MSG_OOB), or errors kept in a line (MSG_ERRQUEUE).
+fn not_queued(fd: Int, flags: Int) -> Int = {
+  let s = socks.get(socket_of(fd))
+  if s.family != 1 and s.family != 16 and int.band(flags, 8192) != 0 then -11
+  else if int.band(flags, 1) == 0 then 0
+  else if s.kind == 1 then -22
+  else if s.family == 1 then -95
+  else 0
+}
+
 effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int, socks.Got) = {
   let v = state.file(fd)
   let id = socket_of(fd)
   if id < 0 then (id, socks.nothing_got(id))
   else if not user.takes(m, buf, count) then (-14, socks.nothing_got(-14))
+  else if not_queued(fd, flags) != 0 then (not_queued(fd, flags), socks.nothing_got(-11))
   else {
     let all = int.band(flags, 256) != 0 and socks.get(id).kind == 1 and int.band(flags, 2) == 0
     var done = if all then state.me().done else 0
@@ -1172,7 +1246,8 @@ effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int
     let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
     if got.count == -11 and waits then {
       if all then state.put_thread({ ...state.me(), done: done })
-      (blocked(), got)
+      let r = socket_waits(id, 20)
+      (if r == -11 and done > 0 then done else r, got)
     }
     else if got.count < 0 and done == 0 then (got.count, got)
     else {
@@ -1191,7 +1266,8 @@ effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at
 }
 
 effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
-  if not user.takes(m, at, 56) then -14
+  if wrong_header(m, at) != 0 then wrong_header(m, at)
+  else if not_queued(fd, flags) != 0 then not_queued(fd, flags)
   else match vector(m, user.long(m, at + 16), user.long(m, at + 24)) {
     none => -14,
     some(all) => {
@@ -1204,7 +1280,7 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
           let waits = int.band(state.file(fd).flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
           let g = if id < 0 then socks.nothing_got(id) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
           if g.count > 0 then scattered(m, all, b, g.count)
-          (if g.count == -11 and waits then blocked() else g.count, g)
+          (if g.count == -11 and waits then socket_waits(id, 20) else g.count, g)
         },
       }
       if n >= 0 then {
@@ -1306,19 +1382,31 @@ fn timer_set(mut m: Buf, fd: Int, flags: Int, new: Int, old: Int) -> Int = {
   }
 }
 
-fn interval(mut m: Buf, new: Int, old: Int) -> Int = {
-  let t = state.alarm(state.pid())
-  let left = if t.next == 0 then 0 else int.max(t.next - state.mono(), 1000)
+// The three timers a process has without making them: one by the clock and two
+// by the time it runs (tickers.almd).
+fn interval_shown(which: Int) -> Bytes = {
+  let t = if which == 0 then state.alarm(state.pid()) else tickers.work_timer(state.pid(), which)
+  let now = if which == 0 then state.mono() else tickers.worked(state.us(), which)
   let shown = (ns: Int) => user.longs([ns / 1000000000, ns % 1000000000 / 1000])
-  if old != 0 and not user.give(m, old, shown(t.every) + shown(left)) then -14
-  else if new == 0 then 0
-  else if not user.fits(m, new, 32) then -14
-  else {
-    let every = user.long(m, new) * 1000000000 + user.long(m, new + 8) * 1000
-    let first = user.long(m, new + 16) * 1000000000 + user.long(m, new + 24) * 1000
-    state.put_alarm(state.pid(), { next: if first == 0 then 0 else state.mono() + first, every: every, late: 0 })
-    state.stir()
-    0
+  shown(t.every) + shown(if t.next == 0 then 0 else int.max(t.next - now, 1000))
+}
+
+// The time at a struct timeval, or none for one that is not a time.
+fn micros_at(m: Span, at: Int) -> Option[Int] = {
+  let (s, us) = (user.long(m, at), user.long(m, at + 8))
+  if s < 0 or us < 0 or us >= 1000000 then none else some(int.min(s, 4000000000) * 1000000000 + us * 1000)
+}
+
+fn interval(mut m: Buf, which: Int, new: Int, old: Int) -> Int = {
+  let before = interval_shown(which)
+  match if new == 0 then (some(0), some(0)) else (micros_at(m, new), micros_at(m, new + 16)) {
+    (some(every), some(first)) => {
+      if which != 0 then tickers.set_work_timer(which, first, every)
+      else state.put_alarm(state.pid(), { next: if first == 0 then 0 else state.mono() + first, every: every, late: 0 })
+      state.stir()
+      if old != 0 and not user.give(m, old, before) then -14 else 0
+    },
+    _ => -22,
   }
 }
 
@@ -1352,7 +1440,7 @@ fn mark_right(ino: Int, name: String, want: Int) -> Int = {
     else 0
   }
   else if string.starts_with(name, "trusted.") then (if want == 2 then 1 else 61)
-  else if string.starts_with(name, "security.") and not procfs.is(ino) then (if want == 4 then 0 else if name == "security.capability" and capable() then 0 else 1)
+  else if string.starts_with(name, "security.") and not procfs.is(ino) then (if want == 4 then 0 else if name == "security.capability" and state.able(state.us(), 31) then 0 else 1)
   else 95
 }
 
@@ -1427,17 +1515,56 @@ fn mark_call(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int) -
 // What a pidfd names: a process, or below 0 a thread.
 fn process_of(fd: Int) -> Int = if state.file(fd).kind == state.process_kind() then state.file(fd).at else 0
 
+// The process whose directory in /proc is open: a way to name one that is
+// older than pidfds.
+fn process_or_directory(fd: Int) -> Int = {
+  let v = state.file(fd)
+  if v.kind == state.dir_kind() and procfs.is(v.ino) and procfs.entry_of(v.ino) == 1 and procfs.pid_of(v.ino) != 0 then procfs.pid_of(v.ino) else process_of(fd)
+}
+
+// Who has been waited for is told of by the pidfds that name it, with how it
+// ended.
+var FOLLOWED: Bool = false
+
+fn followed(p: Int, code: Int) -> Unit =
+  if FOLLOWED then for d in state.all_descs() {
+    let v = state.desc(d)
+    if v.kind == state.process_kind() and v.at == p then state.put_desc(d, { ...v, dir: code + 1 })
+  }
+
+// PIDFD_GET_INFO: who a pidfd names, and once it has been waited for how it
+// ended (PIDFD_INFO_EXIT).
+fn process_told(mut m: Buf, v: state.Desc, size: Int, at: Int) -> Int = {
+  let who = if v.at < 0 then 0 - v.at else v.at
+  let q = state.proc(if v.at < 0 then state.thread(who).pid else who)
+  let (owner, group) = rights.to_files(q)
+  let asked = user.long(m, at)
+  if size < 64 then -22
+  else if not user.fits(m, at, size) then -14
+  else if q.pid == 0 and (int.band(asked, 8) == 0 or v.dir == 0) then -3
+  else {
+    let all = if q.pid == 0 then user.longs([8, 0]) + bytes.zeros(44) + user.words([v.dir - 1])
+      else user.longs([7, 1]) + user.words([who, q.pid, q.ppid, q.uid, q.gid, q.euid, q.egid, q.suid, q.sgid, owner, group, 0])
+    if user.give(m, at, all) then 0 else -14
+  }
+}
+
 fn process_open(pid: Int, flags: Int) -> Int = {
   let one = int.band(flags, 128) != 0
   if pid <= 0 or int.band(flags, int.bnot(2176)) != 0 then -22
   else if state.thread(pid).tid == 0 and state.proc(pid).pid == 0 then -3
   else if not one and state.proc(pid).pid == 0 then -2
-  else files.added({ ...state.no_desc(), kind: state.process_kind(), id: state.new_id(), at: if one and state.proc(pid).pid == 0 then 0 - pid else pid, flags: int.band(flags, 2048) + 2, name: "anon_inode:[pidfd]" }, true)
+  else followed_by({ ...state.no_desc(), kind: state.process_kind(), id: state.new_id(), at: if one and state.proc(pid).pid == 0 then 0 - pid else pid, flags: int.band(flags, 2048) + 2, name: "anon_inode:[pidfd]" })
+}
+
+fn followed_by(v: state.Desc) -> Int = {
+  FOLLOWED = true
+  files.added(v, true)
 }
 
 fn root_moved(m: Span, at: Int) -> Int = match found(m, -100, at, true) {
   err(e) => state.errno(e),
-  ok(ino) => if not vfs.is_dir(ino) then -20 else if not vfs.may(vfs.node(ino), 1) then -13 else if not capable() then -1 else {
+  ok(ino) => if not vfs.is_dir(ino) then -20 else if not vfs.may(vfs.node(ino), 1) then -13 else if not state.able(state.us(), 18) then -1 else {
     aside.put(aside.rooted(), state.pid(), [ino])
     0
   },
@@ -1456,8 +1583,11 @@ fn here() -> String = {
 
 // The clock as the machine keeps it, which a guest may read and not turn.
 fn clock_state(mut m: Buf, at: Int) -> Int =
+  let modes = user.word(m, at)
   if not user.fits(m, at, 208) then -14
-  else if user.word(m, at) != 0 then -1
+  // ADJ_ADJTIME says how the offset it goes with is to be taken, or read.
+  else if int.band(modes, 32768) != 0 and int.band(modes, 1) == 0 then -22
+  else if modes != 0 and int.band(modes, 40960) != 40960 then -1
   else {
     let now = state.now()
     let b = user.longs([0, 0, 0, 0, 500000, 64, 2, 1, 32768000, now / 1000000000, now % 1000000000 / 1000, 10000]) + bytes.zeros(112)
@@ -1537,6 +1667,19 @@ fn held(m: Span, at: Int, len: Int) -> Bool = len >= 0 and at >= 0 and maps.ther
 let REFUSED: List[Int] = [18, 39, 40, 41, 42, 58, 60, 89, 97, 104, 105, 106, 112, 116, 142, 161, 162, 170, 217, 218, 219, 224, 225, 235, 236, 237, 238, 239, 241, 262, 265, 268, 272, 273, 280, 282, 294, 425, 426, 427, 428, 429, 430, 431, 432, 433, 438, 440, 442, 443, 450] + list.range(403, 424)
 
 fn ids_of(p: Int) -> state.Proc = if p == 0 then state.us() else state.proc(p)
+
+// The time a process's children took that it has waited for, and theirs.
+fn kin_spent(p: Int) -> (Int, Int) = {
+  let v = aside.row(aside.children_spent(), p)
+  (list.first(v) ?? 0, list.get(v, 1) ?? 0)
+}
+
+// A struct rusage: the time in the program, in the kernel, and the most memory
+// held, in kilobytes.
+fn usage(user_ns: Int, kernel_ns: Int, kilobytes: Int) -> Bytes = {
+  let time = (ns: Int) => [ns / 1000000000, ns % 1000000000 / 1000]
+  user.longs(time(user_ns) + time(kernel_ns) + [kilobytes]) + bytes.zeros(104)
+}
 
 fn words_at(m: Span, at: Int, n: Int) -> List[Int] = list.range(0, n) |> list.map((k) => user.word(m, at + k * 4))
 
@@ -1760,12 +1903,13 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   73 => poll(m, a0, a1, a2, a3),
   74 => if a2 != 8 or int.band(a3, int.bnot(526336)) != 0 then -22 else if not user.fits(m, a1, 8) then -14 else if user.signed(a0) >= 0 then {
     let v = state.file(a0)
-    if v.kind != state.signal_kind() then -22
+    if v.kind < 0 then -9
+    else if v.kind != state.signal_kind() then -22
     else {
       state.put_count(v.id, int.band(user.long(m, a1), unmaskable()))
       a0
     }
-  } else files.added({ ...state.no_desc(), kind: state.signal_kind(), id: counted_new(int.band(user.long(m, a1), unmaskable())), flags: int.band(a3, 2048), name: "anon_inode:[signalfd]" }, int.band(a3, state.cloexec()) != 0),
+  } else if user.signed(a0) != -1 then -9 else files.added({ ...state.no_desc(), kind: state.signal_kind(), id: counted_new(int.band(user.long(m, a1), unmaskable())), flags: int.band(a3, 2048), name: "anon_inode:[signalfd]" }, int.band(a3, state.cloexec()) != 0),
   78 => if a3 <= 0 then -22 else match linked_text(m, a0, a1) {
     err(e) => state.errno(e),
     ok(text) => {
@@ -1800,33 +1944,8 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else if user.give(m, a1, user.time_bytes(t.every) + user.time_bytes(if t.next == 0 then 0 else int.max(t.next - state.mono(), 0))) then 0 else -14
   },
   88 => if a2 != 0 and not user.fits(m, a2, 32) then -14 else if int.band(a3, int.bnot(4352)) != 0 then -22 else times_set(m, a0, a1, a2, a3),
-  90 => {
-    let version = user.word(m, a0)
-    if not list.contains([429392688, 537333798, 537396514], version) then {
-      if not user.give_word(m, a0, 537396514) then -14 else if a1 == 0 then 0 else -22
-    }
-    else if a1 == 0 then 0
-    else {
-      let caps = if capable() then 2818844155 else 0
-      var data = bytes.buf(if version == 429392688 then 12 else 24)
-      bytes.put_int(data, 0, caps, U32Le)
-      bytes.put_int(data, 4, if int.band(ids_of(user.int32(m, a0 + 4)).caps, 5) != 0 then 2818844155 else 0, U32Le)
-      if user.give(m, a1, data) then 0 else -14
-    }
-  },
-  91 => {
-    let p = state.us()
-    let effective = user.word(m, a1)
-    let permitted = user.word(m, a1 + 4)
-    if not user.fits(m, a0, 8) then -14
-    else if not list.contains([429392688, 537333798, 537396514], user.word(m, a0)) then -22
-    else if not user.fits(m, a1, if user.word(m, a0) == 429392688 then 12 else 24) then -14
-    else if permitted != 0 and int.band(p.caps, 5) == 0 then -1
-    else {
-      state.put_proc({ ...p, caps: int.bor(int.band(p.caps, 2), int.bor(if effective != 0 then 1 else 0, if permitted != 0 then 4 else 0)) })
-      0
-    }
-  },
+  90 => rights.told(m, a0, a1),
+  91 => rights.set(m, a0, a1),
   92 => if list.contains([0, 8, 131072, 131080, 4294967295], a0) then 0 else -1,
   96 => {
     state.put_thread({ ...state.me(), clear: a0 })
@@ -1834,13 +1953,8 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   101 => sleep_until(m, 1, 0, a0),
   115 => if a0 < 0 or a0 > 11 or a0 == 10 then -22 else if list.contains([3, 4, 5, 6], a0) then -95 else sleep_until(m, a0, a1, a2),
-  102 => {
-    let t = state.alarm(state.pid())
-    let shown = (ns: Int) => user.longs([ns / 1000000000, ns % 1000000000 / 1000])
-    if a0 < 0 or a0 > 2 then -22 else if a0 != 0 then (if user.give(m, a1, bytes.zeros(32)) then 0 else -14)
-    else if user.give(m, a1, shown(t.every) + shown(if t.next == 0 then 0 else int.max(t.next - state.mono(), 1000))) then 0 else -14
-  },
-  103 => if a1 != 0 and not user.fits(m, a1, 32) then -14 else if a0 < 0 or a0 > 2 then -22 else if a0 == 0 then interval(m, a1, a2) else 0,
+  102 => if a0 < 0 or a0 > 2 then -22 else if user.give(m, a1, interval_shown(a0)) then 0 else -14,
+  103 => if a1 != 0 and not user.fits(m, a1, 32) then -14 else if a0 < 0 or a0 > 2 then -22 else interval(m, a0, a1, a2),
   107 => tickers.made(m, a0, a1, a2),
   108 => tickers.asked(m, a0, a1),
   109 => tickers.missed(a0),
@@ -1851,11 +1965,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
       0 => state.now(),
       5 => state.now(),
       11 => state.now(),
-      2 => state.us().spent,
-      3 => state.us().spent,
+      2 => state.us().spent + state.us().served,
+      3 => state.us().spent + state.us().served,
       _ => state.mono(),
     }
-    if user.give(m, a1, user.time_bytes(if a0 < 0 then state.us().spent else ns)) then 0 else -14
+    if user.give(m, a1, user.time_bytes(if a0 < 0 then state.us().spent + state.us().served else ns)) then 0 else -14
   },
   114 => if a0 > 11 or a0 == 10 or (a0 < 0 and strange_clock(a0)) then -22 else if a1 == 0 or user.give(m, a1, user.longs([0, 1])) then 0 else -14,
   118 => turns.parameter(m, a0, a1),
@@ -1877,12 +1991,14 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   127 => if a0 < 0 then -22 else if turns.real(a0) == 0 then -3 else if user.give(m, a1, user.time_bytes(4000000)) then 0 else -14,
   132 => {
     let t = state.me()
+    let mode = int.band(user.word(m, a0 + 8), 2147483647)
     let here = cpu.xs(regs, 31)
     let on = t.alt != 0 and here > t.alt and here <= t.alt + t.alt_size
     if a1 != 0 and not user.give(m, a1, user.longs([t.alt, if t.alt == 0 then 2 else if on then 1 else 0, t.alt_size])) then -14
     else if a0 == 0 then 0
     else if not user.fits(m, a0, 24) then -14
     else if on then -1
+    else if mode > 2 then -22
     else {
       let off = int.band(user.word(m, a0 + 8), 2) != 0
       if not off and user.long(m, a0 + 16) < 2048 then -12
@@ -1898,25 +2014,27 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   136 => if a1 < 0 or a1 > 8 then -22 else if user.give(m, a0, bytes.slice(user.longs([int.band(int.bor(state.me().pending, state.us().pending), state.me().mask)]), 0, a1)) then 0 else -14,
   140 => turns.set_nice(a0, a1, user.signed(a2)),
   141 => turns.nice_of(a0, a1),
-  143 => both_ids(a0, a1, false),
-  144 => if user.signed(a0) == -1 then -22 else one_id(a0, false),
-  145 => both_ids(a0, a1, true),
-  146 => if user.signed(a0) == -1 then -22 else one_id(a0, true),
-  147 => become_user(user.signed(a0), user.signed(a1), user.signed(a2)),
+  143 => rights.both_ids(a0, a1, false),
+  144 => if user.signed(a0) == -1 then -22 else rights.one_id(a0, false),
+  145 => rights.both_ids(a0, a1, true),
+  146 => if user.signed(a0) == -1 then -22 else rights.one_id(a0, true),
+  147 => rights.become_user(user.signed(a0), user.signed(a1), user.signed(a2)),
   148 => if user.give_word(m, a0, state.us().uid) and user.give_word(m, a1, state.us().euid) and user.give_word(m, a2, state.us().suid) then 0 else -14,
-  149 => become_group(user.signed(a0), user.signed(a1), user.signed(a2)),
+  149 => rights.become_group(user.signed(a0), user.signed(a1), user.signed(a2)),
   150 => if user.give_word(m, a0, state.us().gid) and user.give_word(m, a1, state.us().egid) and user.give_word(m, a2, state.us().sgid) then 0 else -14,
-  151 => state.us().euid,
-  152 => state.us().egid,
+  151 => rights.file_user(a0),
+  152 => rights.file_group(a0),
   153 => {
-    let ticks = state.us().spent / 10000000
-    if a0 != 0 and not user.give(m, a0, user.longs([ticks, 0, 0, 0])) then -14 else state.mono() / 10000000
+    let (user_ns, kernel_ns) = kin_spent(state.pid())
+    let p = state.us()
+    if a0 != 0 and not user.give(m, a0, user.longs([p.spent, p.served, user_ns, kernel_ns] |> list.map((ns) => ns / 10000000))) then -14 else state.mono() / 10000000
   },
   154 => {
     let q = ids_of(a0)
     let group = if a1 == 0 then q.pid else a1
     if a1 < 0 then -22
     else if q.pid == 0 or (q.pid != state.pid() and q.ppid != state.pid()) then -3
+    else if q.pid != state.pid() and q.sid == state.us().sid and aside.first(aside.another_program(), q.pid) != 0 then -13
     else if q.sid == q.pid or q.sid != state.us().sid then -1
     else if group != q.pid and not list.any(state.all_procs(), (k) => state.proc(k).pgid == group and state.proc(k).sid == q.sid) then -1
     else {
@@ -1938,7 +2056,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     let groups = state.us().groups
     if a0 < 0 then -22 else if a0 == 0 then list.len(groups) else if a0 < list.len(groups) then -22 else if user.give(m, a1, user.words(groups)) then list.len(groups) else -14
   },
-  159 => if not capable() then -1 else if a0 < 0 or a0 > 65536 then -22 else if not user.fits(m, a1, a0 * 4) and a0 > 0 then -14 else {
+  159 => if not state.able(state.us(), 6) then -1 else if a0 < 0 or a0 > 65536 then -22 else if not user.fits(m, a1, a0 * 4) and a0 > 0 then -14 else {
     state.put_proc({ ...state.us(), groups: words_at(m, a1, a0) })
     0
   },
@@ -1953,16 +2071,16 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   164 => if a1 == 0 then -14 else limited(m, 0, a0, a1, 0),
   261 => limited(m, a0, a1, a2, a3),
   165 => if a0 < -1 or a0 > 1 then -22 else {
-    let spent = state.us().spent
-    let b = user.longs([spent / 1000000000, spent % 1000000000 / 1000, 0, 0, procfs.resident(state.us())]) + bytes.zeros(104)
-    if user.give(m, a1, b) then 0 else -14
+    let p = state.us()
+    let (user_ns, kernel_ns) = if a0 == -1 then kin_spent(p.pid) else (p.spent, p.served)
+    if user.give(m, a1, usage(user_ns, kernel_ns, procfs.resident(p))) then 0 else -14
   },
   166 => {
     let had = state.us().umask
     state.put_proc({ ...state.us(), umask: int.band(a0, 511) })
     had
   },
-  167 => personal(m, a0, a1, a2, a3),
+  167 => personal(m, a0, a1, a2, a3, a4),
   168 => {
     let first = a0 == 0 or user.give_word(m, a0, 0)
     let second = a1 == 0 or user.give_word(m, a1, 0)
@@ -1970,7 +2088,8 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   169 => {
     let ns = state.now()
-    if a0 == 0 or user.give(m, a0, user.longs([ns / 1000000000, ns % 1000000000 / 1000])) then 0 else -14
+    let told = a0 == 0 or user.give(m, a0, user.longs([ns / 1000000000, ns % 1000000000 / 1000]))
+    if told and (a1 == 0 or user.give(m, a1, bytes.zeros(8))) then 0 else -14
   },
   172 => state.pid(),
   173 => state.us().ppid,
@@ -1990,7 +2109,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if user.give(m, a0, b) then 0 else -14
   },
   198 => new_socket(a0, a1, a2),
-  199 => socket_pair(m, a0, a1, a3),
+  199 => socket_pair(m, a0, a1, a2, a3),
   200 => {
     let r = bind(m, a0, a1, a2)!
     r
@@ -2011,20 +2130,21 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if id < 0 then id else if socks.get(id).stage != socks.connected() then -107 else give_address(m, a1, a2, socks.get(id).peer)
   },
   206 => if not user.fits(m, a1, a2) then -14 else match address_at(m, a4, if a4 == 0 then 0 else a5) {
-    none => -22,
+    none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
       ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, [], a3),
     },
   },
   207 => receive_from(m, a0, a1, a2, a3, a4, a5)!,
-  208 => {
-    let id = socket_of(a0)
-    if id < 0 then id else if a3 != 0 and not user.fits(m, a3, int.min(a4, 4)) then -14 else socks.set_option(id, a1, a2, if a4 >= 4 then user.int32(m, a3) else if a4 > 0 then user.at_u8(m, a3) else 0)
-  },
+  208 => if socket_of(a0) < 0 then socket_of(a0) else option_set(m, socket_of(a0), a1, a2, a3, a4),
   209 => {
     let id = socket_of(a0)
-    if id < 0 then id else if not user.takes(m, a4, 4) then -14 else {
+    if id < 0 then id
+    else if not user.takes(m, a4, 4) then -14
+    else if user.int32(m, a4) < 0 then -22
+    else if socks.optionless(id, a1, a2, false) != 0 then socks.optionless(id, a1, a2, false)
+    else {
       let b = user.words(socks.option(id, a1, a2))
       let n = int.min(user.int32(m, a4), bytes.len(b))
       if user.give(m, a3, bytes.slice(b, 0, n)) and user.give_word(m, a4, n) then 0 else -14
@@ -2113,7 +2233,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   195 => sysv.memory_control(m, a0, a1, a2),
   196 => sysv.attach(m, a0, a1, a2),
   197 => sysv.detach(m, a0),
-  234 => maps.turned(m, a0, a1, a2, a3),
+  234 => if a2 == 0 and sysv.lost(m, a0, user.page(a1)) then -22 else maps.turned(m, a0, a1, a2, a3),
   263 => -22,
   264 => if int.band(a4, int.bnot(5632)) != 0 then -22 else match target(m, a0, a1, a4, int.band(a4, 1024) != 0) {
     err(e) => state.errno(e),
@@ -2124,7 +2244,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   290 => if a0 == 0 then 0 else -22,
   293 => restartable(m, a0, a1, a2, a3),
   424 => {
-    let who = process_of(a0)
+    let who = process_or_directory(a0)
     let info = user.take(m, a2, 128)
     let code = user.int32(m, a2 + 8)
     if int.band(a3, int.bnot(7)) != 0 or (a3 != 0 and list.contains([1, 2, 4], a3) == false) then -22
@@ -2138,7 +2258,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
       let q = state.proc(if who < 0 then state.thread(0 - who).pid else who)
       let what = if a2 == 0 then { code: if who < 0 then -6 else 0, pid: p.pid, uid: p.uid, value: 0 } else { code: code, pid: user.word(m, a2 + 16), uid: user.word(m, a2 + 20), value: user.long(m, a2 + 24) }
       if a2 != 0 and (code >= 0 or code == -6) and q.pid != p.pid then -1
-      else if not capable() and p.euid != q.uid and p.euid != q.suid and p.uid != q.uid and p.uid != q.suid then -1
+      else if not state.able(p, 5) and p.euid != q.uid and p.euid != q.suid and p.uid != q.uid and p.uid != q.suid then -1
       else {
         if a1 != 0 then {
           if who < 0 then state.raise_on(0 - who, a1, what) else state.raise_at(who, a1, what)
@@ -2153,7 +2273,20 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   444 => -95,
   445 => -95,
   446 => -95,
-  448 => if a1 != 0 then -22 else if process_of(a0) == 0 then -9 else if files.ended(process_of(a0)) then -3 else -22,
+  // The memory of a process that was killed is given back as it ends, so this
+  // waits for that; one that is not ending keeps its own.
+  448 => {
+    let who = process_of(a0)
+    let killed = int.band(state.proc(who).pending, state.sig_bit(9)) != 0
+    if a1 != 0 then -22
+    else if who == 0 then -9
+    else if files.ended(who) then (if state.me().done == 1 then 0 else -3)
+    else if not killed and state.me().done != 1 then -22
+    else {
+      state.put_thread({ ...state.me(), done: 1 })
+      blocked()
+    }
+  },
   451 => cached(m, a0, a1, a2, a3),
   453 => -95,
   // Docker answers this so that a C library makes its threads with clone, whose
@@ -2209,10 +2342,10 @@ fn moded(ino: Int, mode: Int) -> Int =
 
 fn given_to(ino: Int, uid: Int, gid: Int) -> Int = {
   let n = vfs.node(ino)
-  let p = state.us()
+  let p = rights.filer()
   if procfs.is(ino) then -1
   else if frozen(ino) then -30
-  else if not capable() and not (n.uid == p.euid and (uid == -1 or uid == n.uid) and (gid == -1 or vfs.in_group(p, gid))) then -1
+  else if not state.able(p, 0) and not (n.uid == p.euid and (uid == -1 or uid == n.uid) and (gid == -1 or vfs.in_group(p, gid))) then -1
   else changed(ino, (x) => { ...x, uid: if uid == -1 then x.uid else uid, gid: if gid == -1 then x.gid else gid, mode: if x.kind == nodes.regular() then int.band(x.mode, int.bnot(3072)) else x.mode })
 }
 
@@ -2223,9 +2356,17 @@ fn allowed(m: Span, fd: Int, at: Int, want: Int, flags: Int) -> Int = match targ
     if want == 0 then 0
     else if int.band(want, 2) != 0 and n.kind != nodes.character() and frozen(ino) then -30
     else {
-      state.put_proc({ ...p, euid: if int.band(flags, 512) != 0 then p.euid else p.uid, egid: if int.band(flags, 512) != 0 then p.egid else p.gid })
+      // Asked for the real user, whatever that user is trusted with counts.
+      let seen = aside.row(aside.to_files(), p.pid)
+      if int.band(flags, 512) == 0 then {
+        if seen != [] then aside.put(aside.to_files(), p.pid, [])
+        state.put_proc({ ...p, euid: p.uid, egid: p.gid, caps: if p.uid == 0 then rights.permitted(p) else 0 })
+      }
       let yes = vfs.may(n, want)
-      state.put_proc(p)
+      if int.band(flags, 512) == 0 then {
+        state.put_proc(p)
+        if seen != [] then aside.put(aside.to_files(), p.pid, seen)
+      }
       if yes then 0 else -13
     }
   },
@@ -2237,9 +2378,22 @@ effect fn moved(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -
   (_, err(e)) => state.errno(e),
 }
 
-fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
+// Sets a row of the caller's own to one number, or takes it away.
+fn noted(what: Int, who: Int, v: Int, usual: Int) -> Int = {
+  aside.put(what, who, if v == usual then [] else [v])
+  0
+}
+
+// How late a thread's sleep may end, now and when it asks for the usual.
+fn slack_of(t: Int) -> (Int, Int) = match aside.row(aside.slack(), t) {
+  [now, usual] => (now, usual),
+  _ => (50000, 50000),
+}
+
+fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
   let p = state.us()
   match op {
+    1 => if a1 < 0 or a1 > 64 then -22 else noted(aside.told_of_end(), p.pid, a1, 0),
     15 => match user.text_at(m, a1, 16) {
       some(b) => {
         state.put_thread({ ...state.me(), name: bytes.to_string_lossy(b) })
@@ -2259,27 +2413,41 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int) -> Int = {
       bytes.copy_from(name, shown, 0, 0, int.min(bytes.len(shown), 15))
       if user.give(m, a1, name) then 0 else -14
     },
-    2 => if a1 == 0 or user.give_word(m, a1, 0) then 0 else -14,
-    3 => 1,
-    7 => if int.band(p.caps, 2) != 0 then 1 else 0,
-    8 => {
-      state.put_proc({ ...p, caps: if a1 != 0 then int.bor(p.caps, 2) else int.band(p.caps, 5) })
-      0
-    },
-    23 => if a1 >= 0 and a1 <= 40 then 1 else -22,
+    2 => if user.give_word(m, a1, aside.first(aside.told_of_end(), p.pid)) then 0 else -14,
+    3 => 1 - aside.first(aside.undumped(), p.pid),
+    4 => if a1 != 0 and a1 != 1 then -22 else noted(aside.undumped(), p.pid, 1 - a1, 0),
+    7 => if rights.secure(p.pid, rights.keeps()) then 1 else 0,
+    8 => rights.kept(a1),
+    // Time is counted as it is spent, which is what 0 stands for.
+    13 => 0,
+    14 => if a1 == 0 then 0 else -22,
+    23 => rights.bounded(a1),
+    24 => rights.dropped(a1),
+    27 => rights.rest(p.pid).secure,
+    28 => rights.secured(a1),
+    47 => rights.ambient(a1, a2, a3, a4),
     21 => seccomp.mode(state.tid()),
     22 => if a1 == 1 then seccomp.asked(m, 0, 0, 0) else if a1 == 2 then seccomp.installed(m, a2, 0) else -22,
     38 => if a1 != 1 or a2 != 0 or a3 != 0 then -22 else {
       aside.put(aside.no_new_rights(), state.tid(), [1])
       0
     },
-    27 => 0,
-    30 => 50000,
-    37 => if user.give_word(m, a1, 0) then 0 else -14,
+    29 => {
+      let (_, usual) = slack_of(state.tid())
+      aside.put(aside.slack(), state.tid(), [if a1 <= 0 then usual else a1, usual])
+      0
+    },
+    30 => {
+      let (now, _) = slack_of(state.tid())
+      now
+    },
+    36 => noted(aside.takes_in(), p.pid, if a1 != 0 then 1 else 0, 0),
+    37 => if user.give_word(m, a1, aside.first(aside.takes_in(), p.pid)) then 0 else -14,
     39 => if a1 != 0 or a2 != 0 or a3 != 0 then -22 else aside.first(aside.no_new_rights(), state.tid()),
-    42 => 0,
-    47 => if a1 == 1 then 0 else 0,
-    _ => if list.contains([1, 4, 24, 28, 29, 36, 1398164801], op) then 0 else -22,
+    41 => if a2 != 0 or a3 != 0 or a4 != 0 then -22 else noted(aside.small_pages(), p.pid, if a1 != 0 then 1 else 0, 0),
+    42 => if a1 != 0 or a2 != 0 or a3 != 0 or a4 != 0 then -22 else aside.first(aside.small_pages(), p.pid),
+    1398164801 => 0,
+    _ => -22,
   }
 }
 
