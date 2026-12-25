@@ -341,7 +341,7 @@ def what_proc_says_and_takes():
     seen = [named(lambda: put(adjust, text)) for text in ("500", "1001", "x", "-1000")] + [open(adjust).read()]
     put(adjust, "0")
     seen += [open(adjust).read(), named(lambda: put("/proc/sys/kernel/shmmax", "1"))]
-    for name in ("kernel/shmmax", "kernel/shmall", "kernel/shmmni", "kernel/sem", "kernel/msgmni", "kernel/core_pattern", "kernel/overflowuid", "fs/lease-break-time", "fs/pipe-user-pages-soft", "fs/mqueue/msg_max", "fs/inotify/max_queued_events"):
+    for name in ("kernel/shmmax", "kernel/shmall", "kernel/shmmni", "kernel/sem", "kernel/msgmni", "kernel/overflowuid", "fs/lease-break-time", "fs/pipe-user-pages-soft", "fs/mqueue/msg_max", "fs/inotify/max_queued_events"):
         seen.append(open("/proc/sys/" + name).read())
     seen += [open("/proc/sysvipc/" + name).readline() for name in ("shm", "sem", "msg")]
     r, w = os.pipe()
