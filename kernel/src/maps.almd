@@ -853,10 +853,14 @@ fn resident(mut m: Buf, at: Int, len: Int, out: Int) -> Int = {
   }
 }
 
-fn place_of(a: Int) -> Int = {
+fn place_of(a: Int, own: Bool) -> Int = {
   let s = state.us().space
-  match list.find(state.space(s).regions, (r) => r.at <= a and a < r.at + r.size) {
+  // A word is at a multiple of 4, so the last bit tells one waited for as the
+  // process's own (FUTEX_PRIVATE_FLAG): Linux does not wake it by any other call.
+  let here = s * 281474976710656 + a
+  if own then here + 1
+  else match list.find(state.space(s).regions, (r) => r.at <= a and a < r.at + r.size) {
     some(r) => 4611686018427387904 + (if inode_of(r.object) != 0 then inode_of(r.object) * 2 + 1 else r.object * 2) * 17179869184 + r.off + a - r.at,
-    none => s * 4294967296 + a,
+    none => here,
   }
 }

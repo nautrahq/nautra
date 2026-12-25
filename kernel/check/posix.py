@@ -1711,6 +1711,64 @@ def memory_mapped_and_not_touched():
 
 
 @check
+def waking_more_or_fewer_than_wait():
+    libc = ctypes.CDLL(None, use_errno=True)
+    a, b = ctypes.c_uint(0), ctypes.c_uint(0)
+    ended = []
+
+    def call(at, op, *rest):
+        r = libc.syscall(98, at if at is None else ctypes.byref(at), op, *rest)
+        return r if r >= 0 else errno.errorcode[ctypes.get_errno()]
+
+    def waits():
+        ended.append(call(a, 128, 0, None))
+
+    said = []
+    for op in [129, 1]:
+        t = threading.Thread(target=waits)
+        t.start()
+        time.sleep(0.1)
+        said += [call(a, op, 0), call(a, op, 5)] if op == 129 else [call(a, 1, 1), call(a, 129, 1)]
+        t.join()
+    two = [threading.Thread(target=waits) for _ in range(2)]
+    for t in two:
+        t.start()
+    time.sleep(0.1)
+    said += [call(a, 131, 0, 7, ctypes.byref(a)), call(a, 131, 1, 7, ctypes.byref(b)), call(a, 129, 9), call(b, 129, 9)]
+    for t in two:
+        t.join()
+    # Nothing is read where it is only woken, if it is the process's own.
+    said += [call(None, 129, 1), call(None, 1, 1), call(None, 133, 0, 0, ctypes.byref(b), 1 << 28 | 3 << 12), b.value]
+    said += [call(a, 133, 0, 0, ctypes.byref(b), 5 << 28), call(a, 133, 0, 0, ctypes.byref(b), 6 << 24)]
+    return said, ended
+
+
+@check
+def a_pipe_whose_reader_goes_in_the_middle():
+    r, w = os.pipe()
+    seen = []
+    signal.signal(signal.SIGPIPE, lambda *_: seen.append(1))
+    threading.Timer(0.2, lambda: os.close(r)).start()
+    first = os.write(w, bytes(200000))
+    try:
+        os.write(w, b"x")
+    except BrokenPipeError:
+        return first, len(seen)
+
+
+@check
+def what_descriptors_say_they_are():
+    os.mkfifo("p")
+    opened = [os.open("p", os.O_RDWR), os.open("/dev/null", os.O_WRONLY), os.open("/dev/zero", os.O_RDONLY), os.pipe()[0], os.pipe()[1], os.eventfd(0), socket.socket().detach(), os.epoll_create() if hasattr(os, "epoll_create") else select.epoll().fileno()]
+    room = (ctypes.c_long * 15)()
+    kinds = []
+    for fd in opened[3:7]:
+        ctypes.CDLL(None).fstatfs(fd, room)
+        kinds.append((hex(room[0]), room[1], room[2], room[8], room[9]))
+    return [fcntl.fcntl(fd, fcntl.F_GETFL) for fd in opened[:7]], kinds
+
+
+@check
 def names_of_unix_sockets():
     a, b = socket.socketpair()
     server = socket.socket(socket.AF_UNIX)

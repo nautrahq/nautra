@@ -324,7 +324,7 @@ effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = {
     let n = files.write_some(d, src, at + done, count - done, if to >= 0 then to + done else to)!
     if n == -11 then answer = if waits then blocked() else if done > 0 then done else -11
     else if n < 0 then {
-      if n == -32 and done == 0 then state.raise_on(state.tid(), 13, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+      if n == -32 and (done == 0 or v.kind == state.pipe_kind()) then state.raise_on(state.tid(), 13, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
       answer = if done > 0 then done else n
     }
     else {
@@ -743,6 +743,14 @@ fn fs_stats(ino: Int) -> Bytes = {
   let kind = if procfs.is(ino) then 40864 else 61267
   user.longs([kind, 4096, 26214400, 20000000, 20000000, 6553600, 6000000, 0, 255, 4096, 4128, 0, 0, 0, 0])
 }
+
+// What fstatfs says: a pipe, a socket and the like are of file systems of their own.
+fn open_stats(v: state.Desc) -> Bytes =
+  if v.ino != 0 then fs_stats(v.ino)
+  else if v.kind == state.pipe_kind() then user.longs([1346981957, 4096, 0, 0, 0, 0, 0, 0, 255, 4096, 32, 0, 0, 0, 0])
+  else if v.kind == state.socket_kind() then user.longs([1397703499, 4096, 0, 0, 0, 0, 0, 0, 255, 4096, 32, 0, 0, 0, 0])
+  else if list.contains([state.event_kind(), state.timer_kind()], v.kind) then user.longs([151263540, 4096, 0, 0, 0, 0, 0, 0, 255, 4096, 32, 0, 0, 0, 0])
+  else fs_stats(v.ino)
 
 fn limit_of(p: state.Proc, which: Int) -> (Int, Int) = {
   let own = aside.row(aside.limits(), p.pid)
@@ -1895,7 +1903,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     ok(ino) => if user.give(m, a1, fs_stats(ino)) then 0 else -14,
     err(e) => state.errno(e),
   },
-  44 => if not state.is_open(a0) then -9 else if user.give(m, a1, fs_stats(state.file(a0).ino)) then 0 else -14,
+  44 => if not state.is_open(a0) then -9 else if user.give(m, a1, open_stats(state.file(a0))) then 0 else -14,
   45 => if a1 < 0 then -22 else match found(m, -100, a0, true) {
     err(e) => state.errno(e),
     ok(ino) => if vfs.is_dir(ino) then -21 else if vfs.node(ino).kind != nodes.regular() then -22 else if frozen(ino) then -30 else if not vfs.may(vfs.node(ino), 2) then -13 else if locks.is_run(ino) then -26 else {

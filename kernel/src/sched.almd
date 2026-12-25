@@ -336,9 +336,9 @@ fn lock_left(mut m: Buf, who: Int, entry: Int, off: Int) -> Unit = {
   let v = user.word(m, at)
   if user.takes(m, at, 4) and int.band(v, 1073741823) == who then {
     user.set_u32(m, at, int.bor(int.band(v, 2147483648), 1073741824))
-    if int.band(entry, 1) != 0 then given_on(m, at)
+    if int.band(entry, 1) != 0 then given_on(m, at, list.any(state.all_threads(), (id) => state.thread(id).futex == maps.place_of(at, true)))
     else if int.band(v, 2147483648) != 0 then {
-      let _ = futex_wake(maps.place_of(at), 1, all_bits())
+      let _ = futex_wake(maps.place_of(at, false), 1, all_bits())
     }
   }
 }
@@ -432,6 +432,9 @@ fn end_of(m: Span, at: Int, clock: Int) -> Result[Int, Int] =
     some(ns) => ok(int.max(if clock == 0 then state.mono() + ns - state.now() else ns, 1)),
   }
 
+// Whether the word is the process's own (FUTEX_PRIVATE_FLAG).
+fn own_word(flags: Int) -> Bool = int.band(flags, 128) != 0
+
 fn plain_word(flags: Int) -> Bool = int.band(flags, int.bnot(128)) == 2
 
 fn wait_two(m: Span, mut regs: Buf, at: Int, val: Int, bits: Int, flags: Int, timeout: Int, clock: Int) -> Int = match end_of(m, timeout, clock) {
@@ -440,13 +443,13 @@ fn wait_two(m: Span, mut regs: Buf, at: Int, val: Int, bits: Int, flags: Int, ti
     else if not user.fits(m, at, 4) then -14
     else if user.word(m, at) != val then -11
     else if until != 0 and until <= state.mono() then -110
-    else asleep(regs, maps.place_of(at), bits, at, until),
+    else asleep(regs, maps.place_of(at, own_word(flags)), bits, at, until),
 }
 
 fn wake_two(m: Span, at: Int, bits: Int, n: Int, flags: Int) -> Int =
   if not plain_word(flags) or bits <= 0 or bits > all_bits() or int.band(at, 3) != 0 then -22
   else if not user.fits(m, at, 4) then -14
-  else futex_wake(maps.place_of(at), user.signed(n), bits)
+  else futex_wake(maps.place_of(at, own_word(flags)), user.signed(n), bits)
 
 fn waiter(m: Span, at: Int) -> (Int, Int, Int) = (user.long(m, at), user.long(m, at + 8), user.word(m, at + 16))
 
@@ -461,7 +464,7 @@ fn wait_several(m: Span, mut regs: Buf, at: Int, n: Int, flags: Int, timeout: In
     else if list.any(all, ((v, a, _)) => user.word(m, a) != v) then -11
     else if until != 0 and until <= state.mono() then -110
     else {
-      SEVERAL[state.tid()] = all |> list.map(((_, a, _)) => maps.place_of(a))
+      SEVERAL[state.tid()] = all |> list.map(((_, a, f)) => maps.place_of(a, own_word(f)))
       asleep(regs, -1, all_bits(), at, until)
     }
   },
@@ -476,7 +479,7 @@ fn requeue_two(m: Span, at: Int, flags: Int, wakes: Int, moves: Int) -> Int =
     if not plain_word(f) or not plain_word(g) or int.band(int.bor(a, b), 3) != 0 then -22
     else if not user.fits(m, a, 4) or not user.fits(m, b, 4) then -14
     else if user.word(m, a) != v then -11
-    else futex_wake(maps.place_of(a), wakes, all_bits()) + requeued(maps.place_of(a), maps.place_of(b), moves)
+    else futex_wake(maps.place_of(a, own_word(f)), wakes, all_bits()) + requeued(maps.place_of(a, own_word(f)), maps.place_of(b, own_word(g)), moves)
   }
 
 fn requeued(from: Int, to: Int, most: Int) -> Int = {
@@ -494,7 +497,7 @@ fn requeued(from: Int, to: Int, most: Int) -> Int = {
 // A lock whose word holds its owner's number (FUTEX_LOCK_PI). One runs at a
 // time and none before another, so there is no priority to pass on; the word
 // and who has it next are as Linux keeps them.
-fn lock_owned(mut m: Buf, mut regs: Buf, at: Int, tries: Bool, until: Int) -> Int = {
+fn lock_owned(mut m: Buf, mut regs: Buf, at: Int, own: Bool, tries: Bool, until: Int) -> Int = {
   let v = user.word(m, at)
   let owner = int.band(v, 1073741823)
   let me = state.tid()
@@ -508,12 +511,12 @@ fn lock_owned(mut m: Buf, mut regs: Buf, at: Int, tries: Bool, until: Int) -> In
   else if until != 0 and until <= state.mono() then -110
   else {
     user.set_u32(m, at, int.bor(v, 2147483648))
-    asleep(regs, maps.place_of(at), 1, at, until)
+    asleep(regs, maps.place_of(at, own), 1, at, until)
   }
 }
 
-fn given_on(mut m: Buf, at: Int) -> Unit = {
-  let key = maps.place_of(at)
+fn given_on(mut m: Buf, at: Int, own: Bool) -> Unit = {
+  let key = maps.place_of(at, own)
   let died = int.band(user.word(m, at), 1073741824)
   let all = list.sort(state.all_threads()) |> list.filter((id) => state.thread(id).futex == key and state.thread(id).state == state.waiting())
   user.set_u32(m, at, int.bor(died, int.bor(list.first(all) ?? 0, if list.len(all) > 1 then 2147483648 else 0)))
@@ -536,20 +539,24 @@ fn futex_wake(key: Int, most: Int, bits: Int) -> Int = {
 
 fn all_bits() -> Int = 4294967295
 
+// How many to wake, of whom Linux wakes one even where none are asked for.
+fn one_at_least(n: Int) -> Int = int.max(user.signed(n), 1)
+
 fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int) -> Int = {
   let op = int.band(a1, 127)
   let val = int.band(a2, 4294967295)
   if not list.contains([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 13], op) then -38
   else if int.band(a0, 3) != 0 then -22
-  else if not user.fits(m, a0, 4) or (list.contains([6, 7, 8, 13], op) and not user.takes(m, a0, 4)) then -14
+  // One of the process's own (FUTEX_PRIVATE_FLAG) that is only woken is not looked at.
+  else if not (list.contains([1, 3, 5, 10], op) and int.band(a1, 128) != 0 and a0 >= 0 and a0 < abi.TASK_SIZE) and not user.fits(m, a0, 4) or (list.contains([6, 7, 8, 13], op) and not user.takes(m, a0, 4)) then -14
   else if op == 6 or op == 13 or op == 8 then match (if op == 8 then ok(0) else end_of(m, a3, if op == 6 or int.band(a1, 256) != 0 then 0 else 1)) {
     err(e) => 0 - e,
-    ok(until) => lock_owned(m, regs, a0, op == 8, until),
+    ok(until) => lock_owned(m, regs, a0, own_word(a1), op == 8, until),
   }
   else if op == 7 then {
     if int.band(user.word(m, a0), 1073741823) != state.tid() then -1
     else {
-      given_on(m, a0)
+      given_on(m, a0, own_word(a1))
       0
     }
   }
@@ -564,29 +571,30 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
         else if bits == 0 then -22
         else if ns >= 0 and until <= state.mono() then -110
         else {
-          asleep(regs, maps.place_of(a0), bits, a0, until)
+          asleep(regs, maps.place_of(a0, own_word(a1)), bits, a0, until)
         }
       },
     }
   }
-  else if op == 1 then futex_wake(maps.place_of(a0), user.signed(a2), all_bits())
-  else if op == 10 then (if int.band(a5, 4294967295) == 0 then -22 else futex_wake(maps.place_of(a0), user.signed(a2), int.band(a5, 4294967295)))
+  else if op == 1 then futex_wake(maps.place_of(a0, own_word(a1)), one_at_least(a2), all_bits())
+  else if op == 10 then (if int.band(a5, 4294967295) == 0 then -22 else futex_wake(maps.place_of(a0, own_word(a1)), one_at_least(a2), int.band(a5, 4294967295)))
   else if op == 3 or op == 4 then {
     if user.signed(a2) < 0 or user.signed(a3) < 0 then -22
     else if op == 4 and user.word(m, a0) != int.band(a5, 4294967295) then -11
     else if not user.fits(m, a4, 4) then -14
     else {
-      let from = maps.place_of(a0)
-      let to = maps.place_of(a4)
+      let from = maps.place_of(a0, own_word(a1))
+      let to = maps.place_of(a4, own_word(a1))
       let woke = futex_wake(from, user.signed(a2), all_bits())
       let moved = requeued(from, to, user.signed(a3))
-      woke + (if op == 4 then moved else 0)
+      woke + moved
     }
   }
   else if op == 5 then {
+    let code = int.band(a5, 4294967295)
     if not user.takes(m, a4, 4) then -14
+    else if int.band(int.bshr(code, 28), 7) > 4 or int.band(int.bshr(code, 24), 15) > 5 then -38
     else {
-      let code = int.band(a5, 4294967295)
       let what = int.band(int.bshr(code, 28), 7)
       let shifted = int.band(code, 2147483648) != 0
       let raw = int.band(int.bshr(code, 12), 4095)
@@ -603,7 +611,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
         _ => int.bxor(old, arg),
       }
       user.set_u32(m, a4, int.band(new, 4294967295))
-      let one = futex_wake(maps.place_of(a0), user.signed(a2), all_bits())
+      let one = futex_wake(maps.place_of(a0, own_word(a1)), one_at_least(a2), all_bits())
       let yes = match cmp {
         0 => old == against,
         1 => old != against,
@@ -612,7 +620,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
         4 => old > against,
         _ => old >= against,
       }
-      one + (if yes then futex_wake(maps.place_of(a4), a3, all_bits()) else 0)
+      one + (if yes then futex_wake(maps.place_of(a4, own_word(a1)), one_at_least(a3), all_bits()) else 0)
     }
   }
   else -38
@@ -1610,7 +1618,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             aside.gone(t1.tid)
             state.stir()
             if t1.clear != 0 and user.give_word(m, t1.clear, 0) then {
-              let _ = futex_wake(maps.place_of(t1.clear), 1, all_bits())
+              let _ = futex_wake(maps.place_of(t1.clear, false), 1, all_bits())
             }
             state.drop_thread(t1.tid)
             if t1.tid == state.pid() then state.put_proc({ ...state.us(), code: int.bshl(int.band(a0, 255), 8) })
@@ -1620,7 +1628,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let one = state.pid() == 1
             let t1 = state.me()
             if t1.clear != 0 and state.space(held).users > 1 and user.give_word(m, t1.clear, 0) then {
-              let _ = futex_wake(maps.place_of(t1.clear), 1, all_bits())
+              let _ = futex_wake(maps.place_of(t1.clear, false), 1, all_bits())
             }
             if tracing then say("${who} ${nr}(${a0})")!
             if counting and one then report()!
