@@ -1118,6 +1118,12 @@ fn path_key(m: Span, a: Bytes) -> Result[String, Int] =
     },
   }
 
+// The same where something is sent: what is connected is not looked for.
+fn key_to_send(m: Span, fd: Int, a: Bytes) -> Result[String, Int] = {
+  let s = socks.get(state.file(fd).id)
+  if s.family == 1 and s.kind != 2 then ok("") else path_key(m, a)
+}
+
 effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   let v = state.file(fd)
   if socket_of(fd) < 0 then socket_of(fd)
@@ -1232,9 +1238,10 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
   let wrong = socks.optionless(id, level, name, true)
   // Names are given as they are; the rest are numbers, which IP takes as one
   // byte as well.
-  let least = if (level == 6 and (name == 13 or name == 31)) or (level == 1 and name == 25) then 0 else if level == 1 or level == 6 then 4 else 1
+  let least = if (level == 6 and (name == 13 or name == 31)) or (level == 1 and name == 25) then 0 else if level == 1 or level == 6 or level == 41 then 4 else if level == 0 then 0 else 1
   let joins = name == 35 or name == 42
   if len < least then -22
+  else if ((level == 0 and joins) or (level == 41 and (name == 20 or name == 21))) and socks.get(id).kind == 1 and socks.get(id).family != 1 and len >= (if level == 0 then 8 else 20) then -71
   else if wrong != 0 then wrong
   else if not user.fits(m, at, int.min(len, 4)) then -14
   else if level == 0 and (joins or name == 36 or name == 45) then {
@@ -1360,7 +1367,7 @@ fn send_by(v: state.Desc, src: Bytes, at: Int, count: Int, dest: Bytes, key: Str
   let id = v.id
   let waits = int.band(v.flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
   var done = state.me().done
-  let whole = id > 0 and socks.get(id).kind == 2 and socks.get(id).family != 16
+  let whole = id > 0 and (socks.get(id).kind == 2 or (socks.get(id).kind == 5 and socks.get(id).stage == socks.connected())) and socks.get(id).family != 16
   var answer = if whole and int.band(flags, 1) != 0 then -95
     else if whole and count > socks.longest(socks.get(id)) then -90
     else if socks.holds_back(id) then together(id, src, at, count, dest, key, int.bor(flags, 32768), waits)
@@ -1423,7 +1430,7 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
       let there = control_len < ancillary.head() or user.fits(m, control_at, control_len)
       match if there then ancillary.read(m, control_at, control_len, socks.get(state.file(fd).id).family) else err(14) {
         err(e) => state.errno(e),
-        ok(said) => match path_key(m, a) {
+        ok(said) => match key_to_send(m, fd, a) {
           err(e) => state.errno(e),
           ok(key) => {
             let first = state.me().done == 0
@@ -1434,7 +1441,9 @@ fn send_message(m: Span, fd: Int, at: Int, flags: Int) -> Int =
                 send(fd, b, 0, bytes.len(b), a, key, said, flags)
               },
             }
-            if first and (n >= 0 or (n == blocked() and state.me().done > 0)) then for d in said.fds {
+            // Files sent on a stream with no bytes go nowhere.
+            let nowhere = n == 0 and socks.get(state.file(fd).id).kind == 1
+            if first and not nowhere and (n >= 0 or (n == blocked() and state.me().done > 0)) then for d in said.fds {
               state.put_desc(d, { ...state.desc(d), holders: state.desc(d).holders + 1 })
             }
             n
@@ -2391,7 +2400,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   206 => if not user.fits(m, a1, a2) then -14 else match address_at(m, a4, if a4 == 0 then 0 else a5) {
     none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
-    some(a) => match path_key(m, a) {
+    some(a) => match key_to_send(m, a0, a) {
       err(e) => state.errno(e),
       ok(key) => send(a0, user.span(m, a1, a1 + a2), 0, a2, a, key, socks.alone(), a3),
     },
@@ -2407,7 +2416,9 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else {
       // TCP_CONGESTION is a name, in sixteen bytes.
       let b = if a1 == 6 and a2 == 13 then bytes.from_string(if socks.option(id, 6, 13) == [1] then "reno" else "cubic") + bytes.zeros(if socks.option(id, 6, 13) == [1] then 12 else 11) else user.words(socks.option(id, a1, a2))
-      let n = int.min(user.int32(m, a4), bytes.len(b))
+      // A small number of IP is given as a byte where there is no room for four.
+      let tiny = a1 == 0 and user.int32(m, a4) > 0 and user.int32(m, a4) < 4 and (bytes.try_get_int(b, 0, I32Le) ?? -1) >= 0 and (bytes.try_get_int(b, 0, I32Le) ?? 256) < 256
+      let n = if tiny then 1 else int.min(user.int32(m, a4), bytes.len(b))
       if user.give(m, a3, bytes.slice(b, 0, n)) and user.give_word(m, a4, n) then 0 else -14
     }
   },

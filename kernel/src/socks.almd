@@ -75,7 +75,7 @@ fn cred() -> (Int, Int, Int) = (state.pid(), state.us().euid, state.us().egid)
 // Why no socket of a family, a kind and a protocol can be made, or 0.
 fn unmakeable(family: Int, kind: Int, proto: Int) -> Int =
   if not list.contains([1, 2, 10, 16], family) then -97
-  else if kind < 1 or kind > 10 or proto < 0 then -22
+  else if kind < 0 or kind > 10 or proto < 0 then -22
   else if family == 1 then (if proto > 1 then -93 else if list.contains([1, 2, 3, 5], kind) then 0 else -94)
   else if family == 16 then (if kind == 2 or kind == 3 then 0 else -94)
   // SCTP is there as a stream between processes here, and goes no further.
@@ -86,7 +86,7 @@ fn unmakeable(family: Int, kind: Int, proto: Int) -> Int =
 
 fn made(family: Int, kind: Int, proto: Int) -> Int = {
   let id = state.new_id()
-  SOCKS[id] = { ...nothing(), family: family, kind: kind, proto: proto, name: blank_name(family), cred: cred() }
+  SOCKS[id] = { ...nothing(), family: family, kind: kind, proto: proto, name: blank_name(family), cred: cred(), their: (0, 4294967295, 4294967295) }
   id
 }
 
@@ -177,16 +177,20 @@ fn covers(id: Int, to_six: Bool, ip: Int) -> Int = {
 fn holders(letter_of: String, port: Int) -> List[Int] = map.get(PORTS, "${letter_of}:${port}") ?? []
 
 fn at_port(letter_of: String, to: Bytes) -> Int = {
-  var best = 0
-  var found = 0
-  for id in holders(letter_of, port_of(to)) {
-    let n = covers(id, six(to), ip_of(to))
-    if n > best and (letter_of == "d" or letter_of == "l" or get(id).stage == listening()) then {
-      best = n
-      found = id
-    }
-  }
-  found
+  TURN = TURN + 1
+  let all = holders(letter_of, port_of(to)) |> list.filter((id) => letter_of == "d" or letter_of == "l" or get(id).stage == listening())
+  shared_by(all |> list.map((id) => (id, covers(id, six(to), ip_of(to)))), TURN)
+}
+
+var TURN: Int = 0
+
+// Of sockets, each with how well it suits, one of the best: those that share a port
+// (SO_REUSEPORT) take turns by turn, and of others the one bound last is it.
+fn shared_by(all: List[(Int, Int)], turn: Int) -> Int = {
+  let best = all |> list.fold(0, (acc, (_, n)) => int.max(acc, n))
+  let equal = if best == 0 then [] else all |> list.filter(((_, n)) => n == best) |> list.map(((id, _)) => id)
+  let sharing = equal |> list.filter((id) => (map.get(get(id).options, 65551) ?? 0) != 0)
+  if list.len(sharing) > 1 then list.get(sharing, turn % list.len(sharing)) ?? 0 else list.last(equal) ?? 0
 }
 
 // Who hears a datagram from from: of those at its port, one that is connected hears
@@ -194,17 +198,11 @@ fn at_port(letter_of: String, to: Bytes) -> Int = {
 fn listener_of(letter_of: String, to: Bytes, from: Bytes) -> Int = {
   let theirs = (id: Int) => port_of(get(id).peer) == port_of(from) and (ip_of(get(id).peer) == ip_of(from) or ip_of(get(id).peer) == 0)
   let all = holders(letter_of, port_of(to)) |> list.filter((id) => get(id).stage != connected() or bytes.len(get(id).peer) == 0 or theirs(id))
-  var best = 0
-  var found = 0
-  for id in all {
+  // What comes from one port goes to the same one of those that share theirs.
+  shared_by(all |> list.map((id) => {
     let n = covers(id, six(to), ip_of(to))
-    let sure = if n > 0 and get(id).stage == connected() then n + 4 else n
-    if sure > best then {
-      best = sure
-      found = id
-    }
-  }
-  found
+    (id, if n > 0 and get(id).stage == connected() then n + 4 else n)
+  }), port_of(from) * 40503 / 64 % 1024)
 }
 
 // When the last datagram a socket gave was given, for SIOCGSTAMP.
@@ -224,6 +222,11 @@ fn seen(family: Int, from: Bytes, port: Int) -> Bytes = {
   let ip = if here(ip_of(from)) and ip_of(from) == 0 then 2130706433 else ip_of(from)
   if family == 10 and not six(from) then mapped(ip, port) else said(family, ip, port)
 }
+
+// From an IPv6 address there is no way to an IPv4 one, nor the other way.
+fn no_way(s: Sock, to: Bytes) -> Int = if s.family == 10 and placed(s) and six(s.name) != six(to) then (if six(s.name) then -101 else -97) else 0
+
+fn to_many(ip: Int) -> Bool = grouped(ip) or ip == 4294967295
 
 // Whether a socket was bound to an address, kept among its options below them all
 // (and at -2 whether to a port). One that has an address only from what it is
@@ -324,11 +327,12 @@ fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
       0
     }
   }
-  else if bytes.len(address) < (if s.family == 10 then 28 else 16) then (if s.family == 10 and family == 2 then -97 else -22)
+  else if bytes.len(address) < (if s.family == 10 then 24 else 16) then -22
   // An address of no family is one of IPv4, if it is all addresses.
   else if family == 0 and s.family == 2 and four(address, 4) == 0 then bind(id, inet(0, port_of(address)), "")
   else if family != s.family then -97
-  else if not here(ip_of(address)) then -99
+  // A datagram socket may be bound to a group, or to all, to hear only what is sent there.
+  else if not here(ip_of(address)) and not (s.kind == 2 and to_many(ip_of(address))) then -99
   else {
     let port = if port_of(address) == 0 then free_port(s) else port_of(address)
     let new = { ...s, key: "${letter(s)}:${port}", name: ported(address, port), stage: int.max(s.stage, bound()), options: map.merge(s.options, map.from_list((if ip_of(address) != 0 then [(-1, 1)] else []) + (if port_of(address) != 0 then [(-2, 1)] else []))) }
@@ -371,7 +375,7 @@ fn listen(id: Int, backlog: Int) -> Int = {
         let opened = if ip == 0 and s.proto != 132 then net.listen(port_of(now.name)) else 0
         if opened > 0 then opened else 0
       }
-      SOCKS[id] = { ...now, stage: listening(), limit: if backlog < 0 then 4096 else int.min(backlog, 4096), door: door }
+      SOCKS[id] = { ...now, stage: listening(), their: if s.family == 1 then cred() else now.their, limit: if backlog < 0 then 4096 else int.min(backlog, 4096), door: door }
       if door != 0 and not list.contains(DOORS, id) then DOORS = DOORS + [id]
       0
     }
@@ -430,13 +434,13 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
       else SOCKS[id] = { ...s, peer: address, other: there, stage: connected() }
     }
     // From an IPv6 address there is no way to an IPv4 one, nor the other way.
-    else if s.family == 10 and placed(s) and six(s.name) != six(address) then wrong = if six(s.name) then -101 else -97
+    else if no_way(s, address) != 0 then wrong = no_way(s, address)
     else {
       if s.key == "" then {
         let _ = bind(id, if placed(s) then s.name else blank_name(s.family), "")
       }
       let now = get(id)
-      SOCKS[id] = { ...now, peer: address, name: name_towards(now, address, port_of(now.name)), stage: connected() }
+      SOCKS[id] = { ...now, peer: if s.family == 10 and family == 2 then seen(10, address, port_of(address)) else address, name: name_towards(now, address, port_of(now.name)), stage: connected() }
     }
     if wrong != 0 then wrong else if s.family == 1 and family != 0 and get(id).other == 0 then -111 else 0
   }
@@ -449,6 +453,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
   }
   else if s.stage == listening() then -22
   else if s.family != 1 and family != s.family then -97
+  else if no_way(s, address) != 0 then no_way(s, address)
   else {
     let ip = ip_of(address)
     let inside = s.family == 1 or here(ip)
@@ -456,7 +461,8 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
       let there = if s.family != 1 then at_port(letter(s), address)
         else map.get(KEYS, if path_key != "" then path_key else "a:" + names.text(bytes.slice(address, 2, bytes.len(address)))) ?? 0
       let server = get(there)
-      if there != 0 and s.family == 1 and server.kind != s.kind then -91
+      // A name of no file is looked for among sockets of the same kind.
+      if there != 0 and s.family == 1 and server.kind != s.kind then (if path_key == "" then -111 else -91)
       // A TCP socket that asks for its own address is connected to itself.
       else if there == 0 and s.kind == 1 and s.family != 1 and s.key != "" and port_of(address) == port_of(s.name) and (ip_of(s.name) == ip or ip_of(s.name) == 0) then {
         SOCKS[id] = { ...s, stage: connected(), other: id, name: name_towards(s, address, port_of(s.name)), peer: address }
@@ -476,8 +482,8 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         if s.family != 1 then SOCKS[id] = { ...s, name: name_towards(s, address, if s.key == "" then free_port(s) else port_of(s.name)) }
         let now = get(id)
         let new = made(server.family, server.kind, server.proto)
-        SOCKS[new] = { ...get(new), options: map.filter(server.options, (k, _) => k >= 0 and k < group_key(0)), stage: connected(), other: id, name: if s.family == 1 then server.name else seen(server.family, address, port_of(address)), peer: if s.family == 1 then now.name else seen(server.family, now.name, port_of(now.name)), cred: server.cred, their: cred() }
-        SOCKS[id] = { ...now, stage: connected(), other: new, peer: if s.family == 1 then server.name else address, options: map.remove(now.options, -3), their: server.cred }
+        SOCKS[new] = { ...get(new), options: map.filter(server.options, (k, _) => k >= 0 and k < group_key(0)), stage: connected(), other: id, name: if s.family == 1 then server.name else seen(server.family, address, port_of(address)), peer: if s.family == 1 then now.name else seen(server.family, now.name, port_of(now.name)), cred: server.cred, their: if s.family == 1 then cred() else (0, 4294967295, 4294967295) }
+        SOCKS[id] = { ...now, stage: connected(), other: new, peer: if s.family == 1 then server.name else address, options: map.remove(now.options, -3), their: if s.family == 1 then server.their else now.their }
         if tcp(s) then {
           agreed(id, new)
           counts("asked", 1)
@@ -578,7 +584,7 @@ type Cork = { data: Bytes, to: Bytes, key: String, until: Int }
 var CORKS: Map[Int, Cork] = map.new()
 
 // The longest message a socket sends whole.
-fn longest(s: Sock) -> Int = if s.family == 1 then 212960 else if s.family == 10 then 65527 else 65507
+fn longest(s: Sock) -> Int = if s.family == 1 then (map.get(s.options, 65543) ?? 212992) - 32 else if s.family == 10 then 65527 else 65507
 
 // Whether a socket is told to hold back what does not fill a segment (TCP_CORK).
 fn holds_back(id: Int) -> Bool = {
@@ -658,6 +664,7 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
   }
   else if s.shut then -32
   else if s.kind == 2 then datagram(id, s, bytes.slice(m, at, at + count), dest, path_key, said)
+  else if s.family == 1 and s.kind == 1 and s.stage != connected() and bytes.len(dest) > 0 then -95
   else if s.stage != connected() then (if s.stage == reset() or s.family != 1 or (s.stage == fresh() and s.other == 0 and s.host == 0 and bytes.len(s.peer) > 0) then -32 else -107)
   else if s.host != 0 then {
     let n = net.send(s.host, m, at, count)
@@ -675,7 +682,8 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
       }
     }
     else if o.ended and s.family == 1 then -32
-    else if s.family == 1 and bytes.len(dest) > 0 then -106
+    else if s.family == 1 and s.kind == 1 and bytes.len(dest) > 0 then -106
+    else if s.kind == 1 and count == 0 then 0
     else if s.kind == 5 then {
       if full(s, o, count) then -11
       else {
@@ -734,6 +742,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
       SOCKS[id] = { ...s, other: 0, stage: if s.key == "" then fresh() else bound() }
       0 - 111
     }
+    else if o.ended then -32
     else if full(s, o, bytes.len(data)) then -11
     else {
       arrived(s.other, { from: named(s), data: data, said: from_us(said, s, o) })
@@ -742,11 +751,13 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
   }
   else if bytes.len(to) == 0 then (if s.family == 1 then -107 else -89)
   else if s.family != 1 and port_of(to) == 0 then -22
+  else if s.family != 1 and no_way(s, to) != 0 then no_way(s, to)
+  else if s.family == 10 and s.stage == connected() and not six(s.name) and six(to) then -97
   else if s.family == 1 then {
     let key = if path_key != "" then path_key else "a:" + names.text(bytes.slice(to, 2, bytes.len(to)))
     match map.get(KEYS, key) {
       none => -111,
-      some(there) => if list.len(get(there).packets) >= 256 then -11 else {
+      some(there) => if get(there).ended then -32 else if list.len(get(there).packets) >= 256 then -11 else {
         arrived(there, { from: named(s), data: data, said: from_us(said, s, get(there)) })
         bytes.len(data)
       },
@@ -757,7 +768,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
       let _ = bind(id, blank_name(s.family), "")
     }
     let now = get(id)
-    let near = if here(ip_of(to)) then listener_of(letter(s), to, if ip_of(now.name) == 0 then inet(2130706433, port_of(now.name)) else now.name) else 0
+    let near = if here(ip_of(to)) then listener_of(letter(s), to, if ip_of(now.name) == 0 or to_many(ip_of(now.name)) then inet(2130706433, port_of(now.name)) else now.name) else 0
     let sent = {
       ...alone(),
       hops: if said.hops >= 0 then said.hops else hops_of(now),
@@ -765,7 +776,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
       to: to,
     }
     // A message to a group goes to all who joined it here, and no further.
-    let members = if grouped(ip_of(to)) then holders(letter(s), port_of(to)) |> list.filter((x) => map.contains(get(x).options, group_key(ip_of(to)))) else []
+    let members = if grouped(ip_of(to)) then holders(letter(s), port_of(to)) |> list.filter((x) => map.contains(get(x).options, group_key(ip_of(to))) and covers(x, false, ip_of(to)) > 0) else []
     if members != [] then {
       for there in members {
         arrived(there, { from: seen(get(there).family, inet(2130706433, 0), port_of(now.name)), data: data, said: sent })
@@ -777,7 +788,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
       // What there is no room for is lost.
       if s.family == 2 then counts("sent", 1)
       if held(o) > (map.get(o.options, 65544) ?? 212992) then (if o.family == 2 then counts("lost", 1))
-      else arrived(near, { from: seen(o.family, if ip_of(now.name) == 0 then to else now.name, port_of(now.name)), data: data, said: sent })
+      else arrived(near, { from: seen(o.family, if ip_of(now.name) == 0 then to else if to_many(ip_of(now.name)) then inet(2130706433, 0) else now.name, port_of(now.name)), data: data, said: sent })
       bytes.len(data)
     }
     else if port_of(to) == 53 then {
@@ -905,7 +916,49 @@ fn recv_guest(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool, lost: Bool) 
   g
 }
 
-fn from_buffer(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
+// The pieces of a unix stream from skip bytes on, with those nobody said anything beside.
+fn stretches(s: Sock, skip: Int) -> List[Piece] = {
+  var all: List[Piece] = []
+  var at = 0
+  for p in s.pieces |> list.filter_map((p) => if skip > 0 then past(p, skip) else some(p)) {
+    if p.ahead > at then all = all + [{ ahead: at, len: p.ahead - at, said: alone() }]
+    all = all + [p]
+    at = p.ahead + p.len
+  }
+  let end = waiting(s) - skip
+  if end > at then all + [{ ahead: at, len: end - at, said: alone() }] else all
+}
+
+// Receives from a unix stream: on through what others sent, unless who sends is to
+// be told (SO_PASSCRED) and is another, and no further than the first files.
+fn from_unix(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
+  let s = get(id)
+  let skip = if peek then int.max(looks_from(s), 0) else 0
+  let who = (p: Piece) => if p.said.cred == (0, 0, 0) then NOBODY else p.said.cred
+  let all = stretches(s, skip)
+  let first = (list.first(all) |> option.map(who)) ?? NOBODY
+  var n = 0
+  var files: List[Int] = []
+  var going = true
+  for p in all {
+    if going and (n < count or (count == 0 and p.ahead == 0)) and (not tells_who(s) or who(p) == first) then {
+      n = int.min(p.ahead + p.len, count)
+      files = p.said.fds
+      if files != [] then going = false
+    } else going = false
+  }
+  bytes.copy_from(m, s.buf, at, s.head + skip, n)
+  if not peek then {
+    let empty = s.head + n >= bytes.len(s.buf)
+    SOCKS[id] = { ...s, buf: if empty then bytes.new() else s.buf, head: if empty then 0 else s.head + n, pieces: list.filter_map(s.pieces, (p) => past(p, n)) }
+    if s.other != 0 then state.went(object(s.other))
+  }
+  looked(id, if peek then n else 0 - n)
+  let from = if s.other != 0 then named(get(s.other)) else if bytes.len(s.peer) > 2 then s.peer else bytes.new()
+  { count: n, from: from, said: { ...alone(), fds: if peek then list.map(files, (d) => state.held_again(d)) else files, cred: first }, size: n, whole: false }
+}
+
+fn from_buffer(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = if get(id).family == 1 then from_unix(id, m, at, count, peek) else {
   let s = get(id)
   let skip = if peek then int.max(looks_from(s), 0) else 0
   let most = int.min(count, waiting(s) - skip)
@@ -1243,6 +1296,14 @@ fn set_option(id: Int, level: Int, name: Int, value: Int) -> Int =
     18 => if value < 0 then -22 else kept_option(id, 393234, value),
     _ => kept_option(id, 393216 + name, value),
   }
+  // IP_TTL, and IPV6_UNICAST_HOPS: -1 for the usual.
+  else if level == 0 and name == 2 then (if value != -1 and (value < 1 or value > 255) then -22 else kept_option(id, 2, if value == -1 then 64 else value))
+  else if level == 41 and name == 16 then (if value < -1 or value > 255 then -22 else kept_option(id, 2686992, if value == -1 then 64 else value))
+  // IP_TOS is a byte, whose last two bits are a stream's own; and IPV6_TCLASS.
+  else if level == 0 and name == 1 then kept_option(id, 1, if get(id).kind == 1 then int.band(value, 252) else int.band(value, 255))
+  else if level == 41 and name == 67 then (if value < -1 or value > 255 then -22 else kept_option(id, 2687043, int.max(value, 0)))
+  // IP_MULTICAST_TTL and IPV6_MULTICAST_HOPS.
+  else if (level == 0 and name == 33) or (level == 41 and name == 18) then (if value < -1 or value > 255 then -22 else kept_option(id, level * 65536 + name, if value == -1 then 1 else value))
   // IP_MTU_DISCOVER and its like for IPv6.
   else if (level == 0 and name == 10) or (level == 41 and name == 23) then (if value < 0 or value > 5 then -22 else kept_option(id, level * 65536 + name, value))
   // IPV6_MULTICAST_IF: there is one interface.
@@ -1352,7 +1413,7 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
   else if level == 6 and name == 12 then [kept ?? 1]
   else if (level == 0 and name == 10) or (level == 41 and name == 23) then [kept ?? 1]
   else if level == 6 and name == 11 then [state_of(s), 0, if s.stage == connected() then 201000 else 1000000, 0, segment(s), if s.stage == connected() then segment(s) else 536, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65535, 65483, if s.stage == connected() then 50 else 0, if s.stage == connected() then 25 else 250000, 2147483647, 10, 65483, 3, 0, 65495, 0]
-  else if level == 0 and name == 2 then [hops_of(s)]
+  else if level == 0 and name == 2 then [kept ?? 64]
   else if level == 41 and name == 16 then [hops_of(s)]
   // To a group: one hop, and to the sender too.
   else if (level == 0 and (name == 33 or name == 34)) or (level == 41 and (name == 18 or name == 19)) then [kept ?? 1]
