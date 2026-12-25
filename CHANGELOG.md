@@ -72,6 +72,10 @@ Releases before this file was started are described on the
 
 ### Changed
 
+- In a Linux guest `fork` no longer copies a process's memory: the two share
+  it until one writes. A Python process of 30 MB forks in 0.2 ms rather than
+  0.9, and 200 such processes at once take 470 MiB, where they did not fit in
+  2 GiB. What the kernel keeps for each process went from some 3 MB to 0.2.
 - Linux programs run faster: making and serving a Rails application takes
   about a fifth less time, and compiling one large C file with GCC a quarter
   less. A guest's function call is now a call in the translated code too, and
