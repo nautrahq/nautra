@@ -21,15 +21,15 @@ bind05
 brk01
 brk02
 capget01
-- capget02
+capget02
 capset01
-- capset02
+capset02
 capset03
 capset04
 cachestat02
 cachestat05
 chdir02
-- chdir04
+chdir04
 chmod01
 chmod03
 chmod05
@@ -41,13 +41,13 @@ chown03
 chown05
 chroot01
 chroot02
-- chroot03
+chroot03
 chroot04
 clock_getres01
-- clock_nanosleep01
+clock_nanosleep01
 clock_nanosleep04
 clock_gettime01
-- clock_gettime02
+clock_gettime02
 clock_gettime04
 clone01
 clone02
@@ -64,7 +64,7 @@ close01
 close02
 close_range02
 confstr01
-- connect01
+connect01
 connect02
 connect03
 creat01
@@ -101,7 +101,7 @@ epoll_ctl05
 epoll_ctl06
 epoll_ctl07
 epoll_wait01
-- epoll_wait03
+epoll_wait03
 epoll_wait04
 epoll_wait05
 epoll_wait06
@@ -116,7 +116,7 @@ epoll_wait15
 epoll_wait16
 epoll_pwait01
 epoll_pwait02
-- epoll_pwait04
+epoll_pwait04
 epoll_pwait05
 epoll_pwait06
 eventfd01
@@ -134,7 +134,7 @@ execlp01
 execv01
 execve01
 execve02
-- execve03
+execve03
 execve04
 execve05
 execve06
@@ -147,7 +147,7 @@ exit_group01
 faccessat01
 faccessat02
 faccessat201
-- faccessat202
+faccessat202
 fallocate02
 fallocate03
 posix_fadvise01
@@ -167,7 +167,7 @@ fchmod03
 fchmod04
 fchmod05
 fchmodat01
-- fchmodat02
+fchmodat02
 fchmodat2_02
 fchown01
 fchown02
@@ -195,8 +195,8 @@ fcntl10
 fcntl10_64
 fcntl11
 fcntl11_64
-- fcntl13
-- fcntl13_64
+fcntl13
+fcntl13_64
 fcntl15
 fcntl15_64
 fcntl16
@@ -278,7 +278,7 @@ ftruncate03
 ftruncate03_64
 getcontext01
 getcpu01
-- getcpu02
+getcpu02
 getcwd01
 getcwd02
 getcwd03
@@ -301,7 +301,7 @@ gethostname02
 getitimer01
 getitimer02
 getpagesize01
-- getpeername01
+getpeername01
 getpgid01
 getpgid02
 getpgrp01
@@ -340,9 +340,9 @@ gettimeofday02
 getuid01
 getuid03
 getxattr01
-- ioctl01
+ioctl01
 ioctl07
-- ioctl10
+ioctl10
 ioctl_ns02
 ioctl_ns03
 ioctl_ns04
@@ -354,7 +354,7 @@ inotify01
 inotify02
 inotify04
 inotify05
-- inotify09
+inotify09
 inotify10
 inotify11
 inotify12
@@ -369,7 +369,7 @@ io_destroy02
 io_getevents01
 io_getevents02
 io_pgetevents01
-- io_pgetevents02
+io_pgetevents02
 io_setup01
 io_setup02
 io_submit01
@@ -388,7 +388,7 @@ kill12
 lchown01
 lchown01_16
 link02
-- link04
+link04
 link05
 linkat01
 listen01
@@ -426,43 +426,43 @@ mknodat01
 mlock01
 mlock03
 mlock04
-- mlock05
+mlock05
 - mlock201
-- mlock203
+mlock203
 mmap01
 mmap02
 mmap03
-- mmap04
-- mmap05
-- mmap06
-- mmap08
+mmap04
+mmap05
+mmap06
+mmap08
 mmap09
 - mmap12
-- mmap13
-- mmap14
-- mmap15
+mmap13
+mmap14
+mmap15
 mmap17
-- mmap18
+mmap18
 mmap19
-- mmap20
+mmap20
 mmap21_01
 mmap21_02
-- mprotect01
-- mprotect02
-- mprotect03
-- mprotect04
+mprotect01
+mprotect02
+mprotect03
+mprotect04
 mprotect05
 mq_notify01
 mq_notify02
 mq_notify03
-- mq_timedreceive01
-- mq_timedsend01
+mq_timedreceive01
+mq_timedsend01
 mq_unlink01
 mremap01
 mremap02
-- mremap03
+mremap03
 mremap04
-- mremap05
+mremap05
 mremap06
 mremap08
 mremap09
@@ -487,11 +487,11 @@ msgsnd05
 msgsnd06
 msync01
 msync02
-- msync03
+msync03
 munlock01
-- munlock02
-- munlockall01
-- munmap01
+munlock02
+munlockall01
+munmap01
 munmap03
 - nanosleep01
 nanosleep02
@@ -507,7 +507,7 @@ open02
 open03
 open06
 open07
-- open08
+open08
 open09
 open10
 open11
@@ -517,18 +517,18 @@ openat01
 openat03
 openat201
 openat202
-- openat203
-- mincore01
+openat203
+mincore01
 mincore02
-- mincore03
+mincore03
 mincore04
-- mincore05
-- madvise02
+mincore05
+madvise02
 madvise03
 madvise05
-- madvise10
+madvise10
 - madvise12
-- madvise13
+madvise13
 newuname01
 pathconf01
 pathconf02
@@ -562,7 +562,7 @@ poll03
 poll04
 ppoll01
 prctl01
-- prctl02
+prctl02
 prctl03
 prctl05
 prctl07
@@ -574,19 +574,19 @@ pread02
 pread02_64
 preadv01
 preadv01_64
-- preadv02
-- preadv02_64
+preadv02
+preadv02_64
 preadv201
 preadv201_64
-- preadv202
-- preadv202_64
+preadv202
+preadv202_64
 profil01
 process_mrelease01
 process_mrelease02
-- process_vm_readv01
+process_vm_readv01
 process_vm_readv02
 process_vm_readv03
-- process_vm_writev01
+process_vm_writev01
 process_vm_writev02
 - pselect01
 - pselect01_64
@@ -610,14 +610,14 @@ pwrite03_64
 pwrite04_64
 pwritev01
 pwritev01_64
-- pwritev02
-- pwritev02_64
+pwritev02
+pwritev02_64
 pwritev201
 pwritev201_64
-- pwritev202
-- pwritev202_64
+pwritev202
+pwritev202_64
 read01
-- read02
+read02
 read03
 read04
 readahead01
@@ -626,13 +626,13 @@ readlink03
 readlinkat01
 readlinkat02
 readv01
-- readv02
+readv02
 realpath01
 recv01
-- recvfrom01
+recvfrom01
 recvmsg01
 recvmsg02
-- recvmmsg01
+recvmmsg01
 remap_file_pages01
 remap_file_pages02
 removexattr01
@@ -669,16 +669,16 @@ sched_getscheduler02
 sched_setscheduler01
 sched_setscheduler02
 sched_yield01
-- sched_setaffinity01
-- sched_getaffinity01
-- sched_setattr02
+sched_setaffinity01
+sched_getaffinity01
+sched_setattr02
 sched_getattr02
 select01
-- select03
+select03
 select04
 semctl01
 semctl02
-- semctl03
+semctl03
 semctl04
 semctl05
 semctl07
@@ -687,7 +687,7 @@ semget01
 semget02
 semget05
 semop01
-- semop02
+semop02
 semop03
 semop04
 semop05
@@ -697,8 +697,8 @@ sendfile02
 sendfile02_64
 sendfile03
 sendfile03_64
-- sendfile04
-- sendfile04_64
+sendfile04
+sendfile04_64
 sendfile05
 sendfile05_64
 sendfile06
@@ -730,7 +730,7 @@ setegid01
 setegid02
 setgroups01
 setgroups02
-- setgroups03
+setgroups03
 setitimer01
 setitimer02
 setpgid01
@@ -762,7 +762,7 @@ setreuid07
 setrlimit02
 setrlimit03
 setrlimit04
-- setrlimit05
+setrlimit05
 setrlimit06
 setsid01
 setsockopt01
@@ -772,7 +772,7 @@ setuid01
 setuid03
 setuid04
 setxattr02
-- shmat01
+shmat01
 shmat02
 shmat03
 shmat04
@@ -783,7 +783,7 @@ shmctl04
 shmctl05
 shmctl07
 shmctl08
-- shmdt01
+shmdt01
 shmdt02
 shmget03
 shmget04
@@ -803,11 +803,11 @@ signalfd01
 signalfd02
 signalfd4_01
 signalfd4_02
-- sigpending02
+sigpending02
 sigprocmask01
 sigrelse01
 sigsuspend01
-- sigsuspend02
+sigsuspend02
 sigtimedwait01
 sigwait01
 sigwaitinfo01
@@ -815,7 +815,7 @@ socket01
 socket02
 socketpair01
 socketpair02
-- sockioctl01
+sockioctl01
 splice01
 splice02
 splice03
@@ -830,17 +830,17 @@ stat01
 stat01_64
 stat02
 stat02_64
-- stat03
-- stat03_64
-- statfs02
-- statfs02_64
+stat03
+stat03_64
+statfs02
+statfs02_64
 statfs03
 statfs03_64
-- statvfs02
+statvfs02
 stime02
 string01
 symlink02
-- symlink03
+symlink03
 symlink04
 symlinkat01
 sync_file_range01
@@ -848,7 +848,7 @@ syscall01
 syscall02
 sysconf01
 sysinfo01
-- sysinfo02
+sysinfo02
 tgkill01
 tgkill02
 tgkill03
@@ -858,10 +858,10 @@ times03
 timerfd01
 timerfd02
 timerfd_create01
-- timerfd_gettime01
-- timerfd_settime01
-- timerfd_settime02
-- timer_create02
+timerfd_gettime01
+timerfd_settime01
+timerfd_settime02
+timer_create02
 timer_create03
 timer_delete02
 timer_getoverrun01
@@ -871,15 +871,15 @@ tkill01
 tkill02
 truncate02
 truncate02_64
-- truncate03
-- truncate03_64
+truncate03
+truncate03_64
 ulimit01
 umask01
 uname01
-- uname02
+uname02
 uname04
 unlink05
-- unlink07
+unlink07
 unlink08
 unlinkat01
 utime07
@@ -919,24 +919,24 @@ waitid10
 waitid11
 write01
 write02
-- write03
+write03
 write04
-- write05
+write05
 write06
-- writev01
-- writev02
-- writev05
+writev01
+writev02
+writev05
 writev06
-- writev07
+writev07
 - futex_cmp_requeue01
 futex_cmp_requeue02
-- futex_cmp_requeue03
+futex_cmp_requeue03
 futex_wait01
 futex_wait02
 futex_wait03
 futex_wait04
 - futex_wait05
-- futex_wait06
+futex_wait06
 futex_wait07
 futex_waitv01
 futex_waitv02
@@ -944,13 +944,13 @@ futex_waitv03
 futex_wake01
 futex_wake02
 futex_wake03
-- futex_wake05
+futex_wake05
 futex_wait_bitset01
-- memfd_create01
+memfd_create01
 memfd_create02
 memfd_create04
 copy_file_range03
 statx01
 statx02
-- statx03
+statx03
 membarrier01
