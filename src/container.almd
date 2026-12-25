@@ -19,7 +19,7 @@ let DOCKER_LAYER = "application/vnd.docker.image.rootfs.diff.tar.gzip"
 
 let IN_IMAGE = "app"
 
-fn default_base(version: String) -> String = "ghcr.io/aid-on/nautra:${version}"
+fn default_base(version: String) -> String = "ghcr.io/nautrahq/nautra:${version}"
 
 fn is_path(image: String) -> Bool =
   string.ends_with(image, ".wasm") or string.starts_with(image, "./") or string.starts_with(image, "../") or string.starts_with(image, "/")

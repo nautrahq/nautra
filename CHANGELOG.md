@@ -7,6 +7,8 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-25
+
 ### Added
 
 - Every line of an `--audit` file carries `v`, the version of its format,
@@ -76,6 +78,10 @@ Releases before this file was started are described on the
   it until one writes. A Python process of 30 MB forks in 0.2 ms rather than
   0.9, and 200 such processes at once take 470 MiB, where they did not fit in
   2 GiB. What the kernel keeps for each process went from some 3 MB to 0.2.
+- **Breaking.** The container image and the example image are published as
+  `ghcr.io/nautrahq/nautra` and `ghcr.io/nautrahq/hello` from this version on,
+  and `nautra build --platform` starts from the first. Versions up to 0.8.0
+  stay under `ghcr.io/aid-on`.
 - Linux programs run faster: making and serving a Rails application takes
   about a fifth less time, and compiling one large C file with GCC a quarter
   less. A guest's function call is now a call in the translated code too, and

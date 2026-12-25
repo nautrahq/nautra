@@ -14,6 +14,6 @@ containers the same.
 | [agentcore](agentcore/) | linux/arm64 | an agent behind `[invoke]` on 8080 |
 | [cloudflare](cloudflare/) | linux/amd64 | tools behind `[mcp]` on 8000 |
 
-Both start from `ghcr.io/aid-on/nautra`, which is published for both
+Both start from `ghcr.io/nautrahq/nautra`, which is published for both
 architectures, and add a composition file and the `.wasm` files it names.
 Build the example guests first: `bash scripts/build-examples.sh`.

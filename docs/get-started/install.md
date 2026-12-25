@@ -8,7 +8,7 @@ nothing to run as root.
 | Linux x86-64 | `nautra-linux-x86_64.tar.gz`, linked statically |
 | Linux arm64 | `nautra-linux-aarch64.tar.gz`, linked statically |
 | macOS arm64 (Apple silicon) | `nautra-macos-aarch64.tar.gz` |
-| any of the above, in a container | `ghcr.io/aid-on/nautra:X.Y.Z` (linux/amd64, linux/arm64) |
+| any of the above, in a container | `ghcr.io/nautrahq/nautra:X.Y.Z` (linux/amd64, linux/arm64) |
 
 macOS on Intel and Windows have no release. On macOS on Intel, build from
 source.
@@ -16,7 +16,7 @@ source.
 ## With the install script
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.8.0
+curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.9.0
 ```
 
 The script downloads the archive for this machine from the
@@ -25,7 +25,7 @@ against the release's checksum list, and puts `nautra` in `~/.local/bin`.
 Set `NAUTRA_INSTALL_DIR` to put it somewhere else:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sudo NAUTRA_INSTALL_DIR=/usr/local/bin sh -s -- 0.8.0
+curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sudo NAUTRA_INSTALL_DIR=/usr/local/bin sh -s -- 0.9.0
 ```
 
 Without a version the script installs the release marked *latest*. Releases
@@ -52,7 +52,7 @@ run on: no libc, no root, no capabilities, no KVM.
 The same binary is in an image, for a platform that wants a container:
 
 ```bash
-docker run --rm -v "$PWD:/w:ro" ghcr.io/aid-on/nautra:0.8.0 run /w/hello.wasm
+docker run --rm -v "$PWD:/w:ro" ghcr.io/nautrahq/nautra:0.9.0 run /w/hello.wasm
 ```
 
 The image holds the binary and certificates. There is no shell in it, so a
@@ -60,7 +60,7 @@ Dockerfile that starts from it adds files with `COPY`; one that needs more
 starts from its own base and copies the binary out:
 
 ```dockerfile
-COPY --from=ghcr.io/aid-on/nautra:0.8.0 /usr/local/bin/nautra /usr/local/bin/nautra
+COPY --from=ghcr.io/nautrahq/nautra:0.9.0 /usr/local/bin/nautra /usr/local/bin/nautra
 ```
 
 There is no `latest` tag: name the version you mean.
