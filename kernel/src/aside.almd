@@ -18,6 +18,7 @@ fn no_new_rights() -> Int = 8
 fn limits() -> Int = 9
 fn started_with() -> Int = 10
 fn killed_sooner() -> Int = 11
+fn locks_later() -> Int = 12
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -57,12 +58,12 @@ fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
 
 // Another program starts: what named places in the old one's memory goes.
 fn new_program(who: Int) -> Unit =
-  for what in [robust(), rseq(), barriers()] {
+  for what in [robust(), rseq(), barriers(), locks_later()] {
     put(what, who, [])
   }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<12 {
+  for what in 1..<13 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

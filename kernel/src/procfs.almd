@@ -1,4 +1,5 @@
 import self.abi
+import self.areas
 import self.aside
 import self.nodes
 import self.state
@@ -271,7 +272,7 @@ fn status(p: state.Proc) -> String = {
   }
   line("Name", short(p)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${p.pid}") + line("PPid", "${p.ppid}") + line("TracerPid", "${trace.of(p.pid).by}")
     + line("Uid", "${p.uid}\t${p.euid}\t${p.suid}\t${p.euid}") + line("Gid", "${p.gid}\t${p.egid}\t${p.sgid}\t${p.egid}") + line("FDSize", "256") + line("Groups", (p.groups |> list.map(int.to_string) |> list.join(" ")) + " ")
-    + line("VmPeak", "${rss + 4096} kB") + line("VmSize", "${rss + 4096} kB") + line("VmLck", "0 kB") + line("VmPin", "0 kB") + line("VmHWM", "${rss} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB")
+    + line("VmPeak", "${rss + 4096} kB") + line("VmSize", "${rss + 4096} kB") + line("VmLck", "${areas.locked(state.space(p.space).areas) / 1024} kB") + line("VmPin", "0 kB") + line("VmHWM", "${rss} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB")
     + line("Threads", "${int.max(list.len(state.threads_of(p.pid)), 1)}") + line("SigQ", "0/31000") + line("SigPnd", hex(state.thread(p.pid).pending, 16)) + line("ShdPnd", hex(p.pending, 16)) + line("SigBlk", hex(state.thread(p.pid).mask, 16)) + line("SigIgn", hex(ignored, 16)) + line("SigCgt", hex(caught, 16))
     + line("CapInh", "0000000000000000") + line("CapPrm", caps) + line("CapEff", caps) + line("CapBnd", "00000000a80425fb") + line("CapAmb", "0000000000000000") + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), p.pid)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
 }
@@ -283,17 +284,13 @@ fn stat_line(p: state.Proc) -> String = {
   front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
-fn maps(p: state.Proc) -> String = {
-  let s = state.space(p.space)
-  if s.size == 0 then ""
-  else {
-    let row = (lo: Int, hi: Int, rights: String, name: String) => if hi <= lo then "" else "${hex(lo, 8)}-${hex(hi, 8)} ${rights} 00000000 00:00 0 ${if name == "" then "" else string.repeat(" ", 25) + name}\n"
-    let base = s.stack + state.STACK_ROOM
-    let ends = (s.gaps |> list.map(((lo, _)) => lo)) + [s.top]
-    let begins = [base] + (s.gaps |> list.map(((_, hi)) => hi))
-    let mapped = list.zip(begins, ends) |> list.map(((lo, hi)) => row(lo, hi, "rwxp", "")) |> list.join("")
-    row(4194304, s.floor, "r-xp", p.exe) + row(s.floor, user.page(s.brk), "rw-p", "[heap]") + row(s.stack, base, "rw-p", "[stack]") + mapped
-  }
+fn maps(p: state.Proc) -> String = state.space(p.space).areas |> list.map(mapping) |> list.join("")
+
+// A line of maps, with the name where Linux puts it.
+fn mapping(a: areas.Area) -> String = {
+  let file = areas.is(a, areas.FILE)
+  let line = "${hex(a.lo, 8)}-${hex(a.hi, 8)} ${areas.letters(a)} ${hex(if file then a.off else 0, 8)} ${if file then "08:01" else "00:00"} ${if file then a.ino else 0} "
+  (if a.name == "" then line else string.pad_end(line, 73, " ") + a.name) + "\n"
 }
 
 fn forked(p: state.Proc) -> Bool =
@@ -304,18 +301,15 @@ fn forked(p: state.Proc) -> Bool =
 
 fn smaps(p: state.Proc) -> String = {
   let shared = forked(p)
-  maps(p)
-    |> string.lines
-    |> list.filter((l) => l != "")
-    |> list.map((l) => {
-      let ends = string.split(list.get(string.split(l, " "), 0) ?? "", "-") |> list.map((x) => int.parse_radix(x, 16) ?? 0)
-      let size = ((list.get(ends, 1) ?? 0) - (list.get(ends, 0) ?? 0)) / 1024
-      let row = (name: String, n: Int) => "${string.pad_end(name + ":", 16, " ")}${string.pad_start(int.to_string(n), 8, " ")} kB\n"
-      l + "\n" + row("Size", size) + row("KernelPageSize", 4) + row("MMUPageSize", 4) + row("Rss", size) + row("Pss", size) + row("Shared_Clean", 0) + row("Shared_Dirty", if shared then size else 0)
-        + row("Private_Clean", 0) + row("Private_Dirty", if shared then 0 else size) + row("Referenced", size) + row("Anonymous", size) + row("LazyFree", 0) + row("AnonHugePages", 0) + row("Swap", 0) + row("SwapPss", 0) + row("Locked", 0)
-        + "VmFlags: rd wr mr mw me ac\n"
-    })
-    |> list.join("")
+  state.space(p.space).areas |> list.map((a) => {
+    let size = (a.hi - a.lo) / 1024
+    let there = if a.rights == 0 then 0 else size
+    let row = (name: String, n: Int) => "${string.pad_end(name + ":", 16, " ")}${string.pad_start(int.to_string(n), 8, " ")} kB\n"
+    let flags = [(1, "rd"), (2, "wr"), (4, "ex")] |> list.filter(((bit, _)) => int.band(a.rights, bit) != 0) |> list.map(((_, name)) => name)
+    mapping(a) + row("Size", size) + row("KernelPageSize", 4) + row("MMUPageSize", 4) + row("Rss", there) + row("Pss", there) + row("Shared_Clean", 0) + row("Shared_Dirty", if shared then there else 0)
+      + row("Private_Clean", 0) + row("Private_Dirty", if shared then 0 else there) + row("Referenced", there) + row("Anonymous", if areas.is(a, areas.FILE) then 0 else there) + row("LazyFree", 0) + row("AnonHugePages", 0) + row("Swap", 0) + row("SwapPss", 0) + row("Locked", if areas.is(a, areas.LOCKED) then there else 0)
+      + "VmFlags: " + list.join(flags + (if areas.is(a, areas.SHARED) then ["sh"] else []) + ["mr", "mw", "me"] + (if areas.is(a, areas.GROWS) then ["gd"] else []) + (if areas.is(a, areas.LOCKED) then ["lo"] else []) + (if areas.is(a, areas.WIPED) then ["wf"] else []), " ") + "\n"
+  }) |> list.join("")
 }
 
 fn uuid(raw: Bytes) -> String = {

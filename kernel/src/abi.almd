@@ -9,9 +9,11 @@ let EPERM = -1
 let EBADF = -9
 let ENOMEM = -12
 let EACCES = -13
+let EFAULT = -14
 let EEXIST = -17
 let ENODEV = -19
 let EINVAL = -22
+let EOPNOTSUPP = -95
 
 // arch/arm64/include/asm/page-def.h, with 4 KiB pages: what AT_PAGESZ says.
 let PAGE_SIZE = 4096
@@ -26,6 +28,7 @@ let TASK_SIZE = 0x800000000000
 
 // include/uapi/asm-generic/mman-common.h: rights.
 let PROT_NONE = 0
+let PROT_READ = 1
 let PROT_WRITE = 2
 let PROT_EXEC = 4
 
@@ -35,7 +38,13 @@ let MAP_TYPE = 3
 let MAP_SHARED_VALIDATE = 3
 let MAP_FIXED = 0x10
 let MAP_ANONYMOUS = 0x20
+let MAP_GROWSDOWN = 0x100
+let MAP_LOCKED = 0x2000
+let MAP_HUGETLB = 0x40000
 let MAP_FIXED_NOREPLACE = 0x100000
+// LEGACY_MAP_MASK of include/linux/mman.h, and MAP_FIXED_NOREPLACE: the flags
+// MAP_SHARED_VALIDATE knows.
+let MAP_KNOWN = 0x17f933
 
 // include/uapi/linux/mman.h: mremap(2).
 let MREMAP_MAYMOVE = 1
@@ -43,6 +52,12 @@ let MREMAP_FIXED = 2
 
 // include/uapi/asm-generic/mman-common.h: madvise(2).
 let MADV_DONTNEED = 4
+let MADV_FREE = 8
+let MADV_REMOVE = 9
+let MADV_MERGEABLE = 12
+let MADV_UNMERGEABLE = 13
+let MADV_WIPEONFORK = 18
+let MADV_KEEPONFORK = 19
 
 // include/uapi/asm-generic/fcntl.h: how a file was opened.
 let O_ACCMODE = 3
@@ -55,6 +70,9 @@ let ELFCLASS64 = 2
 let EM_AARCH64 = 183
 let ET_DYN = 3
 let PT_LOAD = 1
+let PF_X = 1
+let PF_W = 2
+let PF_R = 4
 // sizeof(struct elf64_hdr) and sizeof(struct elf64_phdr).
 let EHDR_SIZE = 64
 let PHDR_SIZE = 56
@@ -86,7 +104,7 @@ fn has(flags: Int, flag: Int) -> Bool = int.band(flags, flag) != 0
 fn aligned(at: Int) -> Bool = int.band(at, PAGE_SIZE - 1) == 0
 
 test "the numbers are the ones of Linux's headers" {
-  assert_eq([EPERM, EBADF, ENOMEM, EACCES, EEXIST, ENODEV, EINVAL], [-1, -9, -12, -13, -17, -19, -22])
+  assert_eq([EPERM, EBADF, ENOMEM, EACCES, EFAULT, EEXIST, ENODEV, EINVAL, EOPNOTSUPP], [-1, -9, -12, -13, -14, -17, -19, -22, -95])
   assert_eq(MAP_FIXED_NOREPLACE, int.bshl(1, 20))
   assert_eq(TASK_SIZE, int.bshl(1, 47))
   assert(aligned(0) and aligned(8192) and not aligned(4097))
