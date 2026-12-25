@@ -4,7 +4,6 @@
 import self.bits
 import self.names
 import self.socks
-import self.state
 
 let FILES: List[String] = ["dev", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6", "unix", "igmp", "igmp6", "if_inet6", "snmp", "netstat", "sockstat", "sockstat6", "route", "arp", "packet", "dev_mcast"]
 
@@ -160,11 +159,11 @@ fn text(name: String) -> String = match name {
 test "a listening socket and one that is bound are shown as Linux shows them" {
   socks.begun()
   let there = socks.made(2, 1, 6)
-  let _ = socks.bind(there, socks.inet(2130706433, 80), "")
+  let _ = socks.bind(there, socks.inet(2130706433, 4000), "")
   assert_eq(string.len(tcp(2)), 150)
   let _ = socks.listen(there, 5)
   let line = string.split(tcp(2), "\n") |> list.get(1) |> option.unwrap_or("")
-  assert(string.starts_with(line, "   0: 0100007F:0050 00000000:0000 0A 00000005:00000000 00:00000000 00000000     0        0 ${inode(there)} 1 "))
+  assert_eq(string.trim(line), "0: 0100007F:0FA0 00000000:0000 0A 00000005:00000000 00:00000000 00000000     0        0 ${inode(there)} 1 0000000000000000 100 0 0 10 0")
   let heard = socks.made(2, 2, 17)
   let _ = socks.bind(heard, socks.inet(0, 4660), "")
   assert(string.contains(udp(2, false), "00000000:1234 00000000:0000 07 "))
