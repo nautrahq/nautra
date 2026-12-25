@@ -3,6 +3,7 @@ import self.areas
 import self.aside
 import self.frames
 import self.jit
+import self.lent
 import self.nodes
 import self.pages
 import self.room
@@ -112,7 +113,10 @@ fn with_margins(s: state.Space, at: Int, to: Int) -> (Int, Int) = {
   (if clear(base_page(at), at) then base_page(at) else at, if clear(to, past_page(to)) then past_page(to) else to)
 }
 
-fn allowed(s: state.Space, more: Int) -> Bool = more <= 0 or s.brk - s.floor + held_of(s) + more <= s.size
+// Whether a space may have more bytes of memory mapped at once. As on Linux, what
+// it has mapped already does not count, only what it could never use: memory is
+// taken where it is touched (pages.place), and one that touches too much is ended.
+fn allowed(s: state.Space, more: Int) -> Bool = more <= s.size
 
 // How many bytes of the space's mappings are the guest's to use: what lies
 // from its base up to its top in no gap and in no range kept clean.
@@ -221,18 +225,11 @@ fn loaded(mut m: Buf, r: state.Region) -> Unit = {
     else if n > 0 then user.copy_in(m, r.at, held_by(r.object, r.off, n), 0, n)
   }
   else if nodes.has(ino) then {
-    if r.direct then linked(m, r) else filled(m, ino, r.off, r.at, r.size)
+    if r.direct then linked(m, r) else lent.filled(m, ino, r.off, r.at, r.size)
     bounded(m, state.us().space, r.at, r.at + r.size)
   }
 }
 
-// The file's bytes from off, up to size of them, written to the guest at at; past its end, zeros.
-fn filled(mut m: Buf, ino: Int, off: Int, at: Int, size: Int) -> Unit = {
-  let want = int.max(0, int.min(size, nodes.get(ino).size - off))
-  var got = bytes.buf(want)
-  let n = nodes.fill(got, ino, off, 0, want)
-  user.copy_in(m, at, got, 0, n)
-}
 
 fn left(mut m: Buf, s: Int) -> Unit = {
   if state.space(s).regions != [] then gathered_all(m, s)
@@ -522,7 +519,7 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
       if fixed then cut(m, at, addr, addr + size)
       state.put_room(at, left)
       emptied_at(m, at, addr, size, private_none)
-      if of_file and not shared then filled(m, v.ino, off, addr, size)
+      if of_file and not shared then lent.filled(m, v.ino, off, addr, size)
       let object = if not shared then 0 else if of_file then file_object(v.ino) else state.new_id()
       if shared then {
         if v.kind == state.file_kind() then {
@@ -546,7 +543,7 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
 // A new mapping of an object, whose pieces are the guest's and hold nothing yet.
 fn shown(mut m: Buf, space: Int, r: state.Region) -> Unit = {
   let new = { ...r, direct: can_show(m, r), seen: length(r.object) }
-  if new.direct or inode_of(r.object) == 0 then loaded(m, new) else filled(m, inode_of(r.object), r.off, r.at, r.size)
+  if new.direct or inode_of(r.object) == 0 then loaded(m, new) else lent.filled(m, inode_of(r.object), r.off, r.at, r.size)
   let s = state.space(space)
   state.put_space(space, { ...s, regions: s.regions + [new] })
 }
@@ -719,7 +716,7 @@ fn emptied_again(mut m: Buf, space: Int, a: areas.Area) -> Unit = {
   let mine = list.filter(state.space(space).regions, (r) => r.at < a.hi and a.lo < r.at + r.size)
   // What an object holds stays.
   if mine == [] then user.clear(m, a.lo, a.hi)
-  if mine == [] and areas.is(a, areas.FILE) and nodes.has(a.ino) then filled(m, a.ino, a.off, a.lo, a.hi - a.lo)
+  if mine == [] and areas.is(a, areas.FILE) and nodes.has(a.ino) then lent.filled(m, a.ino, a.off, a.lo, a.hi - a.lo)
   touched(a.lo, a.hi)
 }
 
@@ -796,7 +793,7 @@ fn mended(mut m: Buf, a: Int) -> Int = {
       else {
         match list.find(s.regions, (r) => r.direct and r.at <= page and page < r.at + r.size) {
           some(r) => linked(m, r),
-          none => filled(m, x.ino, x.off + page - x.lo, page, abi.PAGE_SIZE),
+          none => lent.filled(m, x.ino, x.off + page - x.lo, page, abi.PAGE_SIZE),
         }
         bounded(m, space, x.lo, x.hi)
         0

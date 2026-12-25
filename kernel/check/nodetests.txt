@@ -1,0 +1,25 @@
+# The tests of Node's own that do not count in scripts/nodetests.py, of some 5,300 in
+# the source of the Node of the published image. All others pass, or skip themselves,
+# on arm64 Linux in that image, and none may fail on nautra.
+- parallel/test-child-process-set-blocking.js needs Python, which the image has not
+- parallel/test-cli-node-options-docs.js reads parts of the source that are not kept, or not in it
+- parallel/test-corepack-version.js reads parts of the source that are not kept, or not in it
+- parallel/test-debugger-profile-command.js writes beside the tests, which are mounted to be read
+- parallel/test-fs-rmSync-special-char-additional-error.js fails on Linux too
+- parallel/test-icu-minimum-version.js reads parts of the source that are not kept, or not in it
+- parallel/test-node-output-errors.mjs fails on Linux too
+- parallel/test-node-output-sourcemaps.mjs fails on Linux too
+- parallel/test-permission-child-process-inherit-flags-substring.js does not end on Linux either
+- parallel/test-process-getactiveresources-track-active-requests.js fails on Linux too
+- parallel/test-process-getactiveresources.js fails on Linux too
+- parallel/test-process-versions.js reads parts of the source that are not kept, or not in it
+- parallel/test-release-changelog.js reads parts of the source that are not kept, or not in it
+- parallel/test-repl-load-multiline-from-history.js fails on Linux too
+- parallel/test-shadow-realm-gc-module.js runs out of its heap on Linux too
+- parallel/test-shadow-realm-gc.js runs out of its heap on Linux too
+- parallel/test-snapshot-incompatible.js fails on Linux too
+- parallel/test-trace-events-api.js writes beside the tests, which are mounted to be read
+- parallel/test-trace-events-get-category-enabled-buffer.js writes beside the tests, which are mounted to be read
+- parallel/test-tracing-no-crash.js does not end on Linux either
+- sequential/test-watch-mode-inspect.mjs does not end on Linux either
+- sequential/test-without-async-context-frame.mjs needs Python, which the image has not

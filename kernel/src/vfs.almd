@@ -361,10 +361,10 @@ fn moved(a: Place, b: Place, now: Int) -> Unit = {
 fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
   let moving = node(a.ino)
   let dir = moving.kind == nodes.directory()
-  if a.ino == 0 then 2
+  if (mount_of(a.dir) |> option.map(((m, _)) => m.ino)) != (mount_of(b.dir) |> option.map(((m, _)) => m.ino)) or procfs.is(a.dir) != procfs.is(b.dir) then 18
   else if a.name == "" or b.name == "" then 16
   else if frozen(a.dir) or frozen(b.dir) then 30
-  else if (mount_of(a.dir) |> option.map(((m, _)) => m.ino)) != (mount_of(b.dir) |> option.map(((m, _)) => m.ino)) then 18
+  else if a.ino == 0 then 2
   else if held_back(a.dir, a.ino) != 0 then held_back(a.dir, a.ino)
   else if not may(node(b.dir), 3) then 13
   else if (a.slash or b.slash) and not dir then 20
@@ -385,8 +385,9 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
   else if dir and under(b.dir, a.ino) then 22
   else if b.ino != 0 and dir and not is_dir(b.ino) then 20
   else if b.ino != 0 and not dir and is_dir(b.ino) then 21
-  else if b.ino != 0 and is_dir(b.ino) and nodes.count(b.ino) > 0 then 39
   else if b.ino != 0 and held_back(b.dir, b.ino) != 0 then held_back(b.dir, b.ino)
+  else if list.any(MOUNTS, (x) => x.ino == a.ino or x.ino == b.ino) then 16
+  else if b.ino != 0 and is_dir(b.ino) and nodes.count(b.ino) > 0 then 39
   else {
     let from = host_path(a.dir, a.name)
     let to = host_path(b.dir, b.name)

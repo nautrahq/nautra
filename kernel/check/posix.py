@@ -1625,6 +1625,92 @@ def threads_that_ask_for_a_lock_back_at_once():
 
 
 @check
+def times_far_from_now():
+    open("f", "w").close()
+    seen = []
+    for t in [-355000000, -40691000000, -1000000000, 1, 2**31 * 10**9, 2**33 * 10**9 + 5]:
+        os.utime("f", ns=(t, -t))
+        seen.append((os.stat("f").st_atime_ns, os.stat("f").st_mtime_ns))
+    libc = ctypes.CDLL(None, use_errno=True)
+    for t in [-(2**40), -(2**31), 9223372035]:
+        libc.utimensat(-100, b"f", (ctypes.c_long * 4)(t, 7, t, 7), 0)
+        seen.append(os.stat("f").st_mtime_ns)
+    return seen
+
+
+@check
+def renames_to_another_mount():
+    # /c is where these checks are, and can only be read.
+    os.mkdir("d")
+    said = []
+    for a, b in [("d", "/c"), ("d", "/c/new"), ("/c/none", "x"), ("/c/posix.py", "x"), ("/c/none", "/c/new"), ("d", "/proc/x"), ("none", "x"), ("d", "."), ("d/.", "e")]:
+        try:
+            os.rename(a, b)
+            said.append(0)
+        except OSError as e:
+            said.append(errno.errorcode[e.errno])
+    return said
+
+
+@check
+def where_a_connection_comes_from():
+    said = []
+    for bound, to in [(None, "127.0.0.1"), (None, "127.0.0.2"), ("127.0.0.2", "127.0.0.1"), ("127.0.0.3", "127.0.0.2"), ("0.0.0.0", "127.0.0.2")]:
+        server = socket.create_server((to, 0))
+        client = socket.socket()
+        if bound:
+            client.bind((bound, 0))
+        client.connect(server.getsockname())
+        there, who = server.accept()
+        said.append((client.getsockname()[0], who[0], there.getsockname()[0], who == client.getsockname()))
+        d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if bound:
+            d.bind((bound, 0))
+        d.connect((to, 9))
+        said.append(d.getsockname()[0])
+    return said
+
+
+@check
+def sizes_of_socket_buffers():
+    said = []
+    for s in [socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_UNIX)]:
+        for name in [socket.SO_RCVBUF, socket.SO_SNDBUF]:
+            for n in [0, 1, 4096, 10000]:
+                s.setsockopt(socket.SOL_SOCKET, name, n)
+                said.append(s.getsockopt(socket.SOL_SOCKET, name))
+    return said
+
+
+@check
+def the_interface_groups_are_reached_by():
+    said = []
+    d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for a in ["0.0.0.0", "127.0.0.1", "224.0.0.2", "8.8.8.8", "255.255.255.255"]:
+        for tail in [b"", bytes(4), struct.pack("i", 1), struct.pack("i", 99)]:
+            try:
+                d.setsockopt(0, 32, (bytes(4) if tail else b"") + socket.inet_aton(a) + (tail if tail != bytes(4) else b""))
+                said.append(0)
+            except OSError as e:
+                said.append(errno.errorcode[e.errno])
+    six = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    for n in [0, 1, 99, -1]:
+        try:
+            six.setsockopt(41, 17, n)
+            said.append(0)
+        except OSError as e:
+            said.append(errno.errorcode[e.errno])
+    return said
+
+
+@check
+def memory_mapped_and_not_touched():
+    held = [mmap.mmap(-1, 200 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) for _ in range(40)]
+    held[-1][5] = 7
+    return len(held), held[-1][5], held[0][9]
+
+
+@check
 def names_of_unix_sockets():
     a, b = socket.socketpair()
     server = socket.socket(socket.AF_UNIX)

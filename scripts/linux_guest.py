@@ -518,6 +518,25 @@ if os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") > 12 << 30:
 else:
     print("skip a guest of 4.5 GiB: this machine has too little memory")
 
+# As on Linux, memory is taken where it is touched: more than -m may be mapped, and
+# the process that touches more is killed, and no other.
+spends = """
+import mmap, os
+def ended(how):
+    child = os.fork()
+    if child == 0:
+        how()
+        os._exit(0)
+    return os.waitpid(child, 0)[1]
+def mapped(touched):
+    held = [mmap.mmap(-1, 64 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) for _ in range(12)]
+    if touched:
+        for one in held: one[:] = b"x" * len(one)
+print(ended(lambda: mapped(False)), ended(lambda: mapped(True)), ended(lambda: mapped(False)))
+"""
+code, out, err, _ = run("-m", "512m", image, "python3", "-c", spends)
+expect("one that touches more memory than -m is killed, one that maps more is not", (code, out) == (0, "0 9 0\n") and "no more memory" in err, (code, out, err))
+
 stores = home / "cache/compiled"
 index = next(stores.glob("translated-*/index"), home / "none")
 # The same kernel with a section of no meaning is another kernel: what the first

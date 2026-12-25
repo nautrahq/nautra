@@ -3,6 +3,7 @@ import self.areas
 import self.aside
 import self.bits
 import self.names
+import self.lent
 import self.nodes
 import self.pages
 import self.state
@@ -77,9 +78,7 @@ fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limi
       if va < abi.MMAP_MIN_ADDR or va + h.memsz > limit or h.off + h.filesz > size then bad = "a segment does not fit"
       else {
         pages.mark(m, va, va + h.memsz)
-        var got = bytes.buf(h.filesz)
-        let _ = nodes.fill(got, ino, h.off, 0, h.filesz)
-        user.copy_in(m, va, got, 0, h.filesz)
+        lent.filled(m, ino, h.off, va, h.filesz)
         if h.off <= phoff and phoff < h.off + h.filesz then phdr = va + phoff - h.off
         end = int.max(end, va + h.memsz)
       }

@@ -220,7 +220,10 @@ fn own(mut m: Buf, a: Int) -> Bool = {
   else {
     let f = frame_of(w)
     let mine = if frames.more(f) == 0 then f else frames.taken_to_fill()
-    if mine == 0 then false
+    if mine == 0 then {
+      SPENT = true
+      false
+    }
     else {
       if mine != f then {
         frames.copy_run(f, mine, frames.size())
@@ -270,6 +273,16 @@ fn link(mut m: Buf, a: Int, f: Int) -> Unit = {
   if framed(m, a) then release(m, a)
   let slot = slot_of(m, a)
   bytes.put_int(m, slot, int.bor(int.bor(int.bnot(9223372036854775807), OBJECT), int.bor(int.bshl(f / 65536, 32), codes)), I64Le)
+  bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
+  frames.shared(f)
+  forget(m, a)
+  forget_pieces(m, a)
+}
+
+// The page of a, which has no frame, shows f, which others may show too.
+fn borrow(mut m: Buf, a: Int, f: Int) -> Unit = {
+  let slot = slot_of(m, a)
+  bytes.put_int(m, slot, as_shared(word_of(f, codes_of(word(m, slot)))), I64Le)
   bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
   frames.shared(f)
   forget(m, a)
@@ -390,6 +403,11 @@ fn taken(mut m: Buf, n: Int) -> Int = {
   at
 }
 
+// A page was to get a frame and there was none for it: its space holds as much as
+// it may, or there is room for no more. Whoever runs then ends, as Linux ends one
+// that runs out of memory: having memory mapped takes none.
+var SPENT: Bool = false
+
 // The page of a gets a frame of zeros, if it has none; false past the 48-bit
 // space, and when there is room for no more frames.
 fn place(mut m: Buf, a: Int) -> Bool =
@@ -398,8 +416,11 @@ fn place(mut m: Buf, a: Int) -> Bool =
   else {
     let slot = slot_of(m, a)
     let codes = codes_of(word(m, slot))
-    let f = frames.taken()
-    if f == 0 then false
+    let f = if frames.enough(held(m)) then 0 else frames.taken()
+    if f == 0 then {
+      SPENT = true
+      false
+    }
     else {
       bytes.put_int(m, slot, word_of(f, if codes == 0 then ALL_PIECES else codes), I64Le)
       bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
