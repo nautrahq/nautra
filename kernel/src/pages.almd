@@ -41,7 +41,7 @@ fn size() -> Int = 65536
 
 fn top() -> Int = 16384
 
-fn first() -> Int = 24576
+fn first() -> Int = remembered_to_write() + remembered_size()
 
 // The bytes a middle or a lower table takes, and the words in it.
 fn table() -> Int = 16384
@@ -62,28 +62,20 @@ fn limit() -> Int = 281474976710656
 // the space is copied (copied). The word for the base is kept twice, at remembered() when
 // all of the page may be read and at remembered_to_write() when all of it may
 // be written.
-fn remembered() -> Int = 4096
+fn remembered() -> Int = 24576
 
-fn remembered_to_write() -> Int = 8192
+// How many pieces are remembered, and the bytes their entries take.
+fn remembered_many() -> Int = 1024
 
-// The 256 pieces reached last of pages whose pieces differ in rights, for
-// lookup() in translate.almd: the entry of a piece is (its number mod 256)
-// times 16, a word for its number times 4 with its code added, and one for
-// what takes its addresses to their place among the frames. A library's
-// tables often share a page with a hole nobody may touch.
-fn remembered_pieces() -> Int = 12288
+fn remembered_size() -> Int = remembered_many() * 16
+
+fn remembered_to_write() -> Int = remembered() + remembered_size()
 
 fn forget(mut m: Buf, a: Int) -> Unit = {
-  let entry = remembered() + int.band(int.bshr(a, 12), 4080)
-  bytes.put_int(m, entry, 0, I64Le)
-  bytes.put_int(m, entry + 8, 0, I64Le)
-  bytes.put_int(m, entry + remembered_to_write() - remembered(), 0, I64Le)
-}
-
-fn forget_pieces(mut m: Buf, a: Int) -> Unit = {
-  let first = int.band(int.bshr(a, 12), 240)
+  let entry = remembered() + int.band(int.bshr(page_of(a), 8), remembered_size() - 16)
   for k in 0..<16 {
-    bytes.put_int(m, remembered_pieces() + (first + k) * 16, 0, I64Le)
+    bytes.put_int(m, entry + k * 16, 0, I64Le)
+    bytes.put_int(m, entry + k * 16 + remembered_size(), 0, I64Le)
   }
 }
 
@@ -229,7 +221,6 @@ fn own(mut m: Buf, a: Int) -> Bool = {
       let slot = slot_of(m, a)
       bytes.put_int(m, slot, word_of(mine, codes_of(w)), I64Le)
       forget(m, a)
-      forget_pieces(m, a)
       true
     }
   }
@@ -273,7 +264,6 @@ fn link(mut m: Buf, a: Int, f: Int) -> Unit = {
   bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
   frames.shared(f)
   forget(m, a)
-  forget_pieces(m, a)
 }
 
 // The page of a shows an object's frame no more, but a copy of its own of what
@@ -292,7 +282,6 @@ fn unlink(mut m: Buf, a: Int) -> Bool = {
     bytes.put_int(m, slot, word_of(mine, codes_of(w)), I64Le)
     frames.given(frame_of(w))
     forget(m, a)
-    forget_pieces(m, a)
   }
   not is_object(entry(m, a))
 }
@@ -329,7 +318,6 @@ fn coded(mut m: Buf, lo: Int, hi: Int, code: Int) -> Unit =
         let slot = slot_of(m, a)
         bytes.put_int(m, slot, now, I64Le)
         forget(m, a)
-        if mixed(had) then forget_pieces(m, a)
       }
     }
   }
@@ -415,7 +403,6 @@ fn release(mut m: Buf, a: Int) -> Unit =
     let f = frame_of(w)
     bytes.put_int(m, slot, 0, I64Le)
     forget(m, a)
-    if mixed(w) then forget_pieces(m, a)
     frames.given(f)
     bytes.put_int(m, held_at(), word(m, held_at()) - 1, I64Le)
   }
@@ -455,7 +442,7 @@ fn copied(mut m: Buf) -> Bytes = {
       at = at + 8
     }
   }
-  bytes.copy_from(m, bytes.zeros(8192), remembered_to_write(), 0, 8192)
+  bytes.copy_from(m, bytes.zeros(remembered_size()), remembered_to_write(), 0, remembered_size())
   let next = word(m, next_at())
   var out = bytes.thaw(pool.blank(bytes.len(m)))
   bytes.copy_from(out, m, 0, 0, next)
