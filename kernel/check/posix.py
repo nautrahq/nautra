@@ -16,6 +16,14 @@ def named(work):
         return errno.errorcode.get(error.errno, str(error))
 
 
+def failure(work, *given):
+    """The name of the error a call ends with, or None."""
+    try:
+        work(*given)
+    except OSError as error:
+        return errno.errorcode.get(error.errno, str(error))
+
+
 def near(seconds, wanted, late=2.0):
     return "on time" if wanted * 0.9 <= seconds < wanted + late else f"{seconds:.2f} s instead of {wanted}"
 
@@ -1808,6 +1816,177 @@ def where_nothing_is():
     low = [asks(at, 4096) for at in (0, 4096, 32768, 65536)]
     lowest = [errno.errorcode[ctypes.get_errno()] if place(at, 4096, 0x32) == ctypes.c_void_p(-1).value else "placed" for at in (0, 4096)]
     return low, lowest, asks(whole, 1 << 19), asks(whole + (1 << 19), 4096), asks(whole, 1 << 20)
+
+
+@check
+def connections_refused_and_cut_off():
+    """A socket that does not wait is told that nobody listened, then that its
+    attempt was given up; one nobody accepted finds its connection reset."""
+    free = socket.create_server(("127.0.0.1", 0))
+    where = free.getsockname()
+    free.close()
+    one = socket.socket()
+    one.setblocking(False)
+    said = [failure(one.connect, where)]
+    ready = select.poll()
+    ready.register(one, 0)
+    said.append(ready.poll(2000)[0][1])
+    said += [errno.errorcode[one.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)], one.recv(1)]
+    one.setblocking(True)
+    said.append(failure(one.connect, where))
+    listener = socket.create_server(("127.0.0.1", 0), backlog=0)
+    waiting = socket.create_connection(listener.getsockname())
+    listener.close()
+    said.append(failure(waiting.recv, 1))
+    return said
+
+
+@check
+def held_back_and_looked_at():
+    """TCP_CORK keeps what fills no segment; SO_PEEK_OFF looks on from where it
+    looked last, and goes back by what is taken."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    one = socket.create_connection(listener.getsockname())
+    other = listener.accept()[0]
+    one.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
+    one.send(b"held")
+    said = [failure(other.recv, 9, socket.MSG_DONTWAIT)]
+    one.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 0)
+    said.append(other.recv(9))
+    one, other = socket.socketpair()
+    one.send(b"0123456789")
+    other.setsockopt(socket.SOL_SOCKET, 42, 0)
+    said += [other.recv(4, socket.MSG_PEEK), other.recv(4, socket.MSG_PEEK), other.getsockopt(socket.SOL_SOCKET, 42)]
+    return said + [other.recv(3), other.getsockopt(socket.SOL_SOCKET, 42), other.recv(2, socket.MSG_PEEK)]
+
+
+@check
+def closed_while_it_is_waited_on():
+    """A thread that waits on a file goes on waiting though another closes it."""
+    r, w = os.pipe()
+    got = []
+    reader = threading.Thread(target=lambda: got.append(os.read(r, 9)))
+    reader.start()
+    time.sleep(0.2)
+    os.close(r)
+    said = [failure(os.fstat, r), os.write(w, b"late")]
+    reader.join(5)
+    return said + got + [failure(os.write, w, b"x")]
+
+
+@check
+def what_a_unix_stream_joins():
+    """Bytes of two messages are received as one, but not across files that came
+    with one of them; files sent with no bytes are gone; an end that reads no more
+    takes nothing."""
+    one, other = socket.socketpair()
+    r, w = os.pipe()
+    count = lambda ancillary: [len(data) // 4 for _, _, data in ancillary]
+    for data, files in ((b"ab", []), (b"cd", [r]), (b"ef", []), (b"gh", [])):
+        socket.send_fds(one, [data], files) if files else one.send(data)
+    said = []
+    for _ in range(2):
+        data, ancillary, flags, _ = other.recvmsg(9, 64)
+        said.append((data, count(ancillary), flags))
+    one, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    other.shutdown(socket.SHUT_RD)
+    said.append(failure(one.send, b"x"))
+    lone = socket.socket(socket.AF_UNIX)
+    return said + [failure(lone.sendto, b"x", "/nowhere"), failure(lone.send, b"x")]
+
+
+@check
+def bounds_of_ip_options():
+    """What the options for hops and class take, and give back."""
+    said = []
+    for family in (socket.AF_INET, socket.AF_INET6):
+        one = socket.socket(family, socket.SOCK_DGRAM)
+        named = [(0, 1), (0, 2), (0, 33)] if family == socket.AF_INET else [(41, 16), (41, 67), (41, 18)]
+        for level, name in named:
+            for value in (-2, -1, 0, 1, 255, 256):
+                said.append(failure(one.setsockopt, level, name, value) or one.getsockopt(level, name))
+    return said
+
+
+@check
+def a_port_that_is_shared():
+    """Sockets that share a port (SO_REUSEPORT) all get some of what comes."""
+    listeners = [socket.socket() for _ in range(2)]
+    for one in listeners:
+        one.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        one.bind(("127.0.0.1", 0) if one is listeners[0] else listeners[0].getsockname())
+        one.listen(100)
+        one.setblocking(False)
+    clients = [socket.create_connection(listeners[0].getsockname()) for _ in range(60)]
+    counts = []
+    for one in listeners:
+        counts.append(0)
+        while failure(lambda: clients.append(one.accept()[0])) is None:
+            counts[-1] += 1
+    return sum(counts), min(counts) > 0
+
+
+@check
+def files_asked_what_they_cannot():
+    """Seeking, reading, copying and opening in ways that make no sense."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.lseek.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_int]
+    seek = lambda fd, off, how: libc.lseek(fd, off, how) if libc.lseek(fd, off, how) >= 0 else errno.errorcode[ctypes.get_errno()]
+    with open("f", "w") as f:
+        f.write("text")
+    null, named, plain = os.open("/dev/null", os.O_RDWR), os.open("f", os.O_PATH), os.open("f", os.O_RDWR)
+    added = os.open("g", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    r, w = os.pipe()
+    said = [seek(null, 5, 1), seek(null, 0, 9), seek(r, 0, 0), seek(r, 0, 9), seek(named, 0, 0), seek(os.open("/proc/meminfo", 0), 0, 2)]
+    said += [failure(os.pread, named, 1, 0), failure(os.copy_file_range, plain, added, 1), failure(os.open, ".", os.O_TRUNC)]
+    said += [failure(os.open, "f", os.O_PATH | os.O_DIRECTORY), failure(os.write, os.eventfd(0), bytes(16))]
+    os.symlink("f", "l")
+    link = os.open("l", os.O_PATH | os.O_NOFOLLOW)
+    return said + [failure(os.open, f"/proc/self/fd/{link}", 0), failure(os.open, f"/proc/self/fd/{plain}/", 0), failure(os.mkdir, "/proc/new"), failure(os.mkdir, "/proc/self")]
+
+
+@check
+def sockets_in_proc():
+    """The rows of /proc/net for sockets of our own, found by their inodes."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    one = socket.create_connection(listener.getsockname())
+    heard = socket.socket(type=socket.SOCK_DGRAM)
+    heard.bind(("127.0.0.1", 0))
+    path = socket.socket(socket.AF_UNIX)
+    path.bind("\0a name")
+    path.listen()
+    said = []
+    for table, sock, state, inode in (("tcp", listener, 3, 9), ("tcp", one, 3, 9), ("udp", heard, 3, 9), ("unix", path, 5, 6)):
+        rows = [line.split() for line in open(f"/proc/net/{table}").read().splitlines()[1:]]
+        mine = [row for row in rows if row[inode] == str(os.fstat(sock.fileno()).st_ino)]
+        port = f"{sock.getsockname()[1]:04X}" if table != "unix" else ""
+        said.append([(row[state], row[1].endswith(port), os.readlink(f"/proc/self/fd/{sock.fileno()}") == f"socket:[{row[inode]}]") for row in mine])
+    return said, os.readlink("/proc/net")
+
+
+@check
+def a_process_in_proc():
+    """Memory as a file, what was read and written, the environment a program
+    started with, and the name of a thread."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    data = ctypes.create_string_buffer(b"here it is")
+    memory = os.open("/proc/self/mem", os.O_RDWR)
+    said = [os.pread(memory, 10, ctypes.addressof(data)), os.pwrite(memory, b"HERE", ctypes.addressof(data)), data.value, failure(os.pread, memory, 1, 0)]
+    counts = lambda: {k: int(v) for k, v in (line.split(": ") for line in open("/proc/thread-self/io").read().splitlines())}
+    null, before = os.open("/dev/null", os.O_WRONLY), counts()
+    for _ in range(5):
+        os.write(null, bytes(100))
+    after = counts()
+    said.append((after["syscw"] - before["syscw"], after["wchar"] - before["wchar"]))
+    said.append(subprocess.run(["cat", "/proc/self/environ"], env={"A": "1", "PATH": os.environ["PATH"]}, capture_output=True).stdout.split(b"\0")[0])
+    with open("/proc/thread-self/comm", "w") as f:
+        f.write("a name that is far too long")
+    said.append(open("/proc/thread-self/comm").read())
+    found = []
+    thread = threading.Thread(target=lambda: found.extend([os.path.isdir(f"/proc/self/task/{threading.get_native_id()}/task"), os.path.isdir("/proc/self/task")]))
+    thread.start()
+    thread.join()
+    return said + found
 
 
 @check
