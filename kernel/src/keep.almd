@@ -17,7 +17,7 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-6"
+fn mark() -> String = "nautra-kept-7"
 
 fn put(v: Int) -> Unit = {
   let out = OUT
@@ -209,7 +209,7 @@ fn cannot() -> String = {
   // through it. Such a mapping is private from then on.
   else if list.any(state.all_spaces(), (s) => list.any(state.space(s).regions, (r) => r.writes)) then "it waits for its input with shared memory mapped"
   else if list.any(state.alarms(), (p) => state.alarm(p).next > 0) then "it waits for its input with an alarm set"
-  else if tickers.any() then "it waits for its input with a timer made"
+  else if tickers.any() or tickers.any_work() then "it waits for its input with a timer made"
   else if sysv.any() or mq.any() or aio.any() then "it waits for its input with a System V object, a message queue or an asynchronous read made"
   else if trace.any() then "it waits for its input while one process watches another"
   else if state.any_locks() then "it waits for its input with a file locked"
@@ -220,7 +220,7 @@ fn put_state() -> Unit = {
   put(list.len(state.all_procs()))
   for p in state.all_procs() {
     let q = state.proc(p)
-    row([q.pid, q.ppid, q.pgid, q.sid, q.space, q.cwd, q.uid, q.euid, q.suid, q.gid, q.egid, q.sgid, q.caps, q.umask, q.pending, q.low, q.high, q.files, q.hard, q.state, q.code, if q.told then 1 else 0, q.lender, q.born, q.spent])
+    row([q.pid, q.ppid, q.pgid, q.sid, q.space, q.cwd, q.uid, q.euid, q.suid, q.gid, q.egid, q.sgid, q.caps, q.umask, q.pending, q.low, q.high, q.files, q.hard, q.state, q.code, if q.told then 1 else 0, q.lender, q.born, q.spent, q.served])
     put_text(q.exe)
     put_data(q.args)
     row(q.groups)
@@ -278,7 +278,7 @@ fn take_state() -> Unit = {
     let groups = take_row()
     let acts = take_row()
     let handlers = list.range(0, list.len(acts) / 5) |> list.fold(map.new(), (acc, k) => map.set(acc, nth(acts, k * 5), { handler: nth(acts, k * 5 + 1), flags: nth(acts, k * 5 + 2), restorer: nth(acts, k * 5 + 3), mask: nth(acts, k * 5 + 4) }))
-    state.put_proc({ pid: nth(v, 0), ppid: nth(v, 1), pgid: nth(v, 2), sid: nth(v, 3), space: nth(v, 4), cwd: nth(v, 5), exe: exe, args: args, uid: nth(v, 6), euid: nth(v, 7), suid: nth(v, 8), gid: nth(v, 9), egid: nth(v, 10), sgid: nth(v, 11), groups: groups, caps: nth(v, 12), umask: nth(v, 13), handlers: handlers, pending: nth(v, 14), low: nth(v, 15), high: nth(v, 16), files: nth(v, 17), hard: nth(v, 18), state: nth(v, 19), code: nth(v, 20), told: nth(v, 21) == 1, lender: nth(v, 22), born: nth(v, 23), spent: nth(v, 24) })
+    state.put_proc({ pid: nth(v, 0), ppid: nth(v, 1), pgid: nth(v, 2), sid: nth(v, 3), space: nth(v, 4), cwd: nth(v, 5), exe: exe, args: args, uid: nth(v, 6), euid: nth(v, 7), suid: nth(v, 8), gid: nth(v, 9), egid: nth(v, 10), sgid: nth(v, 11), groups: groups, caps: nth(v, 12), umask: nth(v, 13), handlers: handlers, pending: nth(v, 14), low: nth(v, 15), high: nth(v, 16), files: nth(v, 17), hard: nth(v, 18), state: nth(v, 19), code: nth(v, 20), told: nth(v, 21) == 1, lender: nth(v, 22), born: nth(v, 23), spent: nth(v, 24), served: nth(v, 25) })
   }
   for _ in 0..<take() {
     let v = take_row()

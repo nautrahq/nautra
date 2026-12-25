@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // POSIX message queues: named, each message with a priority, and read through a
 // descriptor that can be waited on like any other.
+import self.rights
 import self.state
 import self.user
 
@@ -34,9 +35,9 @@ fn named(m: Span, at: Int) -> Result[String, Int] = match user.text_at(m, at, 25
 }
 
 fn may(q: Queue, want: Int) -> Bool = {
-  let p = state.us()
+  let p = rights.filer()
   let shift = if p.euid == q.uid then 6 else if p.egid == q.gid or list.contains(p.groups, q.gid) then 3 else 0
-  int.band(p.caps, 1) != 0 or int.band(int.bshr(q.mode, shift), want) == want
+  state.able(p, 1) or int.band(int.bshr(q.mode, shift), want) == want
 }
 
 // The number of the queue to open, and whether a descriptor may be made for it.
@@ -79,7 +80,7 @@ fn unlinked(m: Span, at: Int) -> Int = match named(m, at) {
   err(e) => 0 - e,
   ok(name) => match map.get(QUEUES, by_name(name)) {
     none => -2,
-    some(q) => if int.band(state.us().caps, 1) == 0 and state.us().euid != q.uid then -13 else {
+    some(q) => if not state.able(state.us(), 3) and rights.filer().euid != q.uid then -13 else {
       let id = by_name(name)
       QUEUES[id] = { ...q, linked: false }
       held(id, 0)

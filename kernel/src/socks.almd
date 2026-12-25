@@ -221,7 +221,7 @@ fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
   else {
     let port = if port_of(address) == 0 then free_port(s) else port_of(address)
     let new = { ...s, key: "${letter(s)}:${port}", name: ported(address, port), stage: int.max(s.stage, bound()) }
-    if port < 1024 and int.band(state.us().caps, 1) == 0 then -13
+    if port < 1024 and not state.able(state.us(), 10) then -13
     else if list.any(holders(letter(s), port), (other) => refuses(new, get(other))) then -98
     else {
       SOCKS[id] = new

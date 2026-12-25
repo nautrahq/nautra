@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+// What a process may do beyond what its user may: the capabilities it holds,
+// and how they change as it becomes another user or another program.
+import self.aside
+import self.state
+import self.user
+
+// The fourteen Docker gives a container's root, and so the most there is here.
+fn most() -> Int = 2818844155
+
+// The last capability Linux knows (CAP_CHECKPOINT_RESTORE).
+fn last() -> Int = 40
+
+// include/uapi/linux/securebits.h, as bits.
+fn no_root() -> Int = 1
+fn no_fixup() -> Int = 4
+fn keeps() -> Int = 16
+fn keeps_locked() -> Int = 32
+fn no_raise() -> Int = 64
+
+fn low(v: Int) -> Int = int.band(v, 4294967295)
+
+fn without(a: Int, b: Int) -> Int = int.band(a, int.bnot(b))
+
+fn within(a: Int, b: Int) -> Bool = without(a, b) == 0
+
+fn effective(p: state.Proc) -> Int = low(p.caps)
+
+fn permitted(p: state.Proc) -> Int = low(int.bshr(p.caps, 32))
+
+fn both(eff: Int, perm: Int) -> Int = int.bor(eff, int.bshl(perm, 32))
+
+// The rarer sets, zero for nearly every process: what a program started next
+// may keep, what it does keep, what was given up for good, and the secure bits.
+type Rest = { inheritable: Int, ambient: Int, dropped: Int, secure: Int }
+
+fn rest(p: Int) -> Rest = {
+  let v = aside.row(aside.rights(), p)
+  let at = (k: Int) => list.get(v, k) ?? 0
+  { inheritable: at(0), ambient: at(1), dropped: at(2), secure: at(3) }
+}
+
+fn put_rest(p: Int, r: Rest) -> Unit =
+  aside.put(aside.rights(), p, if r == { inheritable: 0, ambient: 0, dropped: 0, secure: 0 } then [] else [r.inheritable, r.ambient, r.dropped, r.secure])
+
+fn bounding(p: Int) -> Int = without(most(), rest(p).dropped)
+
+fn secure(p: Int, bit: Int) -> Bool = int.band(rest(p).secure, bit) != 0
+
+fn set_secure(p: Int, bit: Int, on: Bool) -> Unit = {
+  let r = rest(p)
+  put_rest(p, { ...r, secure: if on then int.bor(r.secure, bit) else without(r.secure, bit) })
+}
+
+// CAPGET.
+fn told(mut m: Buf, head: Int, at: Int) -> Int = {
+  let version = user.word(m, head)
+  let who = user.int32(m, head + 4)
+  let q = if who == 0 then state.us() else state.proc(state.thread(who).pid)
+  if not user.fits(m, head, 8) then -14
+  else if not known(version) then (if not user.give_word(m, head, 537396514) then -14 else if at == 0 then 0 else -22)
+  else if at == 0 then 0
+  else if who < 0 then -22
+  else if q.pid == 0 then -3
+  else {
+    let sets = user.words([effective(q), permitted(q), rest(q.pid).inheritable])
+    if user.give(m, at, if version == 429392688 then sets else sets + bytes.zeros(12)) then 0 else -14
+  }
+}
+
+fn known(version: Int) -> Bool = list.contains([429392688, 537333798, 537396514], version)
+
+// CAPSET, which gives up what was held and takes nothing that was not.
+fn set(mut m: Buf, head: Int, at: Int) -> Int = {
+  let version = user.word(m, head)
+  let who = user.int32(m, head + 4)
+  let size = if version == 429392688 then 12 else 24
+  let p = state.us()
+  let r = rest(p.pid)
+  if not user.fits(m, head, 8) then -14
+  else if not known(version) then (if user.give_word(m, head, 537396514) then -22 else -14)
+  else if who != 0 and who != state.tid() and who != p.pid then -1
+  else if not user.fits(m, at, size) then -14
+  else {
+    // What there is of the second half of each set names nothing held here.
+    let above = list.range(0, 3) |> list.map((k) => size == 24 and int.band(user.word(m, at + 12 + k * 4), 511) != 0)
+    let (eff, perm, inh) = (user.word(m, at), user.word(m, at + 4), user.word(m, at + 8))
+    if not state.able(p, 8) and not within(inh, int.bor(r.inheritable, permitted(p))) then -1
+    else if above != [false, false, false] or not within(inh, int.bor(r.inheritable, bounding(p.pid))) then -1
+    else if not within(perm, permitted(p)) then -1
+    else if not within(eff, perm) then -1
+    else {
+      state.put_proc({ ...p, caps: both(eff, perm) })
+      put_rest(p.pid, { ...r, inheritable: inh, ambient: int.band(r.ambient, int.band(perm, inh)) })
+      0
+    }
+  }
+}
+
+// PR_CAP_AMBIENT.
+fn ambient(op: Int, right: Int, a3: Int, a4: Int) -> Int = {
+  let p = state.us()
+  let r = rest(p.pid)
+  let bit = int.bshl(1, int.min(int.max(right, 0), 40))
+  if op == 4 then {
+    if right != 0 or a3 != 0 or a4 != 0 then -22
+    else {
+      put_rest(p.pid, { ...r, ambient: 0 })
+      0
+    }
+  }
+  else if right < 0 or right > last() or a3 != 0 or a4 != 0 then -22
+  else if op == 1 then (if int.band(r.ambient, bit) != 0 then 1 else 0)
+  else if op == 3 then {
+    put_rest(p.pid, { ...r, ambient: without(r.ambient, bit) })
+    0
+  }
+  else if op != 2 then -22
+  else if not within(bit, int.band(permitted(p), r.inheritable)) or int.band(r.secure, no_raise()) != 0 then -1
+  else {
+    put_rest(p.pid, { ...r, ambient: int.bor(r.ambient, bit) })
+    0
+  }
+}
+
+// PR_CAPBSET_DROP.
+fn dropped(right: Int) -> Int = {
+  let p = state.us()
+  let r = rest(p.pid)
+  if not state.able(p, 8) then -1
+  else if right < 0 or right > last() then -22
+  else {
+    put_rest(p.pid, { ...r, dropped: int.band(int.bor(r.dropped, int.bshl(1, right)), most()) })
+    0
+  }
+}
+
+// PR_CAPBSET_READ.
+fn bounded(right: Int) -> Int =
+  if right < 0 or right > last() then -22 else if int.band(bounding(state.pid()), int.bshl(1, right)) != 0 then 1 else 0
+
+// PR_SET_SECUREBITS: each bit has beside it one that keeps it as it is.
+fn secured(bits: Int) -> Int = {
+  let p = state.us()
+  let had = rest(p.pid).secure
+  let locks = int.band(had, 170)
+  if not within(bits, 255) or not within(locks, bits) or int.band(int.bxor(had, bits), int.bshr(locks, 1)) != 0 or not state.able(p, 8) then -1
+  else {
+    put_rest(p.pid, { ...rest(p.pid), secure: bits })
+    0
+  }
+}
+
+// PR_SET_KEEPCAPS.
+fn kept(on: Int) -> Int =
+  if on < 0 or on > 1 then -22
+  else if secure(state.pid(), keeps_locked()) then -1
+  else {
+    set_secure(state.pid(), keeps(), on == 1)
+    0
+  }
+
+// What is held after a process of these users becomes one of those.
+fn after(p: state.Proc, r: Int, e: Int, s: Int) -> Int =
+  if secure(p.pid, no_fixup()) then p.caps
+  else {
+    let leaves = (p.uid == 0 or p.euid == 0 or p.suid == 0) and r != 0 and e != 0 and s != 0
+    let gone = leaves and not secure(p.pid, keeps())
+    let perm = if gone then 0 else permitted(p)
+    let eff = if gone or (p.euid == 0 and e != 0) then 0 else if p.euid != 0 and e == 0 then perm else effective(p)
+    if leaves and rest(p.pid).ambient != 0 then put_rest(p.pid, { ...rest(p.pid), ambient: 0 })
+    both(eff, perm)
+  }
+
+fn become_user(real: Int, effective: Int, saved: Int) -> Int = {
+  let p = state.us()
+  let allowed = (v: Int) => v == -1 or state.able(p, 7) or v == p.uid or v == p.euid or v == p.suid
+  if not (allowed(real) and allowed(effective) and allowed(saved)) then -1
+  else {
+    let r = if real == -1 then p.uid else real
+    let e = if effective == -1 then p.euid else effective
+    let s = if saved == -1 then p.suid else saved
+    let (_, group) = to_files(p)
+    state.put_proc({ ...p, uid: r, euid: e, suid: s, caps: after(p, r, e, s) })
+    if e != p.euid then changed_hands()
+    as_files(e, group)
+    0
+  }
+}
+
+fn become_group(real: Int, effective: Int, saved: Int) -> Int = {
+  let p = state.us()
+  let allowed = (v: Int) => v == -1 or state.able(p, 6) or v == p.gid or v == p.egid or v == p.sgid
+  if not (allowed(real) and allowed(effective) and allowed(saved)) then -1
+  else {
+    let e = if effective == -1 then p.egid else effective
+    let (owner, _) = to_files(p)
+    state.put_proc({ ...p, gid: if real == -1 then p.gid else real, egid: e, sgid: if saved == -1 then p.sgid else saved })
+    if e != p.egid then changed_hands()
+    as_files(owner, e)
+    0
+  }
+}
+
+// One that acts for another user now may hold what that user must not read, so
+// it leaves no core behind unless it says so (PR_SET_DUMPABLE).
+fn changed_hands() -> Unit = aside.put(aside.undumped(), state.pid(), [1])
+
+fn one_id(id: Int, user_id: Bool) -> Int = {
+  let v = user.signed(id)
+  if user_id then (if state.able(state.us(), 7) then become_user(v, v, v) else become_user(-1, v, -1))
+  else if state.able(state.us(), 6) then become_group(v, v, v) else become_group(-1, v, -1)
+}
+
+fn both_ids(real: Int, effective: Int, user_id: Bool) -> Int = {
+  let r = user.signed(real)
+  let e = user.signed(effective)
+  let p = state.us()
+  let had = if user_id then p.uid else p.gid
+  let now = if e == -1 then (if user_id then p.euid else p.egid) else e
+  let saved = if r != -1 or (e != -1 and e != had) then now else -1
+  if user_id then become_user(r, e, saved) else become_group(r, e, saved)
+}
+
+// Who a process is to a file: its effective user and group, but where it asked
+// to be another (setfsuid, setfsgid), which is kept only while it differs.
+fn to_files(p: state.Proc) -> (Int, Int) =
+  if not aside.any_to_files() then (p.euid, p.egid)
+  else match aside.row(aside.to_files(), p.pid) {
+    [u, g] => (u, g),
+    _ => (p.euid, p.egid),
+  }
+
+fn as_files(u: Int, g: Int) -> Unit = {
+  let p = state.us()
+  if u != p.euid or g != p.egid then aside.put(aside.to_files(), p.pid, [u, g])
+  else if aside.any_to_files() then aside.put(aside.to_files(), p.pid, [])
+}
+
+// The caller as files see it.
+fn filer() -> state.Proc = {
+  let p = state.us()
+  let (u, g) = to_files(p)
+  if u == p.euid and g == p.egid then p else { ...p, euid: u, egid: g }
+}
+
+// The capabilities that are about files (CAP_FS_SET): held only while the user
+// a file sees is root.
+fn of_files() -> Int = 134218271
+
+fn file_user(id: Int) -> Int = {
+  let p = state.us()
+  let (had, group) = to_files(p)
+  let v = user.signed(id)
+  if v != -1 and v != had and (list.contains([p.uid, p.euid, p.suid], v) or state.able(p, 7)) then {
+    if not secure(p.pid, no_fixup()) then {
+      if had == 0 then state.put_proc({ ...p, caps: both(without(effective(p), of_files()), permitted(p)) })
+      else if v == 0 then state.put_proc({ ...p, caps: both(int.bor(effective(p), int.band(permitted(p), of_files())), permitted(p)) })
+    }
+    as_files(v, group)
+  }
+  had
+}
+
+fn file_group(id: Int) -> Int = {
+  let p = state.us()
+  let (owner, had) = to_files(p)
+  let v = user.signed(id)
+  if v != -1 and v != had and (list.contains([p.gid, p.egid, p.sgid], v) or state.able(p, 6)) then as_files(owner, v)
+  had
+}
+
+// What a program starts with that is run as user_id, told that it is held to
+// what its caller has when bound (PR_SET_NO_NEW_PRIVS).
+fn started(p: state.Proc, user_id: Int, bound: Bool) -> Int = {
+  let r = rest(p.pid)
+  let root = (user_id == 0 or p.uid == 0) and int.band(r.secure, no_root()) == 0
+  let ambient = if user_id != p.euid then 0 else r.ambient
+  let full = int.bor(if root then int.bor(bounding(p.pid), r.inheritable) else 0, ambient)
+  let perm = if bound then int.band(full, permitted(p)) else full
+  if r.ambient != ambient or int.band(r.secure, keeps()) != 0 then put_rest(p.pid, { ...r, ambient: ambient, secure: without(r.secure, keeps()) })
+  both(if root and user_id == 0 then perm else int.band(ambient, perm), perm)
+}
+
+fn alone(p: state.Proc) -> Unit = {
+  state.start()
+  aside.start()
+  state.put_proc({ ...p, pid: 1 })
+  state.put_thread({ ...state.no_thread(), tid: 1, pid: 1 })
+  state.become(1)
+}
+
+test "one who leaves root behind loses what it held, unless it asked to keep it" {
+  alone({ ...state.no_one(), caps: both(most(), most()) })
+  assert_eq(become_user(-1, 65534, -1), 0)
+  assert_eq((effective(state.us()), permitted(state.us())), (0, most()))
+  assert_eq(become_user(-1, 0, -1), 0)
+  assert_eq(effective(state.us()), most())
+  assert_eq(kept(1), 0)
+  assert_eq(become_user(1000, 1000, 1000), 0)
+  assert_eq((effective(state.us()), permitted(state.us())), (0, most()))
+  alone({ ...state.no_one(), caps: both(most(), most()) })
+  assert_eq(become_user(1000, 1000, 1000), 0)
+  assert_eq(state.us().caps, 0)
+  assert_eq(become_user(0, 0, 0), -1)
+}
+
+test "the user a file sees changes alone, and takes the rights about files with it" {
+  alone({ ...state.no_one(), caps: both(most(), most()) })
+  assert_eq(file_user(65534), 0)
+  assert_eq(file_user(-1), 65534)
+  assert_eq(filer().euid, 65534)
+  assert_eq(state.us().euid, 0)
+  assert(not state.able(state.us(), 1) and state.able(state.us(), 5))
+  assert_eq(file_user(0), 65534)
+  assert(state.able(state.us(), 1))
+  assert_eq(become_user(-1, 7, -1), 0)
+  assert_eq(filer().euid, 7)
+}
+
+test "a program run by root holds what was not given up, and another user's what is ambient" {
+  alone({ ...state.no_one(), caps: both(most(), most()) })
+  assert_eq(dropped(13), 0)
+  assert_eq(started(state.us(), 0, false), both(without(most(), 8192), without(most(), 8192)))
+  put_rest(1, { ...rest(1), inheritable: 1024 })
+  assert_eq(ambient(2, 10, 0, 0), 0)
+  assert_eq(ambient(2, 5, 0, 0), -1)
+  assert_eq(started({ ...state.us(), uid: 5, euid: 5 }, 5, false), both(1024, 1024))
+  assert_eq(ambient(1, 10, 0, 0), 1)
+}

@@ -1,6 +1,7 @@
 import self.abi
 import self.aside
 import self.nodes
+import self.rights
 import self.state
 import self.sysv
 import self.trace
@@ -120,6 +121,7 @@ let SETTINGS: List[(Int, String, String)] = [
 let OPTIONS: List[String] = [
   "64BIT", "ARM64", "MMU", "MULTIUSER", "SYSVIPC", "POSIX_MQUEUE", "FUTEX", "EPOLL", "SIGNALFD", "TIMERFD", "EVENTFD", "AIO", "ADVISE_SYSCALLS", "MEMBARRIER", "RSEQ", "SECCOMP", "SECCOMP_FILTER", "POSIX_TIMERS", "HIGH_RES_TIMERS",
   "FILE_LOCKING", "FSNOTIFY", "INOTIFY_USER", "PROC_FS", "PROC_SYSCTL", "TMPFS", "SHMEM", "MEMFD_CREATE", "UNIX98_PTYS", "BINFMT_ELF", "BINFMT_SCRIPT", "NET", "UNIX", "INET", "IPV6", "IKCONFIG", "IKCONFIG_PROC",
+  "NAMESPACES", "UTS_NS", "TIME_NS", "IPC_NS", "USER_NS", "PID_NS", "NET_NS", "CHECKPOINT_RESTORE",
 ]
 
 fn own() -> List[Entry] = [
@@ -144,7 +146,30 @@ fn own() -> List[Entry] = [
   { id: 20, up: 1, name: "smaps", kind: 32768 },
   { id: 21, up: 1, name: "auxv", kind: 32768 },
   { id: 22, up: 1, name: "fdinfo", kind: 16384 },
+  { id: 23, up: 1, name: "timerslack_ns", kind: 32768 },
+  { id: 24, up: 1, name: "ns", kind: 16384 },
+] + (SPACES |> list.enumerate |> list.map(((k, (name, _, _))) => { id: first_space() + k, up: 24, name: name, kind: 40960 }))
+
+// The namespaces a process is in, the same for all: each with the flag clone
+// has for it and the number the first of its kind has on Linux.
+let SPACES: List[(String, Int, Int)] = [
+  ("cgroup", 33554432, 4026531835),
+  ("ipc", 134217728, 4026531839),
+  ("mnt", 131072, 4026531841),
+  ("net", 1073741824, 4026531833),
+  ("pid", 536870912, 4026531836),
+  ("time", 128, 4026531834),
+  ("user", 268435456, 4026531837),
+  ("uts", 67108864, 4026531838),
 ]
+
+fn first_space() -> Int = 40
+
+fn space_of(ino: Int) -> Option[(String, Int, Int)] =
+  if pid_of(ino) == 0 or entry_of(ino) < first_space() then none else list.get(SPACES, entry_of(ino) - first_space())
+
+// Whose a directory under /proc is, which a thread's number names as well.
+fn whose(n: Int) -> state.Proc = if alive(n) then state.proc(n) else state.proc(state.thread(n).pid)
 
 fn table(pid: Int) -> List[Entry] = if pid == 0 then common() else own()
 
@@ -162,7 +187,7 @@ fn kind_of(ino: Int) -> Int = {
 fn parent(ino: Int) -> Int = {
   let e = entry_of(ino)
   let p = pid_of(ino)
-  if e == 1 then (if p == 0 then nodes.root() else top())
+  if e == 1 then (if p == 0 then nodes.root() else if alive(p) then top() else at(state.thread(p).pid, 12))
   else if is_fd(e) then at(p, 11)
   else if e >= first_info() then at(p, 22)
   else match list.find(table(p), (x) => x.id == e) {
@@ -186,9 +211,9 @@ fn child(dir: Int, name: String) -> Int = {
     let group = if alive(n) then n else state.thread(n).pid
     if group > 0 then at(group, 1) else 0
   }
-  else if p != 0 and e == 11 then (if number(name) >= 0 and state.slot_of(p, number(name)) != 0 then at(p, first_fd() + number(name)) else 0)
-  else if p != 0 and e == 22 then (if number(name) >= 0 and state.slot_of(p, number(name)) != 0 then at(p, first_info() + number(name)) else 0)
-  else if p != 0 and e == 12 then (if state.thread(number(name)).pid == p then at(p, 1) else 0)
+  else if p != 0 and e == 11 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then at(whose(p).pid, first_fd() + number(name)) else 0)
+  else if p != 0 and e == 22 then (if number(name) >= 0 and state.slot_of(whose(p).pid, number(name)) != 0 then at(whose(p).pid, first_info() + number(name)) else 0)
+  else if p != 0 and e == 12 then (if number(name) > 0 and state.thread(number(name)).pid == whose(p).pid then at(number(name), 1) else 0)
   else match list.find(table(p), (x) => x.up == e and x.name == name) {
     some(x) => at(p, x.id),
     none => 0,
@@ -200,14 +225,14 @@ fn names(dir: Int) -> List[String] = {
   let e = entry_of(dir)
   let fixed = table(p) |> list.filter((x) => x.up == e) |> list.map((x) => x.name)
   if p == 0 and e == 1 then fixed + (state.all_procs() |> list.sort |> list.map(int.to_string))
-  else if p != 0 and (e == 11 or e == 22) then state.fds_of(p) |> list.map(int.to_string)
-  else if p != 0 and e == 12 then state.threads_of(p) |> list.map(int.to_string)
+  else if p != 0 and (e == 11 or e == 22) then state.fds_of(whose(p).pid) |> list.map(int.to_string)
+  else if p != 0 and e == 12 then state.threads_of(whose(p).pid) |> list.map(int.to_string)
   else fixed
 }
 
 fn node(ino: Int) -> nodes.Node = {
   let kind = kind_of(ino)
-  let p = state.proc(pid_of(ino))
+  let p = whose(pid_of(ino))
   { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then 365 else 292), nlink: if kind == nodes.directory() then 2 else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
 }
 
@@ -232,19 +257,32 @@ fn link(ino: Int) -> String = {
     _ => "",
   }
   else if is_fd(e) then named(state.desc(state.slot_of(p, e - first_fd()) / 2))
-  else match e {
-    8 => state.proc(p).exe,
-    9 => nodes.path_of(state.proc(p).cwd),
-    _ => "/",
+  else match space_of(ino) {
+    some((name, _, id)) => "${name}:[${id}]",
+    none => match e {
+      8 => whose(p).exe,
+      9 => nodes.path_of(whose(p).cwd),
+      _ => "/",
+    },
   }
 }
 
 fn hex(n: Int, width: Int) -> String = string.pad_start(int.to_hex(n), width, "0")
 
-fn letter(p: state.Proc) -> String =
-  if p.state == state.zombie() then "Z" else if p.state == state.stopped() then "T" else if p.pid == state.pid() then "R" else "S"
+// What a thread is doing: one that could go on is running, whether or not it is
+// its turn, so that who waits for it to sleep finds it asleep in its call.
+fn letter(t: Int) -> String = {
+  let p = whose(t)
+  let q = state.thread(t)
+  if p.state == state.zombie() or q.tid == 0 then "Z"
+  else if trace.held(t) then "t"
+  else if p.state == state.stopped() then "T"
+  else if t == state.tid() or q.state == state.running() then "R"
+  else if q.state == state.lent() then "D"
+  else "S"
+}
 
-fn short(p: state.Proc) -> String = state.thread(p.pid).name
+fn short(t: Int) -> String = state.thread(t).name
 
 fn maps_total(s: state.Space) -> Int = {
   let reserved = list.fold(s.clean, 0, (acc, (lo, hi)) => acc + hi - lo - list.fold(s.gaps, 0, (n, (a, b)) => n + int.max(int.min(b, hi) - int.max(a, lo), 0)))
@@ -258,28 +296,34 @@ fn resident(p: state.Proc) -> Int = {
 
 fn line(k: String, v: String) -> String = "${k}:\t${v}\n"
 
-fn status(p: state.Proc) -> String = {
+fn status(t: Int) -> String = {
+  let p = whose(t)
   let rss = resident(p)
-  let caps = if int.band(p.caps, 1) != 0 then "00000000a80425fb" else "0000000000000000"
+  let more = rights.rest(p.pid)
+  let (owner, group) = rights.to_files(p)
   let ignored = map.keys(p.handlers) |> list.filter((k) => (map.get(p.handlers, k) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }).handler == 1) |> list.fold(0, (acc, k) => int.bor(acc, state.sig_bit(k)))
   let caught = map.keys(p.handlers) |> list.filter((k) => (map.get(p.handlers, k) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }).handler > 1) |> list.fold(0, (acc, k) => int.bor(acc, state.sig_bit(k)))
-  let shown = match letter(p) {
+  let shown = match letter(t) {
     "Z" => "Z (zombie)",
     "T" => "T (stopped)",
+    "t" => "t (tracing stop)",
+    "D" => "D (disk sleep)",
     "R" => "R (running)",
     _ => "S (sleeping)",
   }
-  line("Name", short(p)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${p.pid}") + line("PPid", "${p.ppid}") + line("TracerPid", "${trace.of(p.pid).by}")
-    + line("Uid", "${p.uid}\t${p.euid}\t${p.suid}\t${p.euid}") + line("Gid", "${p.gid}\t${p.egid}\t${p.sgid}\t${p.egid}") + line("FDSize", "256") + line("Groups", (p.groups |> list.map(int.to_string) |> list.join(" ")) + " ")
+  line("Name", short(t)) + line("Umask", "0${user.octal(p.umask)}") + line("State", shown) + line("Tgid", "${p.pid}") + line("Ngid", "0") + line("Pid", "${t}") + line("PPid", "${p.ppid}") + line("TracerPid", "${trace.of(t).by}")
+    + line("Uid", "${p.uid}\t${p.euid}\t${p.suid}\t${owner}") + line("Gid", "${p.gid}\t${p.egid}\t${p.sgid}\t${group}") + line("FDSize", "256") + line("Groups", (p.groups |> list.map(int.to_string) |> list.join(" ")) + " ")
     + line("VmPeak", "${rss + 4096} kB") + line("VmSize", "${rss + 4096} kB") + line("VmLck", "0 kB") + line("VmPin", "0 kB") + line("VmHWM", "${rss} kB") + line("VmRSS", "${rss} kB") + line("VmData", "${rss} kB") + line("VmStk", "132 kB") + line("VmExe", "4 kB") + line("VmLib", "2048 kB") + line("VmPTE", "64 kB") + line("VmSwap", "0 kB")
-    + line("Threads", "${int.max(list.len(state.threads_of(p.pid)), 1)}") + line("SigQ", "0/31000") + line("SigPnd", hex(state.thread(p.pid).pending, 16)) + line("ShdPnd", hex(p.pending, 16)) + line("SigBlk", hex(state.thread(p.pid).mask, 16)) + line("SigIgn", hex(ignored, 16)) + line("SigCgt", hex(caught, 16))
-    + line("CapInh", "0000000000000000") + line("CapPrm", caps) + line("CapEff", caps) + line("CapBnd", "00000000a80425fb") + line("CapAmb", "0000000000000000") + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), p.pid)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
+    + line("Threads", "${int.max(list.len(state.threads_of(p.pid)), 1)}") + line("SigQ", "0/31000") + line("SigPnd", hex(state.thread(t).pending, 16)) + line("ShdPnd", hex(p.pending, 16)) + line("SigBlk", hex(state.thread(p.pid).mask, 16)) + line("SigIgn", hex(ignored, 16)) + line("SigCgt", hex(caught, 16))
+    + line("CapInh", hex(more.inheritable, 16)) + line("CapPrm", hex(rights.permitted(p), 16)) + line("CapEff", hex(rights.effective(p), 16)) + line("CapBnd", hex(rights.bounding(p.pid), 16)) + line("CapAmb", hex(more.ambient, 16)) + line("NoNewPrivs", "${aside.first(aside.no_new_rights(), p.pid)}") + line("Seccomp", "0") + line("Cpus_allowed", "1") + line("Cpus_allowed_list", "0") + line("voluntary_ctxt_switches", "1") + line("nonvoluntary_ctxt_switches", "1")
 }
 
-fn stat_line(p: state.Proc) -> String = {
+fn stat_line(t: Int) -> String = {
+  let p = whose(t)
   let s = state.space(p.space)
-  let ticks = p.spent / 10000000
-  let front = "${p.pid} (${short(p)}) ${letter(p)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 4194304 0 0 0 0 ${ticks} 0 0 0 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
+  let kin = aside.row(aside.children_spent(), p.pid)
+  let ticks = [p.spent, p.served, list.first(kin) ?? 0, list.get(kin, 1) ?? 0] |> list.map((ns) => int.to_string(ns / 10000000)) |> list.join(" ")
+  let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 4194304 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
   front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
@@ -380,7 +424,8 @@ fn info(p: Int, fd: Int) -> String = {
 }
 
 effect fn text(ino: Int) -> Bytes = {
-  let p = state.proc(pid_of(ino))
+  let t = pid_of(ino)
+  let p = whose(t)
   let e = entry_of(ino)
   if ino == at(0, 56) then zlib.gzip(bytes.from_string(OPTIONS |> list.map((o) => "CONFIG_${o}=y\n") |> list.join("")))!
   else if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
@@ -388,11 +433,11 @@ effect fn text(ino: Int) -> Bytes = {
   else if e == 5 then p.args
   else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))
   else bytes.from_string(match e {
-    2 => status(p),
-    3 => stat_line(p),
+    2 => status(t),
+    3 => stat_line(t),
     4 => maps(p),
     20 => smaps(p),
-    7 => "${short(p)}\n",
+    7 => "${short(t)}\n",
     13 => "1 0 8:1 / / rw,relatime - overlay overlay rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n3 1 0:3 / /dev rw,nosuid - tmpfs tmpfs rw\n",
     14 => "overlay / overlay rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\n",
     15 => limits(p),
@@ -400,6 +445,7 @@ effect fn text(ino: Int) -> Bytes = {
     17 => "${aside.first(aside.killed_sooner(), p.pid)}\n",
     18 => "0::/\n",
     19 => "4294967295\n",
+    23 => "${list.first(aside.row(aside.slack(), t)) ?? 50000}\n",
     _ => "",
   })
 }
@@ -408,7 +454,7 @@ effect fn text(ino: Int) -> Bytes = {
 // A process may ask to be killed sooner when memory runs out. To be killed
 // later than it started with takes CAP_SYS_RESOURCE, which a container has not.
 fn written(ino: Int, said: Bytes) -> Int = {
-  let who = pid_of(ino)
+  let who = whose(pid_of(ino)).pid
   if who == 0 or entry_of(ino) != 17 then bytes.len(said)
   else match int.parse(string.trim(bytes.to_string_lossy(said))) {
     ok(v) => if v < -1000 or v > 1000 then -22 else if v < 0 then -13 else {
