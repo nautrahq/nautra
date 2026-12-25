@@ -2,8 +2,8 @@
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // two words at 2048 and 2056 (where the next table goes, and how many frames
-// the space holds), the pages translated code reached last (4096 to 8192,
-// remembered), the part of each lower table that names frames (from 8192),
+// the space holds), the pages translated code reached last (4096 to 16384,
+// remembered), the part of each lower table that names frames (from 16384),
 // the top table at 65536 (one word for each 4 GiB of the 48-bit
 // space), then lower tables (one word for each 64 KiB page of a 4 GiB) in
 // the order they were first needed. The frames themselves are not here: all
@@ -54,7 +54,14 @@ fn limit() -> Int = 281474976710656
 // be written.
 fn remembered() -> Int = 4096
 
-fn remembered_to_write() -> Int = 61440
+fn remembered_to_write() -> Int = 8192
+
+// The 256 pieces reached last of pages whose pieces differ in rights, for
+// lookup() in translate.almd: the entry of a piece is (its number mod 256)
+// times 16, a word for its number times 4 with its code added, and one for
+// what takes its addresses to their place among the frames. A library's
+// tables often share a page with a hole nobody may touch.
+fn remembered_pieces() -> Int = 12288
 
 fn forget(mut m: Buf, a: Int) -> Unit = {
   let entry = remembered() + int.band(int.bshr(a, 12), 4080)
@@ -62,6 +69,16 @@ fn forget(mut m: Buf, a: Int) -> Unit = {
   bytes.put_int(m, entry + 8, 0, I64Le)
   bytes.put_int(m, entry + remembered_to_write() - remembered(), 0, I64Le)
 }
+
+fn forget_pieces(mut m: Buf, a: Int) -> Unit = {
+  let first = int.band(int.bshr(a, 12), 240)
+  for k in 0..<16 {
+    bytes.put_int(m, remembered_pieces() + (first + k) * 16, 0, I64Le)
+  }
+}
+
+// A word of a page whose pieces differ.
+fn mixed(w: Int) -> Bool = w < -1
 
 let ALL_PIECES = 4294967295
 
@@ -96,9 +113,9 @@ fn word(m: Span, a: Int) -> Int = bytes.try_get_int(m, a, I64Le) ?? 0
 // frames (slots, copied, given_back) looks inside only: a lower table is
 // 65536 words, nearly all of them 0. A space with more tables than
 // part_most() has the rest looked at whole.
-fn parts_at() -> Int = 8192
+fn parts_at() -> Int = 16384
 
-fn part_most() -> Int = 3328
+fn part_most() -> Int = 3072
 
 // The slot names a frame from now on.
 fn noted(mut m: Buf, slot: Int) -> Unit = {
@@ -223,6 +240,7 @@ fn coded(mut m: Buf, lo: Int, hi: Int, code: Int) -> Unit =
         let slot = slot_of(m, a)
         bytes.put_int(m, slot, now, I64Le)
         forget(m, a)
+        if mixed(had) then forget_pieces(m, a)
       }
     }
   }
@@ -305,9 +323,11 @@ fn place(mut m: Buf, a: Int) -> Bool =
 fn release(mut m: Buf, a: Int) -> Unit =
   if framed(m, a) then {
     let slot = slot_of(m, a)
-    let f = frame_of(word(m, slot))
+    let w = word(m, slot)
+    let f = frame_of(w)
     bytes.put_int(m, slot, 0, I64Le)
     forget(m, a)
+    if mixed(w) then forget_pieces(m, a)
     frames.given(f)
     bytes.put_int(m, held_at(), word(m, held_at()) - 1, I64Le)
   }
@@ -340,7 +360,7 @@ fn copied(m: Span) -> Bytes = {
   var out = bytes.thaw(pool.blank(bytes.len(m)))
   bytes.copy_from(out, m, 0, 0, next)
   bytes.copy_from(out, bytes.zeros(4096), remembered(), 0, 4096)
-  bytes.copy_from(out, bytes.zeros(4096), remembered_to_write(), 0, 4096)
+  bytes.copy_from(out, bytes.zeros(8192), remembered_to_write(), 0, 8192)
   var kept = 0
   // Frames that lie one after another, and whose copies do too, are copied
   // in one piece: from is where such a run starts, to where its copy does.

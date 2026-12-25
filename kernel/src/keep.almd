@@ -140,7 +140,7 @@ fn take_memory() -> Bytes = {
     where = take()
   }
   bytes.copy_from(m, bytes.zeros(4096), pages.remembered(), 0, 4096)
-  bytes.copy_from(m, bytes.zeros(4096), pages.remembered_to_write(), 0, 4096)
+  bytes.copy_from(m, bytes.zeros(8192), pages.remembered_to_write(), 0, 8192)
   var slot = take()
   while slot >= 0 {
     let f = frames.taken()

@@ -775,7 +775,7 @@ fn limit_of(p: state.Proc, which: Int) -> (Int, Int) = {
   else match which {
     3 => (state.STACK_ROOM, -1),
     4 => (0, -1),
-    8 => (8388608, 8388608),
+    8 => (-1, -1),
     6 => (31000, 31000),
     11 => (31000, 31000),
     12 => (819200, 819200),

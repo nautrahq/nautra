@@ -78,11 +78,15 @@ fn vat(n: Int) -> Int = at_v() + n * 16
 // peek, store, vload, vstore, zeroed, fetch and the register copies; each looks its address up in
 // the space's table of pages (pages.almd). The registers below 1024 are the kernel's own.
 // n bytes at a are the guest's and have frames.
+// Most pages are usual ones with a frame, which one look in the table tells.
 fn inside(m: Span, a: Int, n: Int) -> Bool = inside_for(m, a, n, 2)
 
 // The same for what least says the guest may do there: 2 to read, 3 to write.
 // The two pieces the ends lie in are looked at: no access is longer than one.
 fn inside_for(m: Span, a: Int, n: Int, least: Int) -> Bool =
+  (n > 0 and pages.entry(m, a) > 0 and one_page(a, n)) or in_pieces(m, a, n, least)
+
+fn in_pieces(m: Span, a: Int, n: Int, least: Int) -> Bool =
   a >= 4096 and n >= 0 and (n == 0 or (pages.at_for(m, a, least) >= 0 and (int.band(a, 4095) + n <= 4096 or pages.at_for(m, a + n - 1, least) >= 0)))
 
 // n bytes at a have frames, given now to pages that are the guest's; false if any is not.
@@ -116,7 +120,8 @@ fn byte_at(m: Span, a: Int) -> Int = frames.u8(pages.at(m, a))
 
 fn peek(m: Span, a: Int, n: Int) -> Int =
   if one_page(a, n) and n > 0 then {
-    let at = pages.at_for(m, a, 2)
+    let w = pages.entry(m, a)
+    let at = if w > 0 then w + int.band(a, 65535) else pages.at_for(m, a, 2)
     if at < 0 then 0
     else match n {
       1 => frames.u8(at),
@@ -135,10 +140,10 @@ fn peek(m: Span, a: Int, n: Int) -> Int =
   }
 
 fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
-  if int.band(a, 4095) + n <= 4096 and n > 0 then {
-    let found = pages.at_for(m, a, 3)
-    let at = if found >= 0 then found else placed_at(m, a, 3)
-    if at < 0 then refused(m, a)
+  if one_page(a, n) and n > 0 then {
+    let w = pages.entry(m, a)
+    let at = if w > 0 then w + int.band(a, 65535) else if int.band(a, 4095) + n > 4096 and not in_pieces(m, a, n, 3) and not ready(m, a, n, 3) then -1 else placed_at(m, a, 3)
+    if at < 0 then refuse(m, a, n, 3)
     else match n {
       1 => frames.set_u8(at, v),
       2 => frames.set_u16(at, v),

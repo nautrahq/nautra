@@ -464,8 +464,8 @@ impl Keeps {
     /// Where what is translated for such a kernel is kept: it is not for another.
     fn dir(self) -> &'static str {
         match self {
-            Keeps::Together => "translated-11",
-            Keeps::Wide => "translated-11-wide",
+            Keeps::Together => "translated-12",
+            Keeps::Wide => "translated-12-wide",
         }
     }
 
@@ -533,18 +533,31 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
         return None;
     }
     let frame = entry(usize::try_from(lower).ok()? + ((at >> 16) & 65535) as usize * 8)?;
-    if frame <= 0 {
+    let offset = (at & 65535) as usize;
+    if frame > 0 {
+        return Some(usize::try_from(frame).ok()? + offset);
+    }
+    // A page whose 4 KiB pieces differ in rights: its frame's number in the 31
+    // bits below the sign (all ones for none), and two bits for each piece,
+    // 2 or 3 where the guest may read.
+    let number = (frame >> 32) & NO_FRAME;
+    let may = (frame >> ((offset >> 12) * 2)) & 3;
+    if frame == 0 || number == NO_FRAME || may < 2 {
         return None;
     }
-    Some(usize::try_from(frame).ok()? + (at & 65535) as usize)
+    Some(usize::try_from(number).ok()? * 65536 + FRAMES_PAST + offset)
 }
+
+/// pages.NO_FRAME and frames.PAST of the kernel.
+const NO_FRAME: i64 = (1 << 31) - 1;
+const FRAMES_PAST: usize = 4;
 
 fn guest_digest(guest: &[u8], frames: &[u8], spans: &[(i64, i64)]) -> Option<Mark> {
     let mut hash = Sha256::new();
     for &(lo, hi) in spans {
         let (mut at, hi) = (u64::try_from(lo).ok()?, u64::try_from(hi).ok()?);
         while at < hi {
-            let end = hi.min((at | 65535) + 1);
+            let end = hi.min((at | 4095) + 1);
             let from = guest_at(guest, at)?;
             hash.update(frames.get(from..from + (end - at) as usize)?);
             at = end;
