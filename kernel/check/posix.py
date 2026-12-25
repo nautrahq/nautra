@@ -1597,6 +1597,34 @@ def a_woken_thread_runs_before_it_is_stopped_again():
 
 
 @check
+def threads_that_ask_for_a_lock_back_at_once():
+    # Each that has the interpreter's lock is asked for it a microsecond later, and
+    # wakes another both when it gives it and when it gets it; the calls take a
+    # second lock, which one may have to give the first up with.
+    from unittest import mock
+
+    counted = mock.ThreadingMock()
+    until = time.monotonic() + 20
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def calls():
+        for _ in range(50):
+            if time.monotonic() < until:
+                counted()
+
+    try:
+        threads = [threading.Thread(target=calls) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(before)
+    return counted.call_count
+
+
+@check
 def names_of_unix_sockets():
     a, b = socket.socketpair()
     server = socket.socket(socket.AF_UNIX)
