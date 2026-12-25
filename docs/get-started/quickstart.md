@@ -9,8 +9,8 @@ Once [nautra is installed](install.md), one line runs a workload published
 with each release:
 
 ```text
-$ nautra run ghcr.io/aid-on/hello tide
-pulling ghcr.io/aid-on/hello:latest
+$ nautra run ghcr.io/nautrahq/hello tide
+pulling ghcr.io/nautrahq/hello:latest
 hello, tide
 ```
 

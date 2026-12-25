@@ -3,7 +3,7 @@
 # that runs. It is built from that binary, not from source, so what is in the
 # image is what the integration suite ran.
 #
-#   docker run --rm -v "$PWD:/w:ro" ghcr.io/aid-on/nautra:X.Y.Z run /w/hello.wasm
+#   docker run --rm -v "$PWD:/w:ro" ghcr.io/nautrahq/nautra:X.Y.Z run /w/hello.wasm
 #
 # There is no `latest`: name the version you mean.
 #
@@ -16,7 +16,7 @@
 # native programs its tools and checks name) starts from its own base and
 # takes the binary, which is linked statically and runs on any:
 #
-#   COPY --from=ghcr.io/aid-on/nautra:X.Y.Z /usr/local/bin/nautra /usr/local/bin/nautra
+#   COPY --from=ghcr.io/nautrahq/nautra:X.Y.Z /usr/local/bin/nautra /usr/local/bin/nautra
 
 # The user is made where there is a program to make one. Nothing of this
 # stage is in the image but the three things copied out of it below.

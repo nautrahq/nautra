@@ -190,7 +190,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push ghcr.io/aid-on/nautra
+      - name: Push ghcr.io/nautrahq/nautra
         if: env.PUBLISH == 'true'
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -199,12 +199,12 @@ jobs:
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.licenses=Apache-2.0" \
-            -t "ghcr.io/aid-on/nautra:$version" .
+            -t "ghcr.io/nautrahq/nautra:$version" .
       # The first thing to run once nautra is installed: `nautra run
-      # ghcr.io/aid-on/hello`. Built and pushed by the tested binary itself,
+      # ghcr.io/nautrahq/hello`. Built and pushed by the tested binary itself,
       # from the guest the build job tested, under the release's version and
       # `latest`.
-      - name: Push ghcr.io/aid-on/hello
+      - name: Push ghcr.io/nautrahq/hello
         if: env.PUBLISH == 'true'
         env:
           NAUTRA_USERNAME: ${{ github.actor }}
@@ -215,18 +215,18 @@ jobs:
           mkdir -p target/wasm
           cp artifacts/hello-guest/hello.wasm target/wasm/hello.wasm
           export NAUTRA_HOME="$RUNNER_TEMP/publisher"
-          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) "$nautra" build -t "ghcr.io/aid-on/hello:$version" -t ghcr.io/aid-on/hello:latest examples/hello
-          "$nautra" push "ghcr.io/aid-on/hello:$version"
-          "$nautra" push ghcr.io/aid-on/hello:latest
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) "$nautra" build -t "ghcr.io/nautrahq/hello:$version" -t ghcr.io/nautrahq/hello:latest examples/hello
+          "$nautra" push "ghcr.io/nautrahq/hello:$version"
+          "$nautra" push ghcr.io/nautrahq/hello:latest
       # As a stranger runs it: no login, nothing stored. A package GitHub has
       # just made for the first push is private until it is made public in
       # its settings, and this says so without holding the release back.
-      - name: Anyone can run ghcr.io/aid-on/hello
+      - name: Anyone can run ghcr.io/nautrahq/hello
         if: env.PUBLISH == 'true'
         continue-on-error: true
         run: |
           version="${GITHUB_REF_NAME#v}"
-          said=$(NAUTRA_HOME="$RUNNER_TEMP/stranger" dist/image/amd64/nautra run "ghcr.io/aid-on/hello:$version" release)
+          said=$(NAUTRA_HOME="$RUNNER_TEMP/stranger" dist/image/amd64/nautra run "ghcr.io/nautrahq/hello:$version" release)
           echo "$said"
           test "$said" = "hello, release"
 

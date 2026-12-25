@@ -333,6 +333,43 @@ def memory_given_back_and_moved():
 
 
 @check
+def a_fork_shares_until_written():
+    # What either side writes the other does not see, whoever writes first, and
+    # what nobody writes is there for both, however many there are.
+    size, mine = 24 << 20, bytearray(b"m" * (24 << 20))
+    def child(act):
+        r, w = os.pipe()
+        p = os.fork()
+        if p == 0:
+            os.close(r)
+            os.write(w, repr(act()).encode())
+            os._exit(0)
+        os.close(w)
+        said = b"".join(iter(lambda: os.read(r, 4096), b"")).decode()
+        os.close(r)
+        return said, os.waitpid(p, 0)[1]
+    def writes():
+        mine[5], mine[size - 1] = 1, 2
+        return mine[5], mine[6], mine[size - 1], child(lambda: (mine[5], mine.count(b"m")))
+    seen = [child(writes), mine[5], mine[size - 1], child(lambda: mine.count(b"m") == size)]
+    go, gate = os.pipe()
+    all = []
+    for k in range(200):
+        p = os.fork()
+        if p == 0:
+            os.close(gate)
+            os.read(go, 1)
+            mine[k * 4096] = k % 100
+            os._exit(mine[k * 4096] + (mine[k * 4096 + 4096] != 109))
+        all.append(p)
+    mine[0] = 200
+    os.close(gate)
+    ends = [os.waitpid(p, 0)[1] >> 8 for p in all]
+    os.close(go)
+    return seen + [ends == [k % 100 for k in range(200)], mine[0], mine.count(b"m") == size - 1]
+
+
+@check
 def what_proc_says_and_takes():
     def put(path, text):
         with open(path, "w") as f:

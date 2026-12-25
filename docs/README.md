@@ -4,7 +4,7 @@ Nautra builds, ships and runs WebAssembly workloads. A workload starts with
 nothing, and gets exactly what the `run` line grants it.
 
 ```text
-$ nautra run ghcr.io/aid-on/hello
+$ nautra run ghcr.io/nautrahq/hello
 hello, world
 ```
 
