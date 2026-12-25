@@ -67,7 +67,7 @@ container image run nautra as the container's one process. With
 
 ```text
 $ nautra build --platform linux/amd64 -t registry.example.com/app:v1 nautra.toml
-pulling ghcr.io/nautrahq/nautra:0.9.0
+pulling ghcr.io/nautrahq/nautra:0.9.1
 registry.example.com/app:v1  sha256:…
 $ nautra push registry.example.com/app:v1
 ```

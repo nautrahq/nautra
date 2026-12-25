@@ -2678,6 +2678,8 @@ def run_checks(n, work):
     (work / "env.list").write_text("# what the workload is given\nA=1\n\nB=two words\nTOKEN\nABSENT\n")
     check("--env-file is one -e to a line", n("run", "--env-file", work / "env.list", "-e", "C=3", wasm("env"), env={"TOKEN": "abc"}), 0, out="A=1\nB=two words\nC=3\nTOKEN=abc", absent="ABSENT")
     check("--env-file=FILE is the same", n("run", f"--env-file={work / 'env.list'}", wasm("env")), 0, out="A=1\nB=two words")
+    (work / "spaces.list").write_bytes(b"  A= b c  \r\nTOKEN \nD=\n   \n")
+    check("a value of an --env-file is the rest of its line", n("run", "--env-file", work / "spaces.list", "-e", "E=.", wasm("env"), env={"TOKEN": "abc"}), 0, out="A= b c  \nD=\nE=.\nTOKEN=abc")
     check("a missing --env-file is refused", n("run", "--env-file", work / "absent.list", wasm("env")), 125, err="cannot read --env-file")
 
     # Files: nothing without a mount, reads only under :ro, no way out of it.
