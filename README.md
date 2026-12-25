@@ -293,6 +293,7 @@ itself a Wasm workload.
 ```bash
 nautra run --linux docker.io/library/debian:bookworm-slim sh -c 'echo $((6 * 7))'
 nautra run --linux -d -p 6379:6379 docker.io/library/redis:7-alpine
+nautra run --linux -p 3000:3000 ghcr.io/nautrahq/rails-example    # Rails, on http://localhost:3000
 ```
 
 What it runs is held to what the same commands do on an arm64 machine's own
@@ -300,7 +301,8 @@ Linux, in CI: `apt-get install`, `pip install` with C extensions, `npm
 install`, redis and Go servers on published ports, threads and child
 processes. It is slower than the machine, uses one processor, and runs no Java
 and no x86-64 image yet.
-[Linux images](docs/manuals/linux-images.md) has what it does and does not do.
+[Linux images](docs/manuals/linux-images.md) has what it does and does not do,
+and [examples/rails](examples/rails/) is how the Rails image is made.
 
 ## Agents and tools
 

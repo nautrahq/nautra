@@ -4,7 +4,7 @@ Programs to run under nautra, in the languages people write them in. Each
 has a README that says how to build it, the run line that gives it what it
 needs, and what happens when the line gives less. Everything quoted in those
 READMEs was run, and the integration suite runs each example again on every
-change.
+change. `rails` has a workflow of its own, for when it changes.
 
 ## By what they show
 
@@ -21,6 +21,7 @@ change.
 | [kv-server](rust/kv-server/) | Rust | a server that listens itself on a port published with `-p`, and speaks the Redis protocol |
 | [mcp-tools](go/mcp-tools/) | Go | three tools published as an MCP server, each with grants of its own |
 | [agent](agent/) | Almide | an agent whose model key it never holds, with two tools |
+| [rails](rails/) | Ruby | a Rails application in an ordinary Linux image, run with `--linux` |
 | [platforms](platforms/) | Dockerfile | what goes in a container for a platform that hosts agents |
 
 Start with `reach`: it is the whole idea in one screen.
