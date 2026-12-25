@@ -62,7 +62,8 @@ fn target(m: Span, fd: Int, at: Int, flags: Int, follow: Bool) -> Result[(Int, n
   }
   else match found(m, fd, at, follow) {
     err(e) => err(e),
-    ok(ino) => if vfs.magic(ino) and follow then ok(files.node_of(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)) else ok((ino, vfs.node(ino))),
+    ok(ino) => if vfs.magic(ino) and follow and procfs.space_of(ino) != none then ok((ino, { ...vfs.node(ino), kind: nodes.regular(), mode: 292, link: "" }))
+      else if vfs.magic(ino) and follow then ok(files.node_of(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)) else ok((ino, vfs.node(ino))),
   }
 }
 
@@ -251,7 +252,8 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   let v = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)
   let closing = int.band(flags, state.cloexec()) != 0
   let kept = int.band(flags, 3 + 1024 + 2048)
-  if v.kind == state.file_kind() or v.kind == state.dir_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
+  if procfs.space_of(ino) != none then (if int.band(flags, 3) != 0 then -30 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: ino, flags: kept, name: procfs.link(ino) }, closing))
+  else if v.kind == state.file_kind() or v.kind == state.dir_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
   else if v.kind == state.socket_kind() then -6
   else if v.kind == state.text_kind() then open_node(v.dir, v.name, v.ino, vfs.node(v.ino), flags)!
   else files.added({ ...v, flags: kept, holders: 0, at: 0 }, closing)
@@ -653,6 +655,16 @@ effect fn control(mut m: Buf, fd: Int, command: Int, arg: Int) -> Int = {
   }
 }
 
+// What is asked of a namespace: whose it is, what holds it, and which kind.
+// All here are the first of their kind, held by no other.
+fn space_asked(mut m: Buf, ino: Int, kind: Int, request: Int, at: Int) -> Int = match request {
+  46849 => if kind == 268435456 then -1 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: procfs.user_space(ino), name: procfs.link(procfs.user_space(ino)) }, true),
+  46850 => if kind == 268435456 or kind == 536870912 then -1 else -22,
+  46851 => kind,
+  46852 => if kind != 268435456 then -22 else if user.give_word(m, at, 0) then 0 else -14,
+  _ => -25,
+}
+
 fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
@@ -670,7 +682,8 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       state.set_slot(state.pid(), fd, d, false)
       0
     },
-    _ => if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
+    _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
+      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
       else if request == 21531 and v.kind == state.socket_kind() then (if user.give_word(m, at, socks.queued(v.id)) then 0 else -14)
       else if request == 21531 and v.kind == state.file_kind() then (if user.give_word(m, at, int.max(nodes.get(v.ino).size - v.at, 0)) then 0 else -14)

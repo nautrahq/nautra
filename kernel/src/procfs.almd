@@ -168,6 +168,14 @@ fn first_space() -> Int = 40
 fn space_of(ino: Int) -> Option[(String, Int, Int)] =
   if pid_of(ino) == 0 or entry_of(ino) < first_space() then none else list.get(SPACES, entry_of(ino) - first_space())
 
+fn space_kind(ino: Int) -> Int = match space_of(ino) {
+  some((_, flag, _)) => flag,
+  none => 0,
+}
+
+// The user namespace of the process whose namespace this is.
+fn user_space(ino: Int) -> Int = at(pid_of(ino), first_space() + 6)
+
 // Whose a directory under /proc is, which a thread's number names as well.
 fn whose(n: Int) -> state.Proc = if alive(n) then state.proc(n) else state.proc(state.thread(n).pid)
 
@@ -277,9 +285,17 @@ fn letter(t: Int) -> String = {
   if p.state == state.zombie() or q.tid == 0 then "Z"
   else if trace.held(t) then "t"
   else if p.state == state.stopped() then "T"
-  else if t == state.tid() or q.state == state.running() then "R"
+  else if t == state.tid() or q.state == state.running() or called(p, q) then "R"
   else if q.state == state.lent() then "D"
   else "S"
+}
+
+// A signal has come that ends the thread's wait, or its time is up: it only has
+// not had its turn since.
+fn called(p: state.Proc, q: state.Thread) -> Bool = {
+  let all = int.bor(p.pending, q.pending)
+  let waited_for = if q.inside == 137 then q.bits else 0
+  int.band(all, int.bor(int.bnot(q.mask), waited_for)) != 0 or (q.deadline > 0 and q.deadline <= state.mono())
 }
 
 fn short(t: Int) -> String = state.thread(t).name

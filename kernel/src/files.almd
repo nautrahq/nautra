@@ -150,6 +150,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
     }
   }
   else if v.kind == state.dir_kind() then -21
+  else if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then -22
   else if v.kind == state.text_kind() then {
     let from = if at >= 0 then at else v.at
     let n = int.max(int.min(count, bytes.len(v.text) - from), 0)
