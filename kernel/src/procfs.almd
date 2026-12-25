@@ -3,6 +3,7 @@ import self.areas
 import self.aside
 import self.names
 import self.nodes
+import self.procnet
 import self.rights
 import self.state
 import self.sysv
@@ -78,6 +79,17 @@ fn common() -> List[Entry] = [
   { id: 54, up: 52, name: "sem", kind: 32768 },
   { id: 55, up: 52, name: "msg", kind: 32768 },
   { id: 56, up: 1, name: "config.gz", kind: 32768 },
+  { id: 57, up: 1, name: "net", kind: 40960 },
+  { id: 58, up: 16, name: "ipv6", kind: 16384 },
+  { id: 59, up: 58, name: "conf", kind: 16384 },
+  { id: 60, up: 59, name: "all", kind: 16384 },
+  { id: 61, up: 59, name: "default", kind: 16384 },
+  { id: 62, up: 59, name: "lo", kind: 16384 },
+  { id: 63, up: 12, name: "user", kind: 16384 },
+  { id: 64, up: 13, name: "keys", kind: 16384 },
+  { id: 65, up: 1, name: "cmdline", kind: 32768 },
+  { id: 66, up: 1, name: "devices", kind: 32768 },
+  { id: 67, up: 15, name: "file-nr", kind: 32768 },
 ] + (SETTINGS |> list.enumerate |> list.map(((k, (up, name, _))) => { id: first_setting() + k, up: up, name: name, kind: 32768 }))
 
 fn first_setting() -> Int = 1000
@@ -116,6 +128,37 @@ let SETTINGS: List[(Int, String, String)] = [
   (50, "msgsize_max", "8192"),
   (50, "queues_max", "256"),
   (51, "max_user_watches", "1048576"),
+  (17, "rmem_default", "212992"),
+  (17, "rmem_max", "212992"),
+  (17, "wmem_default", "212992"),
+  (17, "wmem_max", "212992"),
+  (17, "optmem_max", "131072"),
+  (18, "ip_forward", "0"),
+  (18, "ip_default_ttl", "64"),
+  (18, "ip_nonlocal_bind", "0"),
+  (18, "ip_unprivileged_port_start", "1024"),
+  (18, "tcp_sack", "1"),
+  (18, "tcp_recovery", "1"),
+  (18, "tcp_rmem", "4096\t131072\t6291456"),
+  (18, "tcp_wmem", "4096\t16384\t4194304"),
+  (18, "tcp_congestion_control", "cubic"),
+  (18, "tcp_available_congestion_control", "reno cubic"),
+  (18, "tcp_allowed_congestion_control", "reno cubic"),
+  (18, "tcp_fin_timeout", "60"),
+  (18, "tcp_keepalive_time", "7200"),
+  (18, "tcp_keepalive_intvl", "75"),
+  (18, "tcp_keepalive_probes", "9"),
+  (18, "tcp_syncookies", "1"),
+  (18, "tcp_timestamps", "1"),
+  (18, "tcp_window_scaling", "1"),
+  (18, "tcp_max_syn_backlog", "512"),
+  (58, "auto_flowlabels", "1"),
+  (58, "bindv6only", "0"),
+  (58, "ip6frag_time", "60"),
+  (58, "ip_nonlocal_bind", "0"),
+] + ([60, 61, 62] |> list.flat_map((up) => [(up, "disable_ipv6", "0"), (up, "forwarding", "0"), (up, "keep_addr_on_down", "0")])) + [
+  (63, "max_user_namespaces", "31877"),
+  (64, "maxkeys", "200"),
 ]
 
 // What this kernel has of what Linux calls its options: a program that asks
@@ -150,7 +193,9 @@ fn own() -> List[Entry] = [
   { id: 22, up: 1, name: "fdinfo", kind: 16384 },
   { id: 23, up: 1, name: "timerslack_ns", kind: 32768 },
   { id: 24, up: 1, name: "ns", kind: 16384 },
-] + (SPACES |> list.enumerate |> list.map(((k, (name, _, _))) => { id: first_space() + k, up: 24, name: name, kind: 40960 }))
+  { id: 25, up: 1, name: "net", kind: 16384 },
+] + (procnet.FILES |> list.enumerate |> list.map(((k, name)) => { id: first_table() + k, up: 25, name: name, kind: 32768 }))
+  + (SPACES |> list.enumerate |> list.map(((k, (name, _, _))) => { id: first_space() + k, up: 24, name: name, kind: 40960 }))
 
 // The namespaces a process is in, the same for all: each with the flag clone
 // has for it and the number the first of its kind has on Linux.
@@ -166,6 +211,9 @@ let SPACES: List[(String, Int, Int)] = [
 ]
 
 fn first_space() -> Int = 40
+
+// The files of /proc/PID/net.
+fn first_table() -> Int = 200
 
 fn space_of(ino: Int) -> Option[(String, Int, Int)] =
   if pid_of(ino) == 0 or entry_of(ino) < first_space() then none else list.get(SPACES, entry_of(ino) - first_space())
@@ -252,8 +300,8 @@ fn named(d: state.Desc) -> String = {
     else if nodes.get(d.ino).nlink <= 0 then "${d.name} (deleted)"
     else d.name
   }
-  else if d.kind == state.pipe_kind() then "pipe:[${d.id}]"
-  else if d.kind == state.socket_kind() then "socket:[${d.id}]"
+  else if d.kind == state.pipe_kind() then "pipe:[${1000000 + d.id}]"
+  else if d.kind == state.socket_kind() then "socket:[${procnet.inode(d.id)}]"
   else d.name
 }
 
@@ -263,6 +311,7 @@ fn link(ino: Int) -> String = {
   if p == 0 then match e {
     8 => "self/mounts",
     9 => int.to_string(state.pid()),
+    57 => "self/net",
     10 => "${state.pid()}/task/${state.tid()}",
     _ => "",
   }
@@ -426,6 +475,9 @@ effect fn common_text(e: Int) -> String = {
     53 => sysv.memory_listed(),
     54 => sysv.semaphores_listed(),
     55 => sysv.queues_listed(),
+    65 => "nautra\n",
+    66 => "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n136 pts\n\nBlock devices:\n",
+    67 => "${list.len(state.all_descs())}\t0\t9223372036854775807\n",
     _ => if e >= first_setting() then ((list.get(SETTINGS, e - first_setting()) |> option.map(((_, _, says)) => says + "\n")) ?? "") else "",
   }
 }
@@ -447,6 +499,7 @@ effect fn text(ino: Int) -> Bytes = {
   let e = entry_of(ino)
   if ino == at(0, 56) then zlib.gzip(bytes.from_string(OPTIONS |> list.map((o) => "CONFIG_${o}=y\n") |> list.join("")))!
   else if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
+  else if e >= first_table() and e < first_table() + list.len(procnet.FILES) then names.raw(procnet.text(list.get(procnet.FILES, e - first_table()) ?? ""))
   else if e >= first_info() then names.raw(info(p.pid, e - first_info()))
   else if e == 5 then p.args
   else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))

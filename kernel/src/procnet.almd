@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+// /proc/net: the sockets there are and what was counted of them, laid out as
+// Linux lays them out. There is one interface, lo.
+import self.bits
+import self.names
+import self.socks
+import self.state
+
+let FILES: List[String] = ["dev", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6", "unix", "igmp", "igmp6", "if_inet6", "snmp", "netstat", "sockstat", "sockstat6", "route", "arp", "packet", "dev_mcast"]
+
+fn hex(n: Int, width: Int) -> String = string.pad_start(string.to_upper(int.to_hex(n)), width, "0")
+
+fn right(n: Int, width: Int) -> String = string.pad_start(int.to_string(n), width, " ")
+
+// Four bytes of an address as a little-endian machine prints the word they are.
+fn word(a: Bytes, at: Int) -> String = [3, 2, 1, 0] |> list.map((k) => hex(bits.byte(a, at + k), 2)) |> list.join("")
+
+fn address(a: Bytes, wide: Bool) -> String = {
+  let host = if bytes.len(a) == 0 then string.repeat("0", if wide then 32 else 8)
+    else if wide then [8, 12, 16, 20] |> list.map((k) => word(a, k)) |> list.join("")
+    else word(a, 4)
+  "${host}:${hex(if bytes.len(a) == 0 then 0 else socks.port_of(a), 4)}"
+}
+
+fn inode(id: Int) -> Int = 1000000 + id
+
+// A line of the tables of TCP and UDP, up to what they do not share.
+fn row(k: Int, id: Int, first: Int, st: Int, sent: Int, came: Int) -> String = {
+  let s = socks.get(id)
+  let wide = s.family == 10
+  let (_, uid, _) = s.cred
+  "${right(k, first)}: ${address(s.name, wide)} ${address(s.peer, wide)} ${hex(st, 2)} ${hex(sent, 8)}:${hex(came, 8)} 00:00000000 00000000 ${right(uid, 5)}        0 ${inode(id)}"
+}
+
+fn of(family: Int, kind: Int, proto: (Int) -> Bool) -> List[Int] =
+  socks.all() |> list.filter((id) => {
+    let s = socks.get(id)
+    s.family == family and s.kind == kind and proto(s.proto)
+  }) |> list.sort
+
+fn waiting(id: Int) -> Int = {
+  let s = socks.get(id)
+  if s.stage == socks.listening() then list.len(s.backlog) else if s.kind == 1 then socks.waiting(s) else socks.held(s)
+}
+
+let WIDE: String = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+
+fn tcp(family: Int) -> String = {
+  let lines = of(family, 1, (p) => p != 132)
+    |> list.filter((id) => socks.state_of(socks.get(id)) != 7)
+    |> list.enumerate
+    |> list.map(((k, id)) => {
+      let st = socks.state_of(socks.get(id))
+      let sent = if st == 10 then socks.get(id).limit else socks.unread_there(id)
+      row(k, id, 4, st, sent, waiting(id)) + (if st == 10 then " 1 0000000000000000 100 0 0 10 0" else " 1 0000000000000000 20 4 30 10 -1")
+    })
+  if family == 10 then WIDE + "\n" + (lines |> list.map((l) => l + "\n") |> list.join(""))
+  else ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"] + lines |> list.map((l) => string.pad_end(l, 149, " ") + "\n") |> list.join("")
+}
+
+fn udp(family: Int, lite: Bool) -> String = {
+  let lines = of(family, 2, (p) => (p == 136) == lite)
+    |> list.filter((id) => socks.get(id).key != "")
+    |> list.enumerate
+    |> list.map(((k, id)) => row(k, id, 5, if socks.get(id).stage == socks.connected() then 1 else 7, 0, waiting(id)) + " 2 0000000000000000 0")
+  if family == 10 then WIDE + " ref pointer drops\n" + (lines |> list.map((l) => l + "\n") |> list.join(""))
+  else ["   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"] + lines |> list.map((l) => string.pad_end(l, 127, " ") + "\n") |> list.join("")
+}
+
+// The name of a unix socket: a path up to its end, or one of no file with @ for each 0.
+fn path(a: Bytes) -> String =
+  if bytes.len(a) <= 2 then ""
+  else if bits.byte(a, 2) != 0 then " " + names.text(bytes.slice(a, 2, socks.text_end(a)))
+  else " " + names.text(bytes.from_list(bytes.to_list(bytes.slice(a, 2, bytes.len(a))) |> list.map((b) => if b == 0 then 64 else b)))
+
+fn unix() -> String = {
+  // A connection that was not accepted yet has no file of its own.
+  let unmet = socks.all() |> list.flat_map((id) => if socks.get(id).family == 1 then socks.get(id).backlog else [])
+  let lines = socks.all() |> list.sort |> list.filter((id) => socks.get(id).family == 1) |> list.map((id) => {
+    let s = socks.get(id)
+    let waits = list.contains(unmet, id)
+    let st = if waits then 2 else if s.kind != 2 and s.stage == socks.connected() then 3 else if s.kind == 2 and s.other != 0 then 3 else 1
+    "0000000000000000: ${hex(if s.other != 0 then 3 else 2, 8)} 00000000 ${if s.stage == socks.listening() then "00010000" else "00000000"} ${hex(s.kind, 4)} ${hex(st, 2)} ${right(if waits then 0 else inode(id), 5)}${path(s.name)}\n"
+  })
+  "Num       RefCount Protocol Flags    Type St Inode Path\n" + list.join(lines, "")
+}
+
+// The groups of IPv4 that were joined, and by how many sockets.
+fn groups() -> List[(Int, Int)] = {
+  let all = socks.all() |> list.flat_map((id) => map.keys(socks.get(id).options) |> list.filter((k) => k >= socks.group_key(0)) |> list.map((k) => k - socks.group_key(0)))
+  list.unique(all) |> list.map((g) => (g, list.len(list.filter(all, (x) => x == g))))
+}
+
+fn groups_six() -> List[(String, Int)] = {
+  let all = map.values(socks.JOINED) |> list.flat_map((x) => x)
+  list.unique(all) |> list.map((g) => (g, list.len(list.filter(all, (x) => x == g))))
+}
+
+fn igmp() -> String = {
+  let all = [(3758096385, 1)] + (groups() |> list.filter(((g, _)) => g != 3758096385))
+  let lines = all |> list.map(((g, users)) => "\t\t\t\t${word(socks.inet(g, 0), 4)} ${right(users, 5)} 0:00000000\t\t0\n")
+  "Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n1\tlo        : ${right(list.len(all), 5)}      V3\n" + list.join(lines, "")
+}
+
+fn igmp_six() -> String =
+  [("ff020000000000000000000000000001", 1), ("ff010000000000000000000000000001", 1)] + groups_six()
+    |> list.map(((g, users)) => "1    lo              ${g} ${right(users, 5)} 0000000C 0\n") |> list.join("")
+
+fn n(name: String) -> Int = socks.counted(name)
+
+// How many TCP connections stand, which SNMP counts at both of their ends.
+fn standing() -> Int = socks.all() |> list.filter((id) => {
+  let s = socks.get(id)
+  socks.tcp(s) and list.contains([1, 8], socks.state_of(s))
+}) |> list.len
+
+fn snmp() -> String =
+  "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits\n"
+    + "Ip: 2 64 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+    + "Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps\n"
+    + "Icmp: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+    + "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\n"
+    + "Tcp: 1 200 120000 -1 ${n("asked")} ${n("let in")} ${n("refused")} ${n("broken")} ${standing()} 0 0 0 0 ${n("resets")} 0\n"
+    + "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\n"
+    + "Udp: ${n("received")} ${n("in vain")} ${n("lost")} ${n("sent")} ${n("lost")} 0 0 0 0\n"
+    + "UdpLite: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\nUdpLite: 0 0 0 0 0 0 0 0 0\n"
+
+let TCP_NAMES: String = "SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps ArpFilter TW TWRecycled TWKilled PAWSActive PAWSEstab BeyondWindow TSEcrRejected PAWSOldAck PAWSTimewait DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows ListenDrops TCPHPHits TCPPureAcks TCPHPAcks TCPRenoRecovery TCPSackRecovery TCPSACKReneging TCPSACKReorder TCPRenoReorder TCPTSReorder TCPFullUndo TCPPartialUndo TCPDSACKUndo TCPLossUndo TCPLostRetransmit TCPRenoFailures TCPSackFailures TCPLossFailures TCPFastRetrans TCPSlowStartRetrans TCPTimeouts TCPLossProbes TCPLossProbeRecovery TCPRenoRecoveryFail TCPSackRecoveryFail TCPRcvCollapsed TCPBacklogCoalesce TCPDSACKOldSent TCPDSACKOfoSent TCPDSACKRecv TCPDSACKOfoRecv TCPAbortOnData TCPAbortOnClose TCPAbortOnMemory TCPAbortOnTimeout TCPAbortOnLinger TCPAbortFailed TCPMemoryPressures TCPMemoryPressuresChrono TCPSACKDiscard TCPDSACKIgnoredOld TCPDSACKIgnoredNoUndo TCPSpuriousRTOs TCPMD5NotFound TCPMD5Unexpected TCPMD5Failure TCPSackShifted TCPSackMerged TCPSackShiftFallback TCPBacklogDrop PFMemallocDrop TCPMinTTLDrop TCPDeferAcceptDrop IPReversePathFilter TCPTimeWaitOverflow TCPReqQFullDoCookies TCPReqQFullDrop TCPRetransFail TCPRcvCoalesce TCPOFOQueue TCPOFODrop TCPOFOMerge TCPChallengeACK TCPSYNChallenge TCPFastOpenActive TCPFastOpenActiveFail TCPFastOpenPassive TCPFastOpenPassiveFail TCPFastOpenListenOverflow TCPFastOpenCookieReqd TCPFastOpenBlackhole TCPSpuriousRtxHostQueues BusyPollRxPackets TCPAutoCorking TCPFromZeroWindowAdv TCPToZeroWindowAdv TCPWantZeroWindowAdv TCPSynRetrans TCPOrigDataSent TCPHystartTrainDetect TCPHystartTrainCwnd TCPHystartDelayDetect TCPHystartDelayCwnd TCPACKSkippedSynRecv TCPACKSkippedPAWS TCPACKSkippedSeq TCPACKSkippedFinWait2 TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPWinProbe TCPKeepAlive TCPMTUPFail TCPMTUPSuccess TCPDelivered TCPDeliveredCE TCPAckCompressed TCPZeroWindowDrop TCPRcvQDrop TCPWqueueTooBig TCPFastOpenPassiveAltKey TcpTimeoutRehash TcpDuplicateDataRehash TCPDSACKRecvSegs TCPDSACKIgnoredDubious TCPMigrateReqSuccess TCPMigrateReqFailure TCPPLBRehash TCPAORequired TCPAOBad TCPAOKeyNotFound TCPAOGood TCPAODroppedIcmps"
+
+let IP_NAMES: String = "InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InMcastOctets OutMcastOctets InBcastOctets OutBcastOctets InCsumErrors InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts ReasmOverlaps"
+
+fn zeros(all: String) -> String = string.split(all, " ") |> list.map((_) => "0") |> list.join(" ")
+
+fn used(family: Int, kind: Int, proto: (Int) -> Bool) -> Int = of(family, kind, proto) |> list.filter((id) => socks.get(id).stage != socks.fresh()) |> list.len
+
+fn text(name: String) -> String = match name {
+  "dev" => "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n",
+  "tcp" => tcp(2),
+  "tcp6" => tcp(10),
+  "udp" => udp(2, false),
+  "udp6" => udp(10, false),
+  "udplite" => udp(2, true),
+  "udplite6" => udp(10, true),
+  "raw" => "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n",
+  "raw6" => WIDE + " ref pointer drops\n",
+  "unix" => unix(),
+  "igmp" => igmp(),
+  "igmp6" => igmp_six(),
+  "if_inet6" => "00000000000000000000000000000001 01 80 10 80       lo\n",
+  "snmp" => snmp(),
+  "netstat" => "TcpExt: ${TCP_NAMES}\nTcpExt: ${zeros(TCP_NAMES)}\nIpExt: ${IP_NAMES}\nIpExt: ${zeros(IP_NAMES)}\n",
+  "sockstat" => "sockets: used ${list.len(socks.all())}\nTCP: inuse ${used(2, 1, (p) => p != 132)} orphan 0 tw 0 alloc ${used(2, 1, (p) => p != 132) + used(10, 1, (p) => p != 132)} mem 0\nUDP: inuse ${used(2, 2, (p) => p != 136)} mem 0\nUDPLITE: inuse ${used(2, 2, (p) => p == 136)}\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
+  "sockstat6" => "TCP6: inuse ${used(10, 1, (p) => p != 132)}\nUDP6: inuse ${used(10, 2, (p) => p != 136)}\nUDPLITE6: inuse ${used(10, 2, (p) => p == 136)}\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n",
+  "route" => string.pad_end("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT", 127, " ") + "\n",
+  "arp" => "IP address       HW type     Flags       HW address            Mask     Device\n",
+  "packet" => "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n",
+  _ => "",
+}
+
+test "a listening socket and one that is bound are shown as Linux shows them" {
+  socks.begun()
+  let there = socks.made(2, 1, 6)
+  let _ = socks.bind(there, socks.inet(2130706433, 80), "")
+  assert_eq(string.len(tcp(2)), 150)
+  let _ = socks.listen(there, 5)
+  let line = string.split(tcp(2), "\n") |> list.get(1) |> option.unwrap_or("")
+  assert(string.starts_with(line, "   0: 0100007F:0050 00000000:0000 0A 00000005:00000000 00:00000000 00000000     0        0 ${inode(there)} 1 "))
+  let heard = socks.made(2, 2, 17)
+  let _ = socks.bind(heard, socks.inet(0, 4660), "")
+  assert(string.contains(udp(2, false), "00000000:1234 00000000:0000 07 "))
+}

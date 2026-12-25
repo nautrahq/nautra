@@ -49,6 +49,8 @@ fn start() -> Unit = {
   CORKS = map.new()
   DEFERRED = map.new()
   WRONGS = map.new()
+  COUNTS = map.new()
+  JOINED = map.new()
   ASKED = map.new()
   STAMPS = map.new()
   LINE = []
@@ -253,6 +255,32 @@ fn ported(address: Bytes, port: Int) -> Bytes = {
   bytes.freeze(b)
 }
 
+// What /proc/net/snmp counts, by names of our own.
+var COUNTS: Map[String, Int] = map.new()
+
+fn counts(what: String, n: Int) -> Unit = {
+  COUNTS[what] = (map.get(COUNTS, what) ?? 0) + n
+}
+
+fn counted(what: String) -> Int = map.get(COUNTS, what) ?? 0
+
+// The groups of IPv6 each socket has joined, in hexadecimal.
+var JOINED: Map[Int, List[String]] = map.new()
+
+// Joins a group of IPv6 (IPV6_JOIN_GROUP), or leaves it.
+fn membership_six(id: Int, group: Bytes, interface: Int, joins: Bool) -> Int = {
+  let name = bytes.to_list(group) |> list.map((b) => string.pad_start(int.to_hex(b), 2, "0")) |> list.join("")
+  let had = map.get(JOINED, id) ?? []
+  if bits.byte(group, 0) != 255 then -22
+  else if interface != 0 and interface != 1 then -19
+  else if joins and list.contains(had, name) then -98
+  else if not joins and not list.contains(had, name) then -99
+  else {
+    JOINED[id] = if joins then had + [name] else list.filter(had, (x) => x != name)
+    0
+  }
+}
+
 fn hears(id: Int) -> Unit = {
   PORTS[get(id).key] = (map.get(PORTS, get(id).key) ?? []) + [id]
 }
@@ -435,6 +463,11 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         0
       }
       else if there == 0 or server.stage != listening() or server.ended then {
+        if tcp(s) then {
+          for what in ["asked", "refused", "resets"] {
+            counts(what, 1)
+          }
+        }
         if s.kind == 1 and s.family != 1 then port_back(id)
         0 - 111
       }
@@ -445,7 +478,11 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         let new = made(server.family, server.kind, server.proto)
         SOCKS[new] = { ...get(new), options: map.filter(server.options, (k, _) => k >= 0 and k < group_key(0)), stage: connected(), other: id, name: if s.family == 1 then server.name else seen(server.family, address, port_of(address)), peer: if s.family == 1 then now.name else seen(server.family, now.name, port_of(now.name)), cred: server.cred, their: cred() }
         SOCKS[id] = { ...now, stage: connected(), other: new, peer: if s.family == 1 then server.name else address, options: map.remove(now.options, -3), their: server.cred }
-        if tcp(s) then agreed(id, new)
+        if tcp(s) then {
+          agreed(id, new)
+          counts("asked", 1)
+          counts("let in", 1)
+        }
         SOCKS[there] = { ...get(there), backlog: get(there).backlog + [new] }
         let seconds = if tcp(s) then map.get(server.options, 393225) ?? 0 else 0
         if seconds > 0 then DEFERRED[new] = (there, state.mono() + seconds * 1000000000)
@@ -738,7 +775,9 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
     else if near != 0 then {
       let o = get(near)
       // What there is no room for is lost.
-      if held(o) <= (map.get(o.options, 65544) ?? 212992) then arrived(near, { from: seen(o.family, if ip_of(now.name) == 0 then to else now.name, port_of(now.name)), data: data, said: sent })
+      if s.family == 2 then counts("sent", 1)
+      if held(o) > (map.get(o.options, 65544) ?? 212992) then (if o.family == 2 then counts("lost", 1))
+      else arrived(near, { from: seen(o.family, if ip_of(now.name) == 0 then to else now.name, port_of(now.name)), data: data, said: sent })
       bytes.len(data)
     }
     else if port_of(to) == 53 then {
@@ -747,6 +786,10 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
       bytes.len(data)
     }
     else if here(ip_of(to)) then {
+      if s.family == 2 then {
+        counts("sent", 1)
+        counts("in vain", 1)
+      }
       let kept = keeps_wrongs(now)
       if kept then WRONGS[id] = (map.get(WRONGS, id) ?? []) + [{ from: to, data: data, said: alone() }]
       if kept or s.stage == connected() then {
@@ -826,6 +869,7 @@ fn recv(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
       if not peek then {
         SOCKS[id] = { ...s, packets: rest }
         looked(id, 0 - bytes.len(first.data))
+        if s.family == 2 then counts("received", 1)
         if s.family != 1 and map.get(s.options, 65565) == none and map.get(s.options, 65571) == none then STAMPS[id] = state.now()
         if s.other != 0 then state.went(object(s.other))
       }
@@ -982,6 +1026,10 @@ fn close(id: Int) -> List[Int] = {
     told_of(s.other)
     // What was not read breaks the connection off, and so does closing with no time to linger (SO_LINGER).
     let breaks = s.kind == 1 and (waiting(s) > 0 or (s.family != 1 and map.get(s.options, 65549) == some(1)))
+    if breaks and tcp(s) then {
+      counts("broken", 2)
+      counts("resets", 1)
+    }
     SOCKS[s.other] = { ...o, ended: true, other: 0, trouble: if breaks then 104 else o.trouble, stage: if breaks then reset() else o.stage }
     state.came(object(s.other))
     state.went(object(s.other))
@@ -992,6 +1040,7 @@ fn close(id: Int) -> List[Int] = {
   ASKED = map.remove(ASKED, id)
   STAMPS = map.remove(STAMPS, id)
   WRONGS = map.remove(WRONGS, id)
+  JOINED = map.remove(JOINED, id)
   DEFERRED = map.remove(DEFERRED, id)
   if s.stage == listening() and LINE != [] then let_on()
   state.unstir(object(id))

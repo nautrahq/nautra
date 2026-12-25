@@ -1230,6 +1230,12 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if us < 0 or us >= 1000000 then -33
     else socks.set_option(id, level, name, if s < 0 then 1 else int.min(s, 4000000000) * 1000000000 + us * 1000)
   }
+  // IPV6_JOIN_GROUP and IPV6_LEAVE_GROUP.
+  else if level == 41 and (name == 20 or name == 21) then match user.take(m, at, 20) {
+    _ if len < 20 => -22,
+    none => -14,
+    some(b) => socks.membership_six(id, bytes.slice(b, 0, 16), bytes.try_get_int(b, 16, I32Le) ?? 0, name == 20),
+  }
   // IP_MULTICAST_IF: the address of an interface, with what may come before and after it.
   else if level == 0 and name == 32 then {
     let from = if len >= 8 then at + 4 else at
