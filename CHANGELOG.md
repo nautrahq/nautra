@@ -64,6 +64,12 @@ Releases before this file was started are described on the
   refused with the same error, and Landlock says it is switched off. `kernel/check/posix.py` compares
   what the calls do with Linux in CI.
 
+- The browser's host of a Linux guest (`playground/nautra.mjs`) can serve a
+  page or an app that is no terminal: `shelf` is a directory of the guest's
+  that outlives the run, `output` and `input` pass bytes as they are, with
+  the output and the errors apart, and a layer given as `{ size, read }` is
+  read where it is, in the parts the kernel comes to.
+
 ### Changed
 
 - Linux programs run faster: making and serving a Rails application takes
@@ -138,6 +144,9 @@ Releases before this file was started are described on the
 - `write` and `send` on a socket of a Linux guest sent the bytes the guest
   gave, and not other bytes, also when they are a buffer of the kernel's own
   (`write`, and `sendmsg` with more than one vector).
+- A Linux image published with `[invoke]` is given each request's body as its
+  input, and reaches the hosts and the tools it is granted. Before, its input
+  was empty, and one that used the network ended with a trap.
 
 ## 0.8.0 — 2026-12-16
 
