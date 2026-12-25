@@ -991,6 +991,20 @@ fn emit(mut out: Buf, i: Int, here: Int, j: Int) -> Int = match bits.field(i, 25
   _ => 0,
 }
 
+// A word of the state that is always 0.
+fn at_nought() -> Int = 448
+
+// The number v, for register d. A carried register is handed from block to
+// block, and a constant that is handed on is made ready where the unit starts,
+// with all the others, whichever block runs. So it is made to look like one
+// that is not known: it is worked out where it is.
+fn known(mut out: Buf, d: Int, v: Int) -> Unit =
+  if d != 31 and carried(d) then {
+    regload(out, at_nought())
+    k(out, v)
+    o(out, 124)
+  } else k(out, v)
+
 fn immediate(mut out: Buf, i: Int, here: Int) -> Int = {
   let sf = bits.bit(i, 31)
   let d = bits.field(i, 0, 5)
@@ -1022,7 +1036,7 @@ fn immediate(mut out: Buf, i: Int, here: Int) -> Int = {
       if (sf == 0 and nbit == 1) or x < 2 then 0
       else {
         let (imm, _) = bits.masks(nbit, imms, bits.field(i, 16, 6), sf)
-        rxv(out, n, sf)
+        if n == 31 then known(out, d, 0) else rxv(out, n, sf)
         k(out, imm)
         match bits.field(i, 29, 2) {
           0 => {
@@ -1055,8 +1069,8 @@ fn immediate(mut out: Buf, i: Int, here: Int) -> Int = {
       if opc == 1 or (sf == 0 and hw >= 32) then 0
       else {
         match opc {
-          0 => k(out, bits.fit(int.bnot(imm), sf)),
-          2 => k(out, imm),
+          0 => known(out, d, bits.fit(int.bnot(imm), sf)),
+          2 => known(out, d, imm),
           _ => {
             rx(out, d)
             k(out, int.bnot(int.bshl(65535, hw)))
@@ -1097,7 +1111,7 @@ fn immediate(mut out: Buf, i: Int, here: Int) -> Int = {
 fn address(mut out: Buf, i: Int, here: Int) -> Int = {
   let imm = bits.sx(int.bor(int.bshl(bits.field(i, 5, 19), 2), bits.field(i, 29, 2)), 21)
   let d = bits.field(i, 0, 5)
-  k(out, if bits.bit(i, 31) == 1 then bits.add(int.band(here, int.bnot(4095)), int.bshl(imm, 12)) else bits.add(here, imm))
+  known(out, d, if bits.bit(i, 31) == 1 then bits.add(int.band(here, int.bnot(4095)), int.bshl(imm, 12)) else bits.add(here, imm))
   wx(out, d)
   1
 }
@@ -2304,9 +2318,9 @@ fn called_unit(mut code: Buf, leaves: Int) -> Unit = {
   k(code, 1)
   o(code, 135)
   s(code, l_left())
+  o(code, 11)
   regload(code, 256)
   s(code, l_pc())
-  o(code, 11)
 }
 
 // A guest's return goes back to the unit that waits, if one does, wherever the
