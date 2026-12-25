@@ -2210,7 +2210,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
   195 => sysv.memory_control(m, a0, a1, a2),
   196 => sysv.attach(m, a0, a1, a2),
   197 => sysv.detach(m, a0),
-  234 => maps.turned(m, a0, a1, a2, a3),
+  234 => if a2 == 0 and sysv.lost(m, a0, user.page(a1)) then -22 else maps.turned(m, a0, a1, a2, a3),
   263 => -22,
   264 => if int.band(a4, int.bnot(5632)) != 0 then -22 else match target(m, a0, a1, a4, int.band(a4, 1024) != 0) {
     err(e) => state.errno(e),

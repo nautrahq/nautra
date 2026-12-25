@@ -166,6 +166,17 @@ fn detach(mut m: Buf, at: Int) -> Int = {
   }
 }
 
+// REMAP_FILE_PAGES over the whole of an attached segment lets go of it before
+// it is attached again: one that was removed, and that nothing else has, is
+// gone by then.
+fn lost(mut m: Buf, at: Int, size: Int) -> Bool = {
+  let last = map.values(SEGMENTS) |> list.filter((s) => s.ends and attaches(s) == 1) |> list.map((s) => s.object)
+  match list.find(state.ours().regions, (r) => list.contains(last, r.object) and r.at >= at and r.at + r.size <= at + size) {
+    some(r) => detach(m, r.at - r.off) == 0,
+    none => false,
+  }
+}
+
 fn told_memory(id: Int, s: Segment) -> Bytes =
   shown(id, s.owner, (if s.ends then 512 else 0) + (if s.locked then 1024 else 0)) + user.longs([s.size, s.attached, s.detached, s.changed]) + user.words([s.maker, s.last]) + user.longs([attaches(s), 0, 0])
 
