@@ -7,6 +7,13 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+### Fixed
+
+- A value in an `--env-file` lost the spaces at its end. It is the rest of its
+  line, as the documentation says.
+
+## 0.9.1 — 2026-12-25
+
 ### Added
 
 - [`examples/rails`](examples/rails/), a Rails application in a Linux image:
@@ -17,8 +24,29 @@ Releases before this file was started are described on the
 - A Linux guest in the browser (`playground/nautra.mjs`) could wait for ever
   for an answer that had already come, when it came at the moment the kernel
   was busy with something else.
-- A value in an `--env-file` lost the spaces at its end. It is the rest of its
-  line, as the documentation says.
+- **Writes could be lost** in a Linux guest when a process mapped a file it
+  already had mapped shared. Each mapping had a copy, and one wrote old bytes
+  over the other's. SQLite in WAL mode, which Rails uses, lost committed
+  transactions without an error when several processes wrote and the one that
+  started them held the database open. Shared memory is now one memory, and
+  Python's `multiprocessing` no longer stops for good with `spawn` or
+  `forkserver`. Anyone on 0.9.0 should update.
+- Memory in a Linux guest has the rights the program asked for, to 4 KiB: an
+  access that is not allowed is `SIGSEGV`, or `EFAULT` from a system call.
+- An instruction that was refused left its registers changed, so a program
+  that repaired the page and tried again could go on with a wrong value.
+- Many more answers to system calls are now Linux's: file locks and leases,
+  capabilities, resource limits, sockets, `/proc`. Of the Linux Test Project's
+  system call tests that pass in a container on arm64 Linux, 941 of 954 pass
+  here, and CPython's own tests pass but for seven files, five of which fail
+  on Linux too. CI holds nautra to both.
+
+### Changed
+
+- `fork` in a Linux guest shares memory until one side writes: a process
+  holding 30 MB forks in 0.18 ms, where it took 0.87 ms.
+- What a Linux image's runs translate is kept for the version of nautra that
+  made it, so the first run of an image after an update translates it again.
 
 ## 0.9.0 — 2026-12-25
 
