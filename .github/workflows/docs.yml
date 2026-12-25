@@ -18,6 +18,7 @@ on:
       - kernel/src/**
       - scripts/build-playground.sh
       - scripts/playground_starts.mjs
+      - scripts/playground_keeps.mjs
       - .github/workflows/docs.yml
   pull_request:
     paths:
@@ -30,6 +31,7 @@ on:
       - kernel/src/**
       - scripts/build-playground.sh
       - scripts/playground_starts.mjs
+      - scripts/playground_keeps.mjs
       - .github/workflows/docs.yml
   workflow_dispatch:
 
@@ -74,6 +76,10 @@ jobs:
           node scripts/playground_starts.mjs site/dist/playground unchained
           node scripts/playground_starts.mjs site/dist/playground ruby
           node scripts/playground_starts.mjs site/dist/playground unchained ruby
+      - name: A directory outlives the run, bytes pass as they are, and layers are read in part
+        run: |
+          node scripts/playground_keeps.mjs site/dist/playground
+          node scripts/playground_keeps.mjs site/dist/playground unchained
       - uses: actions/upload-pages-artifact@v3
         if: github.event_name != 'pull_request'
         with:
