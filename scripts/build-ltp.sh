@@ -23,7 +23,8 @@ make -s -j"$(nproc)" -C libs >/dev/null 2>&1
 # A test that does not build here is one scripts/ltp.py says did not run.
 make -s -k -j"$(nproc)" -C testcases/kernel/syscalls >/dev/null 2>&1 || true
 make -s -k -j"$(nproc)" -C testcases/kernel/syscalls install >/dev/null 2>&1 || true
-make -s -C testcases/lib install >/dev/null 2>&1
+make -s -k -j"$(nproc)" -C testcases/lib >/dev/null 2>&1 || true
+make -s -k -C testcases/lib install >/dev/null 2>&1 || true
 mkdir -p "$out/runtest" "$out/lib"
 cp runtest/syscalls "$out/runtest/"
 for name in libcap.so.2 libacl.so.1 libattr.so.1 libaio.so.1t64 libnuma.so.1 libkeyutils.so.1; do
