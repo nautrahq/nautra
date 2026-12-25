@@ -78,7 +78,7 @@ script downloads the one for this machine, checks it against the list, and
 puts `nautra` in `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.8.0
+curl -fsSL https://raw.githubusercontent.com/nautrahq/nautra/main/scripts/install.sh | sh -s -- 0.9.0
 ```
 
 The Linux binaries are linked statically and need nothing of the system they
@@ -86,7 +86,7 @@ run on. The same binary is in a container image for linux/amd64 and
 linux/arm64:
 
 ```bash
-docker run --rm -v "$PWD:/w:ro" ghcr.io/aid-on/nautra:0.8.0 run /w/hello.wasm
+docker run --rm -v "$PWD:/w:ro" ghcr.io/nautrahq/nautra:0.9.0 run /w/hello.wasm
 ```
 
 The image holds the binary and certificates. There is no shell in it, so a

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Published with each release as ghcr.io/aid-on/hello: the first thing to
+# Published with each release as ghcr.io/nautrahq/hello: the first thing to
 # run once nautra is installed.
 wasm = "../../target/wasm/hello.wasm"
 description = "Says hello: hello [NAME]"

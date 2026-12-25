@@ -194,7 +194,7 @@ that runs this file ([`build`](cli/build.md)); `run` ignores it.
 
 | Key | | |
 |---|---|---|
-| `from` | string, an image | the base, in place of `ghcr.io/aid-on/nautra` of the version that builds |
+| `from` | string, an image | the base, in place of `ghcr.io/nautrahq/nautra` of the version that builds |
 
 ## See also
 

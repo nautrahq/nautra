@@ -7,6 +7,8 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-25
+
 ### Added
 
 - Every line of an `--audit` file carries `v`, the version of its format,
@@ -72,6 +74,10 @@ Releases before this file was started are described on the
 
 ### Changed
 
+- **Breaking.** The container image and the example image are published as
+  `ghcr.io/nautrahq/nautra` and `ghcr.io/nautrahq/hello` from this version on,
+  and `nautra build --platform` starts from the first. Versions up to 0.8.0
+  stay under `ghcr.io/aid-on`.
 - Linux programs run faster: making and serving a Rails application takes
   about a fifth less time, and compiling one large C file with GCC a quarter
   less. A guest's function call is now a call in the translated code too, and
