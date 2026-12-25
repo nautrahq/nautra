@@ -19,9 +19,9 @@ var INPUT_TOLD = false
 
 fn ends(v: state.Desc) -> Int = int.band(v.flags, 3)
 
-fn reads(v: state.Desc) -> Bool = ends(v) != 1
+fn reads(v: state.Desc) -> Bool = ends(v) == 0 or ends(v) == 2
 
-fn writes(v: state.Desc) -> Bool = ends(v) != 0
+fn writes(v: state.Desc) -> Bool = ends(v) == 1 or ends(v) == 2
 
 fn opened(v: state.Desc) -> Int = {
   if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then nodes.hold(v.ino)
@@ -451,7 +451,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", socks.alone())
   else if v.kind == state.event_kind() then {
     let n = bytes.try_get_int(src, from, I64Le) ?? 0
-    if count < 8 or n == -1 then -22
+    if count != 8 or n == -1 then -22
     else if not has_room(state.counted(v.id), n) then -11
     else {
       state.put_count(v.id, state.counted(v.id) + n)
@@ -490,7 +490,7 @@ fn readiness(d: Int) -> Int = {
   if v.kind < 0 then 32
   else if v.kind == state.pipe_kind() then {
     let p = state.pipe(v.id)
-    let input = if not reads(v) then 0 else int.bor(if bytes.len(p.data) > 0 then 65 else 0, if p.writers <= 0 then 16 else 0)
+    let input = if not reads(v) then 0 else int.bor(if bytes.len(p.data) > 0 then 65 else 0, if p.writers <= 0 and (v.at == 0 or v.at != 1 + state.times_written(v.id)) then 16 else 0)
     let output = if not writes(v) then 0 else int.bor(if bytes.len(p.data) + 4096 <= p.room then 260 else 0, if p.readers <= 0 then 8 else 0)
     int.bor(input, output)
   }

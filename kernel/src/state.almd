@@ -155,6 +155,7 @@ fn start() -> Unit = {
   PROCS = map.new()
   THREADS = map.new()
   GRIPS = map.new()
+  OPENED = map.new()
   SPACES = map.new()
   CODES = map.new()
   JITS = map.new()
@@ -400,6 +401,15 @@ fn opened(v: Desc) -> Int = {
 }
 
 fn slot_of(p: Int, fd: Int) -> Int = if fd < 0 then 0 else if fd >= 1048576 then (if p == PID and fd == 1048576 + TID then grip_of(TID) * 2 else 0) else map.get(FDS, key(p, fd)) ?? 0
+
+// How often a named pipe was opened, by twice its number: to read, and 1 on to write.
+var OPENED: Map[Int, Int] = map.new()
+
+fn opened_once(k: Int) -> Unit = {
+  OPENED[k] = (map.get(OPENED, k) ?? 0) + 1
+}
+
+fn times_written(id: Int) -> Int = map.get(OPENED, id * 2 + 1) ?? 0
 
 // Files that were closed while a thread waits on them, by the thread. It names its
 // own by a number above all there are.

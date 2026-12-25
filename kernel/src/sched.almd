@@ -1009,6 +1009,8 @@ fn interrupted(mut m: Buf, mut regs: Buf, restarts: Bool) -> Unit = {
   let t = state.me()
   var answer = -4
   if t.state == state.waiting() then {
+    // A named pipe that waits for its other end is open already, and is not after all.
+    if t.inside == 56 and t.done > 0 then files.close_at(state.pid(), t.done % 1048576 - 1)
     if t.futex != 0 then {
       if restarts and t.deadline == 0 then {
         cpu.set_pc(regs, cpu.pc(regs) - 4)

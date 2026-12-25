@@ -473,17 +473,18 @@ fn wanted(all: List[Message], kind: Int, flags: Int) -> Int = {
 
 fn received(mut m: Buf, id: Int, at: Int, n: Int, kind: Int, flags: Int) -> Int = {
   let copies = int.band(flags, 16384) != 0
-  if id < 0 or n < 0 or (copies and (int.band(flags, 8192) != 0 or int.band(flags, 2048) == 0 or kind < 0)) then -22
+  if id < 0 or n < 0 or (copies and (int.band(flags, 8192) != 0 or int.band(flags, 2048) == 0)) then -22
   else match map.get(QUEUES, id) {
     none => if state.me().done == id + 1 then -43 else -22,
     some(q) => {
-      let k = wanted(q.all, kind, flags)
+      let k = if copies and kind < 0 then -1 else wanted(q.all, kind, flags)
       if not may(q.owner, 4) then -13
       else match (if k < 0 then none else list.get(q.all, k)) {
         none => if int.band(flags, 2048) != 0 then -42 else waits(id),
         some(x) => {
           let len = int.min(bytes.len(x.data), n)
           if len < bytes.len(x.data) and int.band(flags, 4096) == 0 then -7
+          else if len < bytes.len(x.data) and copies then -22
           else {
             if not copies then {
               QUEUES[id] = { ...q, all: list.take(q.all, k) + list.drop(q.all, k + 1), held: q.held - bytes.len(x.data), received: seconds(), receiver: state.pid() }

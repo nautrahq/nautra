@@ -98,7 +98,15 @@ fn frozen(ino: Int) -> Bool = procfs.is(ino) or (vfs.mounts() |> list.any((m) =>
 
 fn owner(n: nodes.Node) -> Bool = state.able(state.us(), 3) or n.uid == rights.filer().euid
 
-effect fn open_at(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
+// O_PATH leaves of the other flags only O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC.
+fn named_only() -> Int = 2097152 + 16384 + 32768 + 524288
+
+effect fn open_at(m: Span, fd: Int, at: Int, all: Int, mode: Int) -> Int = {
+  let flags = if int.band(all, 2097152) != 0 then int.band(all, named_only()) else all
+  if int.band(flags, 16448) == 16448 and int.band(flags, 4194304) == 0 then -22 else open_named(m, fd, at, flags, mode)!
+}
+
+effect fn open_named(m: Span, fd: Int, at: Int, flags: Int, mode: Int) -> Int = match user.text_at(m, at, 4096) {
   none => if user.fits(m, at, 1) then -36 else -14,
   some(raw) => {
     let path = names.text(raw)
@@ -124,6 +132,8 @@ effect fn open_two(m: Span, fd: Int, at: Int, how: Int, size: Int) -> Int = {
   else if list.any(bytes.to_list(user.span(m, how + 24, how + size)), (b) => b != 0) then -7
   else if int.band(flags, int.bnot(8388547)) != 0 or int.band(walk, int.bnot(63)) != 0 or int.band(walk, 24) == 24 then -22
   else if int.band(mode, int.bnot(4095)) != 0 or (mode != 0 and not making) then -22
+  else if int.band(flags, 2097152) != 0 and int.band(flags, int.bnot(named_only())) != 0 then -22
+  else if int.band(flags, 16448) == 16448 then -22
   else if walk == 0 then open_at(m, fd, at, flags, mode)!
   else match user.text_at(m, at, 4096) {
     none => if user.fits(m, at, 1) then -36 else -14,
@@ -158,7 +168,7 @@ effect fn open_from(dir: Int, path: String, flags: Int, mode: Int, hops: Int) ->
     ok(p) => {
       let n = if p.ino == 0 then nodes.blank(0, 0) else vfs.node(p.ino)
       if p.ino != 0 and n.kind == nodes.symlink() and (not nofollow or p.slash) and not only then {
-        if vfs.magic(p.ino) then open_magic(p.ino, flags)!
+        if vfs.magic(p.ino) then open_magic(p.ino, if p.slash then int.bor(flags, 16384) else flags)!
         else if hops >= 40 then -40
         else open_from(p.dir, if p.slash then n.link + "/" else n.link, flags, mode, hops + 1)!
       }
@@ -194,12 +204,13 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
   let kept = control.kept(flags)
   let blank = { ...state.no_desc(), ino: ino, flags: kept, dir: dir, name: if n.kind == nodes.directory() and not procfs.is(ino) then nodes.path_of(ino) else full_name(dir, name) }
   let hides = int.band(flags, 262144) != 0
-  if int.band(flags, 2097152) != 0 then files.added({ ...blank, kind: state.path_kind() }, closing)
+  if int.band(flags, 16384) != 0 and n.kind != nodes.directory() then -20
+  else if int.band(flags, 2097152) != 0 then files.added({ ...blank, kind: state.path_kind() }, closing)
   else if n.kind == nodes.symlink() then -40
-  else if int.band(flags, 16384) != 0 and n.kind != nodes.directory() then -20
   else if n.kind == nodes.directory() then {
-    if int.band(flags, 3) != 0 or int.band(flags, 64) != 0 then -21
+    if int.band(flags, 3) != 0 or int.band(flags, 576) != 0 then -21
     else if not vfs.may(n, 4) then -13
+    else if int.band(flags, 65536) != 0 then -22
     else if hides and not control.may_hide(n) then -1
     else opened(files.added({ ...blank, kind: state.dir_kind() }, closing))
   }
@@ -218,7 +229,7 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
     else if int.band(flags, 512) != 0 and nodes.kept_at(ino, 0) then -1
     else {
       if int.band(flags, 512) != 0 then {
-        if n.size > 0 then nodes.resize(ino, 0, state.now())
+        nodes.resize(ino, 0, state.now())
         nodes.told(dir, name, ino, 2, 0)
       }
       opened(files.added({ ...blank, kind: state.file_kind() }, closing))
@@ -254,15 +265,15 @@ fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
 // How often each FIFO was opened to be read (by its pipe's number twice) and to
 // be written to (one more). Who waits for the other end goes on once it was
 // opened, though it may be closed again before the one that waited runs.
-var OPENED: Map[Int, Int] = map.new()
-
-fn times_opened(id: Int, to_write: Bool) -> Int = map.get(OPENED, id * 2 + (if to_write then 1 else 0)) ?? 0
+fn times_opened(id: Int, to_write: Bool) -> Int = map.get(state.OPENED, id * 2 + (if to_write then 1 else 0)) ?? 0
 
 fn fifo_added(id: Int, wants: Int, v: state.Desc, closing: Bool) -> Int = {
-  let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name }, closing)
+  // One that reads and has seen no writer yet does not say that they have hung up.
+  let unseen = wants == 0 and state.pipe(id).writers <= 0
+  let fd = files.added({ ...v, kind: state.pipe_kind(), id: id, name: v.name, at: if unseen then 1 + times_opened(id, true) else 0 }, closing)
   if fd >= 0 then {
-    if wants != 1 then OPENED[id * 2] = times_opened(id, false) + 1
-    if wants != 0 then OPENED[id * 2 + 1] = times_opened(id, true) + 1
+    if wants != 1 then state.opened_once(id * 2)
+    if wants != 0 then state.opened_once(id * 2 + 1)
   }
   fd
 }
@@ -297,7 +308,9 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   let closing = int.band(flags, state.cloexec()) != 0
   let kept = control.kept(flags)
   if procfs.space_of(ino) != none then (if int.band(flags, 3) != 0 then -30 else files.added({ ...state.no_desc(), kind: state.text_kind(), ino: ino, flags: kept, name: procfs.link(ino) }, closing))
-  else if v.kind == state.file_kind() or v.kind == state.dir_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
+  // One that only names a file (O_PATH) leads to that file.
+  else if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then open_node(v.dir, vfs.base(v.name), v.ino, vfs.node(v.ino), flags)!
+  else if int.band(flags, 16384) != 0 then -20
   else if v.kind == state.socket_kind() then -6
   else if v.kind == state.text_kind() then open_node(v.dir, v.name, v.ino, vfs.node(v.ino), flags)!
   else files.added({ ...v, flags: kept, holders: 0, at: 0 }, closing)
@@ -411,11 +424,13 @@ effect fn write_vector(m: Span, fd: Int, iov: Int, n: Int, at: Int) -> Int = mat
   },
 }
 
-fn dents(mut m: Buf, fd: Int, buf: Int, room: Int) -> Int = {
+fn dents(mut m: Buf, fd: Int, buf: Int, asked: Int) -> Int = {
+  let room = if user.takes(m, buf, int.min(int.band(asked, 4294967295), 1048576)) then int.band(asked, 4294967295) else reach(m, buf, int.band(asked, 4294967295))
   let d = state.desc_of(fd)
   let v0 = state.desc(d)
-  if v0.kind < 0 then -9
+  if v0.kind < 0 or v0.kind == state.path_kind() then -9
   else if v0.kind != state.dir_kind() then -20
+  else if int.band(asked, 2147483648) != 0 then -22
   else {
     let v = if v0.at == 0 then { ...v0, names: [".", ".."] + vfs.names(v0.ino) } else v0
     let total = list.len(v.names)
@@ -441,7 +456,7 @@ fn dents(mut m: Buf, fd: Int, buf: Int, room: Int) -> Int = {
         at = at + 1
       }
     }
-    if bytes.len(out) == 0 and at < total then -22
+    if bytes.len(out) == 0 and at < total then (if room < int.band(asked, 4294967295) then -14 else -22)
     else if user.give(m, buf, out) then {
       state.put_desc(d, { ...v, at: at })
       bytes.len(out)
@@ -453,7 +468,13 @@ fn dents(mut m: Buf, fd: Int, buf: Int, room: Int) -> Int = {
 fn seek(fd: Int, off: Int, whence: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
-  if v.kind < 0 then -9
+  if v.kind < 0 or v.kind == state.path_kind() then -9
+  else if whence < 0 or whence > 4 then -22
+  // Some devices are always at their start.
+  else if list.contains([state.null_kind(), state.zero_kind(), state.full_kind()], v.kind) then 0
+  else if v.kind == state.random_kind() then v.at
+  // What the kernel makes up has no end to count from, and neither has a directory of files.
+  else if whence >= 2 and (v.kind == state.text_kind() or (v.kind == state.dir_kind() and not procfs.is(v.ino))) then -22
   else if list.contains([state.pipe_kind(), state.socket_kind(), state.stdin_kind(), state.stdout_kind(), state.stderr_kind(), state.master_kind(), state.slave_kind(), state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind()], v.kind) then -29
   else {
     let size = if v.kind == state.file_kind() then nodes.get(v.ino).size else bytes.len(v.text)
@@ -674,6 +695,13 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
     // FIGETBSZ, and what an entropy pool has to give.
     2 if control.is_file(v) => if user.give_word(m, at, 4096) then 0 else -14,
     2147766784 if v.kind == state.random_kind() => if user.give_word(m, at, 256) then 0 else -14,
+    21537 if not user.fits(m, at, 4) => -14,
+    21586 if not user.fits(m, at, 4) => -14,
+    // FIOSETOWN and SIOCSPGRP, FIOGETOWN and SIOCGPGRP.
+    35073 if v.kind == state.socket_kind() => if user.fits(m, at, 4) then control.plain_owner(d, user.int32(m, at)) else -14,
+    35074 if v.kind == state.socket_kind() => if user.fits(m, at, 4) then control.plain_owner(d, user.int32(m, at)) else -14,
+    35075 if v.kind == state.socket_kind() => if user.give_word(m, at, control.owner_of(d)) then 0 else -14,
+    35076 if v.kind == state.socket_kind() => if user.give_word(m, at, control.owner_of(d)) then 0 else -14,
     21586 if control.can_tell(v) => control.set_flags(d, fd, if user.word(m, at) != 0 then int.bor(v.flags, 8192) else int.band(v.flags, int.bnot(8192))),
     21537 => {
       state.put_desc(d, { ...v, flags: if user.word(m, at) != 0 then int.bor(v.flags, 2048) else int.band(v.flags, int.bnot(2048)) })
@@ -727,6 +755,12 @@ effect fn added_name(m: Span, fd: Int, at: Int, n: nodes.Node) -> Int = match sp
     },
 }
 
+// Who does not own a file may give it another name only where it could do as much
+// harm without (protected_hardlinks): a plain one it may read and write.
+fn may_link(n: nodes.Node) -> Bool =
+  n.uid == rights.filer().euid or state.able(state.us(), 3)
+    or (n.kind == nodes.regular() and int.band(n.mode, 2048) == 0 and int.band(n.mode, 1032) != 1032 and vfs.may(n, 6))
+
 effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 1024) != 0) {
   err(e) => state.errno(e),
   ok((ino, n)) => match spot(m, to_fd, to_at) {
@@ -736,6 +770,7 @@ effect fn link_at(m: Span, fd: Int, at: Int, to_fd: Int, to_at: Int, flags: Int)
       else if n.kind == nodes.directory() then -1
       else if vfs.frozen(p.dir) then -30
       else if procfs.is(ino) or procfs.is(p.dir) then -18
+      else if not may_link(n) then -1
       else if not vfs.may(vfs.node(p.dir), 3) then -13
       else {
         nodes.attach(p.dir, p.name, ino)
@@ -871,9 +906,23 @@ fn swapped_mask(m: Span, at: Int) -> Unit = {
   if at != 0 and t.restore < 0 then state.put_thread({ ...t, restore: t.mask, mask: int.band(user.long(m, at), unmaskable()) })
 }
 
-fn poll(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int) -> Int =
+// What is left of the time a call was to wait at most is told where that was given.
+fn told_left(mut m: Buf, at: Int, r: Int) -> Int = {
+  if at != 0 and r >= 0 then {
+    let until = state.me().deadline
+    if until > 0 then {
+      let _ = user.give(m, at, user.time_bytes(int.max(until - state.mono(), 0)))
+    }
+  }
+  r
+}
+
+fn poll(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int, size: Int) -> Int = told_left(m, timeout, polled(m, at, n, timeout, mask, size))
+
+fn polled(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int, size: Int) -> Int =
   if timeout != 0 and not user.fits(m, timeout, 16) then -14
-  else if n < 0 or n > 1048576 then -22
+  else if mask != 0 and size != 8 then -22
+  else if n < 0 or n > state.us().files then -22
   else if not user.takes(m, at, n * 8) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
   else {
     swapped_mask(m, mask)
@@ -893,6 +942,15 @@ fn poll(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int) -> Int =
     }
   }
 
+// How many of the n bytes at a can be written to before the first that cannot.
+fn reach(m: Span, a: Int, n: Int) -> Int = {
+  var got = 0
+  while got < n and user.takes(m, a + got, int.min(4096 - (a + got) % 4096, n - got)) {
+    got = got + int.min(4096 - (a + got) % 4096, n - got)
+  }
+  got
+}
+
 fn moved_on(mut m: Buf, at: Int, by: Int) -> Unit = {
   let was = user.long(m, at)
   user.set_i64(m, at, was + by)
@@ -902,10 +960,14 @@ fn asked(m: Span, a: Int, fd: Int) -> Bool = a != 0 and int.band(user.at_u8(m, a
 
 fn unfit(m: Span, a: Int, size: Int) -> Bool = a != 0 and not user.takes(m, a, size)
 
-fn select(mut m: Buf, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = {
+fn select(mut m: Buf, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = told_left(m, timeout, selected(m, n, r_at, w_at, e_at, timeout, sig_at))
+
+fn selected(mut m: Buf, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = {
   let size = (n + 63) / 64 * 8
   if n < 0 or n > 1048576 then -22
   else if unfit(m, r_at, size) or unfit(m, w_at, size) or unfit(m, e_at, size) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
+  else if sig_at != 0 and not user.fits(m, sig_at, 16) then -14
+  else if sig_at != 0 and user.long(m, sig_at) != 0 and user.long(m, sig_at + 8) != 8 then -22
   else {
     if sig_at != 0 then swapped_mask(m, user.long(m, sig_at))
     var count = 0
@@ -1040,7 +1102,7 @@ effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
   if socket_of(fd) < 0 then socket_of(fd)
   else match address_at(m, at, len) {
     none => wrong_address(len),
-    some(a) => if bytes.len(a) < 2 or (socks.get(v.id).family == 1 and bytes.try_get_int(a, 0, U16Le) != some(1)) then -22
+    some(a) => if bytes.len(a) < 2 or (socks.get(v.id).family == 1 and (bytes.len(a) > 110 or bytes.try_get_int(a, 0, U16Le) != some(1))) then -22
       else if socks.get(v.id).family == 1 and bytes.len(a) > 2 and bits.byte(a, 2) != 0 then match from(-100) {
         err(e) => state.errno(e),
         ok(dir) => match vfs.place(dir, vfs.text(a, 2, bytes.len(a) - 2)) {
@@ -1961,6 +2023,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else if a2 < 0 or a3 <= 0 then -22
     // Room is made, or a hole that leaves the file as long as it was.
     else if not list.contains([0, 1, 3], a1) then -95
+    else if not list.contains([state.file_kind(), state.dir_kind(), state.pipe_kind()], v.kind) then -19
     else if not files.writes(v) then -9
     else if v.kind == state.pipe_kind() then -29
     else if v.kind != state.file_kind() then -19
@@ -1970,7 +2033,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else {
       files.told(v, 2)
       if int.band(a1, 2) != 0 then nodes.write(v.ino, a2, bytes.zeros(int.max(int.min(a3, n.size - a2), 0)), 0, int.max(int.min(a3, n.size - a2), 0), state.now())
-      else if int.band(a1, 1) == 0 and a2 + a3 > n.size then nodes.resize(v.ino, a2 + a3, state.now())
+      else nodes.resize(v.ino, if int.band(a1, 1) == 0 then int.max(a2 + a3, n.size) else n.size, state.now())
       0
     }
   },
@@ -2038,22 +2101,29 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, -1)!,
   65 => if state.is_open(a0) then read_vector(m, a0, a1, a2, -1)! else -9,
   66 => if state.is_open(a0) then write_vector(m, a0, a1, a2, -1)! else -9,
-  67 => if a3 < 0 then -22 else if not state.is_open(a0) then -9 else if not seekable(a0) then -29 else read_call(m, a0, a1, a2, a3)!,
-  68 => if a3 < 0 then -22 else if not state.is_open(a0) then -9 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
-  69 => if a3 < 0 then -22 else if not state.is_open(a0) then -9 else if not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
-  70 => if a3 < 0 then -22 else if not state.is_open(a0) then -9 else if not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
-  286 => if not state.is_open(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
-  287 => if not state.is_open(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
+  67 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_call(m, a0, a1, a2, a3)!,
+  68 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
+  69 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
+  70 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
+  286 => if not usable(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
+  287 => if not usable(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
   71 => if a2 != 0 and not user.takes(m, a2, 8) then -14 else if not state.is_open(a1) or not files.reads(state.file(a1)) then -9 else if a2 != 0 and not seekable(a1) then -29 else if a2 != 0 and user.long(m, a2) < 0 then -22 else if not state.is_open(a0) or not files.writes(state.file(a0)) then -9 else if int.band(state.file(a0).flags, state.append()) != 0 then -22 else {
     let n = copy_between(a1, a0, if a2 == 0 then -1 else user.long(m, a2), -1, a3)!
     if n > 0 and a2 != 0 then moved_on(m, a2, n)
     n
   },
-  285 => if state.file(a0).kind != state.file_kind() or state.file(a2).kind != state.file_kind() then (if state.is_open(a0) and state.is_open(a2) then -22 else -9) else {
+  285 => if a5 != 0 then -22 else if not usable(a0) or not usable(a2) then -9
+    else if state.file(a0).kind == state.dir_kind() or state.file(a2).kind == state.dir_kind() then -21
+    else if state.file(a0).kind != state.file_kind() or state.file(a2).kind != state.file_kind() then -22
+    else if not files.reads(state.file(a0)) or not files.writes(state.file(a2)) or int.band(state.file(a2).flags, 1024) != 0 then -9
+    else if (a1 != 0 and not user.takes(m, a1, 8)) or (a3 != 0 and not user.takes(m, a3, 8)) then -14
+    else {
     let from = if a1 == 0 then state.file(a0).at else user.long(m, a1)
     let to = if a3 == 0 then state.file(a2).at else user.long(m, a3)
     let over = state.file(a0).ino == state.file(a2).ino and int.max(from, to) < int.min(from, to) + a4
-    let n = if over then -22 else copy_between(a0, a2, if a1 == 0 then -1 else from, if a3 == 0 then -1 else to, a4)!
+    // Counted without a sign, the end may not come before the start.
+    let past = (at: Int) => if at < 0 then a4 < 0 or a4 >= 0 - at else a4 < 0 and at + a4 >= 0
+    let n = if past(from) or past(to) then -75 else if from < 0 or to < 0 or over then -22 else copy_between(a0, a2, if a1 == 0 then -1 else from, if a3 == 0 then -1 else to, a4)!
     if n > 0 and a1 != 0 then moved_on(m, a1, n)
     if n > 0 and a3 != 0 then moved_on(m, a3, n)
     n
@@ -2062,7 +2132,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   76 => spliced(m, a0, a1, a2, a3, a4, a5)!,
   77 => teed(a0, a1, a2, a3),
   72 => select(m, a0, a1, a2, a3, a4, a5),
-  73 => poll(m, a0, a1, a2, a3),
+  73 => poll(m, a0, a1, a2, a3, a4),
   74 => if a2 != 8 or int.band(a3, int.bnot(526336)) != 0 then -22 else if not user.fits(m, a1, 8) then -14 else if user.signed(a0) >= 0 then {
     let v = state.file(a0)
     if v.kind < 0 then -9
@@ -2114,7 +2184,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     state.tid()
   },
   101 => sleep_until(m, 1, 0, a0),
-  115 => if a0 < 0 or a0 > 11 or a0 == 10 then -22 else if list.contains([3, 4, 5, 6], a0) then -95 else sleep_until(m, a0, a1, a2),
+  115 => if a0 < 0 and int.band(a0, 7) != 3 and not user.fits(m, a2, 16) then -14 else if a0 < 0 or a0 > 11 or a0 == 10 then -22 else if list.contains([3, 4, 5, 6], a0) then -95 else sleep_until(m, a0, a1, a2),
   102 => if a0 < 0 or a0 > 2 then -22 else if user.give(m, a1, interval_shown(a0)) then 0 else -14,
   103 => if a1 != 0 and not user.fits(m, a1, 32) then -14 else if a0 < 0 or a0 > 2 then -22 else interval(m, a0, a1, a2),
   107 => tickers.made(m, a0, a1, a2),
@@ -2335,7 +2405,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   284 => if int.band(a2, int.bnot(1)) != 0 then -22 else maps.locked(a0, a1, true, a2 == 1, lockable()),
   232 => maps.resident(m, a0, a1, a2),
   233 => maps.advised(m, a0, a1, a2),
-  223 => if state.file(a0).kind < 0 then -9 else if state.file(a0).kind == state.pipe_kind() then -29 else if a3 < 0 or a3 > 5 or a2 < 0 then -22 else 0,
+  223 => if not usable(a0) then -9 else if state.file(a0).kind == state.pipe_kind() then -29 else if a3 < 0 or a3 > 5 or a2 < 0 then -22 else 0,
   213 => if state.file(a0).kind < 0 or not files.reads(state.file(a0)) then -9 else if state.file(a0).kind != state.file_kind() then -22 else 0,
   278 => if int.band(a2, int.bnot(7)) != 0 or int.band(a2, 6) == 6 then -22 else {
     let n = int.min(a1, 33554431)
@@ -2476,6 +2546,9 @@ fn counted_new(n: Int) -> Int = {
   id
 }
 
+// Whether a descriptor is open for more than to name a file (O_PATH).
+fn usable(fd: Int) -> Bool = state.is_open(fd) and state.file(fd).kind != state.path_kind()
+
 fn seekable(fd: Int) -> Bool = list.contains([state.file_kind(), state.text_kind(), state.null_kind(), state.zero_kind(), state.random_kind(), state.full_kind(), state.dir_kind()], state.file(fd).kind)
 
 // A file is made longer or shorter.
@@ -2598,6 +2671,8 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
     7 => if rights.secure(p.pid, rights.keeps()) then 1 else 0,
     8 => rights.kept(a1),
     // Time is counted as it is spent, which is what 0 stands for.
+    // PR_SET_MM is for who has CAP_SYS_RESOURCE.
+    35 if not state.able(p, 24) => -1,
     13 => 0,
     14 => if a1 == 0 then 0 else -22,
     23 => rights.bounded(a1),

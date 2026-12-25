@@ -59,7 +59,9 @@ fn given_owner(m: Span, d: Int, at: Int) -> Int =
   if not user.fits(m, at, 8) then -14 else owners.put(d, user.int32(m, at), user.int32(m, at + 4))
 
 // F_SETOWN: a process, or below 0 a group of them.
-fn plain_owner(d: Int, who: Int) -> Int = if who < 0 then owners.put(d, 2, 0 - who) else owners.put(d, 1, who)
+fn plain_owner(d: Int, who: Int) -> Int = if who == -2147483648 then -22 else if who < 0 then owners.put(d, 2, 0 - who) else owners.put(d, 1, who)
+
+fn owner_of(d: Int) -> Int = if owners.of(d).kind == 2 then 0 - owners.of(d).who else owners.of(d).who
 
 // F_ADD_SEALS: what may no longer be done to a memory file, whoever has it open.
 fn sealed(v: state.Desc, asked: Int) -> Int = {
@@ -93,7 +95,7 @@ fn asked(mut m: Buf, fd: Int, command: Int, arg: Int) -> Int = {
     3 => flags_of(v),
     4 => set_flags(d, fd, arg),
     8 => plain_owner(d, user.signed(arg)),
-    9 => if owners.of(d).kind == 2 then 0 - owners.of(d).who else owners.of(d).who,
+    9 => owner_of(d),
     10 => owners.put_signal(d, arg),
     11 => owners.of(d).sig,
     15 => given_owner(m, d, arg),
