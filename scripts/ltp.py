@@ -23,7 +23,8 @@ parser.add_argument("--only", default="")
 parser.add_argument("--all", action="store_true")
 parser.add_argument("--on", choices=["nautra", "docker"], default="nautra")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
-parser.add_argument("--limit", type=int, default=90, help="seconds for one test")
+# Longer than the time LTP itself gives any of them, so that only one that hangs is stopped here.
+parser.add_argument("--limit", type=int, default=240, help="seconds for one test")
 parser.add_argument("--record", default="")
 args = parser.parse_args()
 

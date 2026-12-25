@@ -1,3 +1,4 @@
+import self.areas
 import self.jit
 import self.room
 
@@ -7,13 +8,16 @@ type Desc = { kind: Int, ino: Int, at: Int, flags: Int, holders: Int, dir: Int, 
 
 type Region = { at: Int, size: Int, object: Int, off: Int, writes: Bool }
 
-type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region] }
+type Space = { users: Int, size: Int, brk: Int, floor: Int, stack: Int, top: Int, high: Int, peak: Int, gaps: List[(Int, Int)], clean: List[(Int, Int)], regions: List[Region], areas: List[areas.Area] }
 
-type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, exe: String, args: Bytes, uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int, umask: Int, handlers: Map[Int, Action], pending: Int, low: Int, high: Int, files: Int, hard: Int, state: Int, code: Int, told: Bool, lender: Int, born: Int, spent: Int }
+type Proc = { pid: Int, ppid: Int, pgid: Int, sid: Int, space: Int, cwd: Int, exe: String, args: Bytes, uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int, umask: Int, handlers: Map[Int, Action], pending: Int, low: Int, high: Int, files: Int, hard: Int, state: Int, code: Int, told: Bool, lender: Int, born: Int, spent: Int, served: Int }
 
 type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restore: Int, state: Int, deadline: Int, seen: Int, done: Int, futex: Int, bits: Int, clear: Int, alt: Int, alt_size: Int, inside: Int, name: String }
 
-type Pipe = { data: Bytes, readers: Int, writers: Int }
+// room is how much a pipe holds. packets is empty but for a pipe written to with
+// O_DIRECT: what each write left there is read alone, and a run of other bytes
+// between them is given below 0.
+type Pipe = { data: Bytes, readers: Int, writers: Int, room: Int, packets: List[Int] }
 
 type Info = { code: Int, pid: Int, uid: Int, value: Int }
 
@@ -77,13 +81,13 @@ fn pause(ns: Int) -> Int = {
   }
 }
 
-fn no_one() -> Proc = { pid: 0, ppid: 0, pgid: 0, sid: 0, space: 0, cwd: 1, exe: "", args: bytes.new(), uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, groups: [], caps: 0, umask: 18, handlers: map.new(), pending: 0, low: 0, high: 0, files: 1024, hard: 1048576, state: zombie(), code: 0, told: false, lender: 0, born: 0, spent: 0 }
+fn no_one() -> Proc = { pid: 0, ppid: 0, pgid: 0, sid: 0, space: 0, cwd: 1, exe: "", args: bytes.new(), uid: 0, euid: 0, suid: 0, gid: 0, egid: 0, sgid: 0, groups: [], caps: 0, umask: 18, handlers: map.new(), pending: 0, low: 0, high: 0, files: 1024, hard: 1048576, state: zombie(), code: 0, told: false, lender: 0, born: 0, spent: 0, served: 0 }
 
 fn no_thread() -> Thread = { tid: 0, pid: 0, regs: bytes.new(), mask: 0, pending: 0, restore: -1, state: zombie(), deadline: 0, seen: 0, done: 0, futex: 0, bits: 0, clear: 0, alt: 0, alt_size: 0, inside: 0, name: "" }
 
 fn no_desc() -> Desc = { kind: -1, ino: 0, at: 0, flags: 0, holders: 0, dir: 0, name: "", id: 0, names: [], text: bytes.new() }
 
-fn no_space() -> Space = { users: 0, size: 0, brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [] }
+fn no_space() -> Space = { users: 0, size: 0, brk: 0, floor: 0, stack: 0, top: 0, high: 0, peak: 0, gaps: [], clean: [], regions: [], areas: [] }
 
 var PROCS: Map[Int, Proc] = map.new()
 
@@ -158,6 +162,7 @@ fn start() -> Unit = {
   WATCHES = map.new()
   STIRS = map.new()
   INFOS = map.new()
+  LINE = []
   FLOCKS = map.new()
   RANGES = map.new()
   NOTICES = map.new()
@@ -177,9 +182,33 @@ var NOW: Int = 0
 
 var MONO: Int = 0
 
-fn timed(now: Int, mono: Int) -> Unit = {
-  NOW = now
+// How far the time of day is ahead of the monotonic clock.
+var APART: Int = 0
+
+fn apart() -> Int = APART
+
+// The host tells the time of day in whole milliseconds, and a program that waits
+// until a time of day sees every one of its nanoseconds. So the time of day goes
+// on with the monotonic clock, and moves only when the host's leaves it behind or
+// is left behind: `told` is the millisecond the host is in.
+fn timed(told: Int, mono: Int) -> Unit = {
+  if mono + APART < told then APART = told - mono
+  else if mono + APART >= told + 1000000 then APART = told + 999999 - mono
+  NOW = mono + APART
   MONO = mono
+}
+
+test "the time of day goes on between the host's milliseconds" {
+  timed(5000000000, 1000)
+  assert_eq(now(), 5000000000)
+  timed(5000000000, 401000)
+  assert_eq(now(), 5000400000)
+  timed(5001000000, 701000)
+  assert_eq(now(), 5001000000)
+  timed(5001000000, 1701000)
+  assert_eq(now(), 5001999999)
+  timed(4000000000, 1801000)
+  assert_eq(now(), 4000999999)
 }
 
 fn now() -> Int = NOW
@@ -257,6 +286,11 @@ fn become(t: Int) -> Unit = {
 fn proc(p: Int) -> Proc = map.get(PROCS, p) ?? no_one()
 
 fn us() -> Proc = proc(PID)
+
+// Whether a process holds one of Linux's capabilities. caps is what it has in
+// effect, a bit each, and above those 32 what it may put in effect: none a
+// container is given is numbered higher (rights.almd).
+fn able(p: Proc, right: Int) -> Bool = right < 32 and int.band(p.caps, int.bshl(1, right)) != 0
 
 fn put_proc(p: Proc) -> Unit = {
   PROCS[p.pid] = p
@@ -409,7 +443,7 @@ fn added(v: Desc, closing: Bool) -> Int = {
   }
 }
 
-fn pipe(id: Int) -> Pipe = map.get(PIPES, id) ?? { data: bytes.new(), readers: 0, writers: 0 }
+fn pipe(id: Int) -> Pipe = map.get(PIPES, id) ?? { data: bytes.new(), readers: 0, writers: 0, room: 65536, packets: [] }
 
 fn put_pipe(id: Int, p: Pipe) -> Unit = {
   PIPES[id] = p
@@ -448,15 +482,34 @@ fn object(v: Desc) -> Int = v.kind * 4294967296 + v.id
 
 fn stirred(o: Int) -> (Int, Int) = map.get(STIRS, o) ?? (0, 0)
 
+// Whether a file is to tell its owner of what comes to it, and what came since
+// it was asked: the object, and whether there is something to read.
+var LISTENED: Bool = false
+
+var ARRIVED: List[(Int, Bool)] = []
+
+fn listen(on: Bool) -> Unit = {
+  LISTENED = on
+  ARRIVED = []
+}
+
+fn take_arrived() -> List[(Int, Bool)] = {
+  let all = ARRIVED
+  if all != [] then ARRIVED = []
+  all
+}
+
 fn came(o: Int) -> Unit = {
   let (a, b) = stirred(o)
   STIRS[o] = (a + 1, b)
+  if LISTENED then ARRIVED = ARRIVED + [(o, true)]
   stir()
 }
 
 fn went(o: Int) -> Unit = {
   let (a, b) = stirred(o)
   STIRS[o] = (a, b + 1)
+  if LISTENED then ARRIVED = ARRIVED + [(o, false)]
   stir()
 }
 
@@ -465,17 +518,51 @@ fn rearm(o: Int, reading: Bool) -> Unit = {
   STIRS[o] = if reading then (a + 1, b) else (a, b + 1)
 }
 
+// What came to an object, by its count, has been given to one of those who asked
+// for it to be given to one alone (EPOLLEXCLUSIVE).
+var TAKEN: Map[Int, (Int, Int)] = map.new()
+
+fn taken_by_other(o: Int, id: Int) -> Bool = match map.get(TAKEN, o) {
+  some((n, who)) => {
+    let (came, _) = stirred(o)
+    who != id and n == came
+  },
+  none => false,
+}
+
+fn take(o: Int, id: Int) -> Unit = {
+  let (came, _) = stirred(o)
+  TAKEN[o] = (came, id)
+}
+
 fn unstir(o: Int) -> Unit = {
   STIRS = map.remove(STIRS, o)
+  if map.len(TAKEN) > 0 then TAKEN = map.remove(TAKEN, o)
 }
 
 fn sig_bit(sig: Int) -> Int = int.bshl(1, sig - 1)
 
 fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { code: 0, pid: 0, uid: 0, value: 0 }
 
+// A signal of the later kind (32 and on) that came while one like it was waiting
+// waits behind it, with what it says; the earlier kind are one, however many came.
+var LINE: List[(Int, Int, Info)] = []
+
+fn is_waiting(who: Int, sig: Int) -> Bool = int.band(if who < 0 then thread(0 - who).pending else proc(who).pending, sig_bit(sig)) != 0
+
+fn next_in_line() -> Unit =
+  if LINE != [] then {
+    let all = LINE
+    LINE = []
+    for (who, sig, what) in all {
+      if who < 0 then raise_on(0 - who, sig, what) else raise_at(who, sig, what)
+    }
+  }
+
 fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
   let q = proc(p)
-  if q.pid != 0 and q.state != zombie() then {
+  if q.pid != 0 and q.state != zombie() and sig >= 32 and is_waiting(p, sig) then LINE = LINE + [(p, sig, what)]
+  else if q.pid != 0 and q.state != zombie() then {
     let cleared = if sig == 18 then int.band(q.pending, int.bnot(int.bor(sig_bit(19), int.bor(sig_bit(20), int.bor(sig_bit(21), sig_bit(22)))))) else q.pending
     PROCS[p] = { ...q, pending: int.bor(cleared, sig_bit(sig)) }
     INFOS[p * 64 + sig] = what
@@ -485,7 +572,8 @@ fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
 
 fn raise_on(t: Int, sig: Int, what: Info) -> Unit = {
   let q = thread(t)
-  if q.tid != 0 then {
+  if q.tid != 0 and sig >= 32 and is_waiting(0 - t, sig) then LINE = LINE + [(0 - t, sig, what)]
+  else if q.tid != 0 then {
     THREADS[t] = { ...q, pending: int.bor(q.pending, sig_bit(sig)) }
     INFOS[t * 64 + sig] = what
     stir()
@@ -517,6 +605,18 @@ fn all_notices() -> List[Int] = map.keys(NOTICES)
 fn queue(id: Int) -> List[Bytes] = map.get(QUEUES, id) ?? []
 
 fn put_queue(id: Int, q: List[Bytes]) -> Unit = {
+  QUEUES[id] = q
+}
+
+fn queue_end(id: Int) -> (Int, Option[Bytes]) = match map.get(QUEUES, id) {
+  some(q) => (list.len(q), list.last(q)),
+  none => (0, none),
+}
+
+fn put_last(id: Int, b: Bytes) -> Unit = {
+  var q = queue(id)
+  QUEUES[id] = []
+  q = q + [b]
   QUEUES[id] = q
 }
 

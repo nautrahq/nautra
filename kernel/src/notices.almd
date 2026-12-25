@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+// What happens to files, told to those who asked: a descriptor that watches
+// them (inotify), and the owner of an open directory (dnotify).
+import self.nodes
+import self.owners
+import self.state
+
+fn is_dir() -> Int = 1073741824
+
+// A name that changed inside one directory, which only dnotify is told.
+fn within() -> Int = 268435456
+
+fn one_shot() -> Int = 2147483648
+
+// Every event a watch may ask for.
+fn events() -> Int = 4095
+
+// What a program was told is waiting for it is no more than this
+// (/proc/sys/fs/inotify/max_queued_events).
+fn most() -> Int = 16384
+
+// An open directory whose owner is told what happens in it (F_NOTIFY).
+type Told = { desc: Int, fd: Int, pid: Int, ino: Int, mask: Int }
+
+var DIRECTORIES: List[Told] = []
+
+fn start() -> Unit = {
+  DIRECTORIES = []
+}
+
+fn any() -> Bool = DIRECTORIES != []
+
+fn event(number: Int, mask: Int, cookie: Int, name: String) -> Bytes = {
+  let raw = bytes.from_string(name)
+  let len = if name == "" then 0 else (bytes.len(raw) + 16) / 16 * 16
+  var b = bytes.buf(16 + len)
+  bytes.put_int(b, 0, int.band(number, 4294967295), U32Le)
+  bytes.put_int(b, 4, mask, U32Le)
+  bytes.put_int(b, 8, cookie, U32Le)
+  bytes.put_int(b, 12, len, U32Le)
+  bytes.copy_from(b, raw, 16, 0, bytes.len(raw))
+  bytes.freeze(b)
+}
+
+// One more event waits to be read, unless the last says the same or there are
+// too many, which the last then says.
+fn queued(id: Int, e: Bytes) -> Unit = {
+  let (n, last) = state.queue_end(id)
+  if n < most() then {
+    if last != some(e) then state.put_last(id, e)
+  }
+  else if n == most() then state.put_last(id, event(-1, 16384, 0, ""))
+  state.came(state.notice_kind() * 4294967296 + id)
+}
+
+fn unwatched(id: Int, number: Int) -> Unit = {
+  state.put_notices(id, state.notices(id) |> list.filter((w) => w.number != number))
+  nodes.watch(-1)
+  queued(id, event(number, 32768, 0, ""))
+}
+
+// Watches a file, or changes what is watched of it: the watch's number.
+fn watched(id: Int, ino: Int, mask: Int) -> Int = {
+  let had = state.notices(id)
+  let kept = int.band(mask, events() + 67108864 + one_shot())
+  match list.find(had, (w) => w.ino == ino) {
+    some(_) if int.band(mask, 268435456) != 0 => -17,
+    some(w) => {
+      state.put_notices(id, had |> list.map((x) => if x.ino == ino then { ...x, mask: if int.band(mask, 536870912) != 0 then int.bor(x.mask, kept) else kept } else x))
+      w.number
+    },
+    none => {
+      let number = state.counted(id) + 1
+      state.put_count(id, number)
+      state.put_notices(id, had + [{ ino: ino, mask: kept, number: number }])
+      nodes.watch(1)
+      number
+    },
+  }
+}
+
+// F_NOTIFY: 0 stops it.
+fn directory(d: Int, fd: Int, mask: Int) -> Int = {
+  let v = state.desc(d)
+  if v.kind != state.dir_kind() then -20
+  else {
+    let had = list.find(DIRECTORIES, (t) => t.desc == d and t.pid == state.pid())
+    closed(state.pid(), d)
+    if int.band(mask, 63) != 0 then {
+      let before = (had |> option.map((t) => t.mask)) ?? 0
+      owners.put_if_none(d)
+      DIRECTORIES = DIRECTORIES + [{ desc: d, fd: fd, pid: state.pid(), ino: v.ino, mask: int.bor(int.band(mask, 2147483711), before) }]
+      nodes.watch(1)
+    }
+    0
+  }
+}
+
+fn closed(p: Int, d: Int) -> Unit =
+  if list.any(DIRECTORIES, (t) => t.desc == d and t.pid == p) then {
+    DIRECTORIES = DIRECTORIES |> list.filter((t) => t.desc != d or t.pid != p)
+    nodes.watch(-1)
+  }
+
+// Where a file that something happened to is: where it was said to be if it
+// still is there or is nowhere any more, else the watched directory it is in.
+fn placed(c: nodes.Change) -> nodes.Change =
+  if c.dir < 0 or c.ino == 0 or int.band(c.mask, 960) != 0 or (c.dir > 0 and nodes.child(c.dir, c.name) == c.ino) then c
+  else if c.dir > 0 and nodes.get(c.ino).nlink <= 0 then c
+  else {
+    let up = nodes.get(c.ino).up
+    let above = if nodes.is_dir(c.ino) then [up] else (state.all_notices() |> list.flat_map((id) => state.notices(id) |> list.map((w) => w.ino))) + (DIRECTORIES |> list.map((t) => t.ino))
+    match above |> list.find((dir) => dir != c.ino and nodes.name_in(dir, c.ino) != "") {
+      some(dir) => { ...c, dir: dir, name: nodes.name_in(dir, c.ino) },
+      none => { ...c, dir: -1 },
+    }
+  }
+
+// Whether it happened to a file whose name is gone, through what still has it open.
+fn nameless(c: nodes.Change) -> Bool = int.band(c.mask, 59) != 0 and (c.dir <= 0 or nodes.child(c.dir, c.name) != c.ino)
+
+fn told_watches(c: nodes.Change) -> Unit =
+  for id in state.all_notices() {
+    let kind = int.band(c.mask, events())
+    let mask = if int.band(kind, 3072) != 0 then kind else int.band(c.mask, events() + is_dir())
+    let all = state.notices(id)
+    // Whoever watches the directory is told first, by name.
+    let above = all |> list.filter((w) => w.ino == c.dir and int.band(kind, 3072) == 0) |> list.map((w) => (w, c.name))
+    let own = all |> list.filter((w) => w.ino == c.ino and int.band(kind, 960) == 0) |> list.map((w) => (w, ""))
+    for (w, name) in above + own {
+      let hits = int.band(w.mask, kind) != 0 and not (int.band(w.mask, 67108864) != 0 and nameless(c))
+      if hits then queued(id, event(w.number, mask, c.cookie, name))
+      if kind == 1024 or (hits and int.band(w.mask, one_shot()) != 0) then unwatched(id, w.number)
+    }
+  }
+
+fn asks(mask: Int) -> Int = {
+  let bit = (events: Int, says: Int) => if int.band(mask, events) != 0 then says else 0
+  bit(1, 1) + bit(2, 2) + bit(384, 4) + bit(576, 8) + bit(within(), 16) + bit(4, 32)
+}
+
+fn told_owners(c: nodes.Change) -> Unit =
+  for t in DIRECTORIES {
+    if (t.ino == c.dir or t.ino == c.ino and int.band(c.mask, 960) == 0) and int.band(t.mask, asks(c.mask)) != 0 then {
+      owners.send(t.desc, t.fd, 3)
+      if int.band(t.mask, 2147483648) == 0 then closed(t.pid, t.desc)
+    }
+  }
+
+fn due() -> Unit = {
+  let said = nodes.changes()
+  for one in said {
+    let c = placed(one)
+    told_watches(c)
+    if DIRECTORIES != [] then told_owners(c)
+  }
+}
+
+test "a directory's watch hears of a file by name before the file's own does" {
+  nodes.start()
+  state.start()
+  start()
+  let ino = nodes.made(nodes.blank(nodes.regular(), 420))
+  nodes.attach(nodes.root(), "f", ino)
+  let whole = watched(3, nodes.root(), 4)
+  let own = watched(3, ino, 4 + one_shot())
+  nodes.told(0, "", ino, 4, 0)
+  nodes.told(0, "", ino, 4, 0)
+  due()
+  let seen = state.queue(3) |> list.map((b) => (bytes.try_get_int(b, 0, U32Le) ?? 0, bytes.try_get_int(b, 4, U32Le) ?? 0, bytes.len(b)))
+  assert_eq(seen, [(whole, 4, 32), (own, 4, 16), (own, 32768, 16), (whole, 4, 32)])
+}

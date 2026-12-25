@@ -40,7 +40,7 @@ pub fn nk_net_ready(_id: i64) -> i64 {
     16
 }
 
-pub fn nk_net_wait(_ms: i64) -> i64 {
+pub fn nk_net_wait_us(_us: i64) -> i64 {
     0
 }
 

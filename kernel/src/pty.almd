@@ -137,12 +137,32 @@ fn ready(n: Int, is_master: Bool) -> Int = {
   else int.bor(if bytes.len(p.typed) > 0 or p.seen or p.masters <= 0 then 1 else 0, if p.masters <= 0 then 16 else 4)
 }
 
+// struct termio of struct termios: the low halves of its four words of flags,
+// the line's discipline and the first 8 of its characters.
+fn old_modes(modes: Bytes) -> Bytes =
+  list.range(0, 4) |> list.fold(bytes.new(), (b, k) => b + bytes.slice(modes, k * 4, k * 4 + 2)) + bytes.slice(modes, 16, 25) + bytes.zeros(1)
+
+fn set_old_modes(m: Span, n: Int, at: Int) -> Int = match user.take(m, at, 18) {
+  none => -14,
+  some(b) => {
+    let p = get(n)
+    let flags = list.range(0, 4) |> list.fold(bytes.new(), (all, k) => all + bytes.slice(b, k * 2, k * 2 + 2) + bytes.slice(p.modes, k * 4 + 2, k * 4 + 4))
+    PTYS[n] = { ...p, modes: flags + bytes.slice(b, 8, 17) + bytes.slice(p.modes, 25, bytes.len(p.modes)) }
+    0
+  },
+}
+
 fn control(mut m: Buf, n: Int, request: Int, at: Int) -> Int = {
   let p = get(n)
   match request {
     21505 => if user.give(m, at, p.modes) then 0 else -14,
     21506 => set_modes(m, n, at),
     21507 => set_modes(m, n, at),
+    // TCGETA and TCSETA with its two others: the same in the older struct termio.
+    21509 => if user.give(m, at, old_modes(p.modes)) then 0 else -14,
+    21510 => set_old_modes(m, n, at),
+    21511 => set_old_modes(m, n, at),
+    21512 => set_old_modes(m, n, at),
     21508 => set_modes(m, n, at),
     21523 => if user.give(m, at, p.size) then 0 else -14,
     21524 => match user.take(m, at, 8) {

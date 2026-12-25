@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+// The locks a program puts on files: on ranges of one (fcntl), on the whole of
+// one (flock), and leases (F_SETLEASE), which tell their holder when another
+// program is about to open the file.
+import self.nodes
+import self.owners
+import self.state
+import self.user
+
+let END = 9223372036854775807
+
+// A lease on a file: to read alone, or to write besides. told is what its holder
+// was asked to make of it, 0 to read alone or 2 to give it up, and by when.
+type Lease = { desc: Int, fd: Int, writes: Bool, told: Int, until: Int }
+
+var LEASES: Map[Int, List[Lease]] = map.new()
+
+// The inode of the program each process runs, which nobody may write to.
+var PROGRAMS: Map[Int, Int] = map.new()
+
+// What each thread that waits for a range waits for.
+var WAITING: Map[Int, (Int, state.Lock)] = map.new()
+
+fn start() -> Unit = {
+  LEASES = map.new()
+  PROGRAMS = map.new()
+  WAITING = map.new()
+}
+
+fn any() -> Bool = state.any_locks() or map.len(LEASES) > 0
+
+fn runs(p: Int, ino: Int) -> Unit = {
+  PROGRAMS[p] = ino
+}
+
+fn runs_too(from: Int, to: Int) -> Unit = {
+  PROGRAMS[to] = map.get(PROGRAMS, from) ?? 0
+}
+
+fn runs_no_more(p: Int) -> Unit = {
+  PROGRAMS = map.remove(PROGRAMS, p)
+}
+
+fn is_run(ino: Int) -> Bool = list.any(map.values(PROGRAMS), (x) => x == ino)
+
+// What the locks of an open file are kept under: its inode, or what stands for
+// it when it is a pipe or the like.
+fn place(v: state.Desc) -> Int = if v.ino != 0 then v.ino else 0 - state.object(v)
+
+fn overlaps(a: state.Lock, b: state.Lock) -> Bool = a.from < b.to and b.from < a.to
+
+fn against(at: Int, mine: state.Lock) -> Option[state.Lock] =
+  list.find(state.ranges(at), (l) => l.owner != mine.owner and overlaps(l, mine) and (l.whole or mine.whole))
+
+// The locks on a file once one more is laid over them, or taken from them: what
+// the owner had there gives way, and one that meets another of its kind becomes
+// one with it. An owner's stand together, in the order of the file.
+fn laid(had: List[state.Lock], mine: state.Lock, frees: Bool) -> List[state.Lock] = {
+  let own = had |> list.filter((l) => l.owner == mine.owner)
+  let joins = (l: state.Lock) => not frees and l.whole == mine.whole and l.from <= mine.to and mine.from <= l.to
+  let one = own |> list.filter(joins) |> list.fold(mine, (acc, l) => { ...acc, from: int.min(acc.from, l.from), to: int.max(acc.to, l.to) })
+  let kept = own |> list.filter((l) => not joins(l)) |> list.flat_map((l) =>
+    if not overlaps(l, mine) then [l]
+    else (if l.from < mine.from then [{ ...l, to: mine.from }] else []) + (if l.to > mine.to then [{ ...l, from: mine.to }] else []))
+  let all = (if frees then kept else kept + [one]) |> list.sort_by((l) => l.from)
+  let first = list.find_index(had, (l) => l.owner == mine.owner) ?? list.len(had)
+  list.take(had, first) + all + (list.drop(had, first) |> list.filter((l) => l.owner != mine.owner))
+}
+
+// Whether who waits, through whoever holds what each waits for, for me.
+fn waits_for(who: Int, me: Int) -> Bool = {
+  var cur = who
+  var left = 64
+  while left > 0 and cur > 0 and cur != me {
+    let waiter = map.keys(WAITING) |> list.find((t) => match map.get(WAITING, t) {
+      some((_, l)) => l.owner == cur and state.thread(t).state == state.waiting() and state.thread(t).inside == 25,
+      none => false,
+    }) ?? 0
+    cur = match map.get(WAITING, waiter) {
+      some((at, l)) => (against(at, l) |> option.map((x) => x.owner)) ?? 0,
+      none => 0,
+    }
+    left = left - 1
+  }
+  cur == me
+}
+
+// Where the range a program names begins and ends, or what is wrong with it.
+fn range_at(m: Span, at: Int, v: state.Desc) -> Result[(Int, Int), Int] = {
+  let whence = user.at_u16(m, at + 2)
+  let begin = if whence == 1 then v.at else if whence == 2 then nodes.get(v.ino).size else 0
+  let off = user.long(m, at + 8)
+  let len = user.long(m, at + 16)
+  if whence > 2 then err(22)
+  else if off > END - begin then err(75)
+  else {
+    let from = begin + off
+    if from < 0 then err(22)
+    else if len > 0 and len - 1 > END - from then err(75)
+    else if len < 0 and from + len < 0 then err(22)
+    else if len < 0 then ok((from + len, from))
+    else ok((from, if len == 0 or len > END - from then END else from + len))
+  }
+}
+
+fn range_lock(mut m: Buf, d: Int, at: Int, command: Int) -> Int = {
+  let v = state.desc(d)
+  // Locks of the open file itself (F_OFD_SETLK) rather than of the process.
+  let of_file = command >= 36
+  let asks = command == 5 or command == 36
+  if not user.fits(m, at, 32) or (asks and not user.takes(m, at, 32)) then -14
+  else {
+    let kind = user.at_u16(m, at)
+    match range_at(m, at, v) {
+      _ if asks and kind > 1 and not (of_file and kind == 2) => -22,
+      err(e) => state.errno(e),
+      ok((from, to)) => {
+        let me = if of_file then 0 - d else state.pid()
+        let mine = { owner: me, from: from, to: to, whole: kind == 1 }
+        let key = place(v)
+        let ends = int.band(v.flags, 3)
+        if kind > 2 or (of_file and user.int32(m, at + 24) != 0) then -22
+        else if asks then {
+          match against(key, mine) {
+            none => {
+              user.set_u16(m, at, 2)
+            },
+            some(l) => {
+              user.set_u16(m, at, if l.whole then 1 else 0)
+              user.set_u16(m, at + 2, 0)
+              user.set_i64(m, at + 8, l.from)
+              user.set_i64(m, at + 16, if l.to == END then 0 else l.to - l.from)
+              user.set_u32(m, at + 24, if l.owner < 0 then 4294967295 else l.owner)
+            },
+          }
+          0
+        }
+        else if (kind == 0 and ends == 1) or (kind == 1 and ends == 0) then -9
+        else match if kind == 2 then none else against(key, mine) {
+          some(l) => if command != 7 and command != 38 then -11
+            else if not of_file and waits_for(l.owner, me) then -35
+            else {
+              WAITING[state.tid()] = (key, mine)
+              state.blocked()
+            },
+          none => {
+            if map.len(WAITING) > 0 then WAITING = map.remove(WAITING, state.tid())
+            state.put_ranges(key, laid(state.ranges(key), mine, kind == 2))
+            0
+          },
+        }
+      },
+    }
+  }
+}
+
+fn whole_lock(d: Int, op: Int) -> Int = {
+  let v = state.desc(d)
+  let kind = int.band(op, int.bnot(4))
+  let key = place(v)
+  let others = state.flocks(key) |> list.filter((l) => l.owner != d)
+  if kind != 1 and kind != 2 and kind != 8 then -22
+  else if v.kind < 0 or v.kind == state.path_kind() then -9
+  else if kind == 8 then {
+    state.put_flocks(key, others)
+    0
+  }
+  else if list.any(others, (l) => l.whole or kind == 2) then (if int.band(op, 4) != 0 then -11 else state.blocked())
+  else {
+    state.put_flocks(key, others + [{ owner: d, from: 0, to: 1, whole: kind == 2 }])
+    0
+  }
+}
+
+// A process closes one of its numbers for a file: its locks on ranges of it go,
+// whichever number they were made by.
+fn closed(p: Int, v: state.Desc) -> Unit = {
+  let had = state.ranges(place(v))
+  if list.any(had, (l) => l.owner == p) then state.put_ranges(place(v), had |> list.filter((l) => l.owner != p))
+}
+
+// The last of an open file is closed: what was locked by it is free.
+fn dropped(d: Int, v: state.Desc) -> Unit = {
+  let key = place(v)
+  let had = state.flocks(key)
+  if list.any(had, (l) => l.owner == d) then state.put_flocks(key, had |> list.filter((l) => l.owner != d))
+  let ranges = state.ranges(key)
+  if list.any(ranges, (l) => l.owner == 0 - d) then state.put_ranges(key, ranges |> list.filter((l) => l.owner != 0 - d))
+  if map.len(LEASES) > 0 then put_leases(v.ino, leases(v.ino) |> list.filter((l) => l.desc != d))
+}
+
+fn leases(ino: Int) -> List[Lease] = map.get(LEASES, ino) ?? []
+
+fn put_leases(ino: Int, all: List[Lease]) -> Unit =
+  if all != leases(ino) then {
+    if all == [] then LEASES = map.remove(LEASES, ino) else LEASES[ino] = all
+    state.stir()
+  }
+
+// A lease whose holder did not do as it was told in time is made so.
+fn overdue(ino: Int) -> Unit =
+  put_leases(ino, leases(ino) |> list.filter_map((l) =>
+    if l.told < 0 or l.until > state.mono() then some(l)
+    else if l.told == 2 then none
+    else some({ ...l, writes: false, told: -1 })))
+
+// How many have a file open for writing, and how many for reading alone.
+fn opens(ino: Int) -> (Int, Int) = {
+  let all = state.all_descs() |> list.filter((d) => state.desc(d).ino == ino and state.desc(d).kind == state.file_kind())
+  let writing = all |> list.filter((d) => int.band(state.desc(d).flags, 3) != 0) |> list.len
+  (writing, list.len(all) - writing)
+}
+
+fn lease(d: Int, fd: Int, kind: Int) -> Int = {
+  let v = state.desc(d)
+  let n = nodes.get(v.ino)
+  overdue(v.ino)
+  let all = leases(v.ino)
+  let mine = list.find(all, (l) => l.desc == d)
+  if kind < 0 or kind > 2 then -22
+  else if v.kind != state.file_kind() then -22
+  else if n.uid != state.us().euid then -13
+  else if kind == 2 then {
+    put_leases(v.ino, all |> list.filter((l) => l.desc != d))
+    if mine == none then -11 else 0
+  }
+  else {
+    let (writing, reading) = opens(v.ino)
+    let writes = int.band(v.flags, 3) != 0
+    let shared = if kind == 0 then writing > 0 else writing != (if writes then 1 else 0) or reading != (if writes then 0 else 1)
+    if shared or list.any(all, (l) => l.told == 2 or (l.desc != d and kind == 1)) then -11
+    else {
+      put_leases(v.ino, (all |> list.filter((l) => l.desc != d)) + [{ desc: d, fd: fd, writes: kind == 1, told: -1, until: 0 }])
+      owners.put_if_none(d)
+      0
+    }
+  }
+}
+
+fn lease_of(d: Int) -> Int = {
+  let v = state.desc(d)
+  overdue(v.ino)
+  match list.find(leases(v.ino), (l) => l.desc == d) {
+    none => 2,
+    some(l) => if l.told >= 0 then l.told else if l.writes then 1 else 0,
+  }
+}
+
+// lease-break-time, in nanoseconds.
+let PATIENCE = 45000000000
+
+// A file is about to be opened, or cut short: whoever has a lease that does not
+// go with that is told, and the caller waits until they gave way.
+fn breaks(ino: Int, writes: Bool, waits: Bool) -> Int =
+  if map.len(LEASES) == 0 or leases(ino) == [] then 0
+  else {
+    overdue(ino)
+    let wish = if writes then 2 else 0
+    let bars = (l: Lease) => writes or l.writes
+    let all = leases(ino) |> list.map((l) =>
+      if not bars(l) or l.told >= wish then l
+      else {
+        owners.send(l.desc, l.fd, 3)
+        { ...l, told: wish, until: if l.told >= 0 then l.until else state.mono() + PATIENCE }
+      })
+    put_leases(ino, all)
+    let left = all |> list.filter(bars)
+    if left == [] then 0
+    else if not waits then -11
+    else {
+      let r = state.pause(int.max((left |> list.fold(0, (acc, l) => int.max(acc, l.until))) - state.mono(), 1))
+      if r == 0 then overdue(ino)
+      r
+    }
+  }
+
+test "a lock laid over others joins its own kind and cuts the other" {
+  let lock = (from: Int, to: Int, whole: Bool) => { owner: 7, from: from, to: to, whole: whole }
+  let shown = (all: List[state.Lock]) => all |> list.map((l) => (l.from, l.to, l.whole))
+  let one = laid([], lock(10, 15, true), false)
+  let two = laid(one, lock(5, 11, false), false)
+  assert_eq(shown(two), [(5, 11, false), (11, 15, true)])
+  assert_eq(shown(laid(two, lock(15, 20, true), false)), [(5, 11, false), (11, 20, true)])
+  assert_eq(shown(laid(two, lock(12, 13, true), true)), [(5, 11, false), (11, 12, true), (13, 15, true)])
+  assert_eq(shown(laid(two, lock(0, END, true), true)), [])
+}
+
+test "one who waits for a lock that waits for one's own is found out" {
+  state.start()
+  start()
+  for p in 1..<4 {
+    state.put_thread({ ...state.no_thread(), tid: p, pid: p, state: state.waiting(), inside: 25 })
+  }
+  let lock = (owner: Int, from: Int) => { owner: owner, from: from, to: from + 1, whole: true }
+  state.put_ranges(5, [lock(1, 0), lock(2, 1), lock(3, 2)])
+  WAITING = [1: (5, lock(1, 1)), 2: (5, lock(2, 2))]
+  assert(waits_for(1, 3))
+  assert(not waits_for(3, 1))
+}

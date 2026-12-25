@@ -3,6 +3,7 @@ import self.bits
 import self.mirror
 import self.nodes
 import self.procfs
+import self.rights
 import self.state
 import self.user
 
@@ -72,8 +73,8 @@ fn is_dir(ino: Int) -> Bool = node(ino).kind == nodes.directory()
 fn in_group(p: state.Proc, gid: Int) -> Bool = p.egid == gid or list.contains(p.groups, gid)
 
 fn may(n: nodes.Node, want: Int) -> Bool = {
-  let p = state.us()
-  if int.band(p.caps, 1) != 0 then want != 1 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
+  let p = rights.filer()
+  if state.able(p, 1) then int.band(want, 1) == 0 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
   else {
     let shift = if n.uid == p.euid then 6 else if in_group(p, n.gid) then 3 else 0
     int.band(int.bshr(n.mode, shift), want) == want
@@ -82,7 +83,7 @@ fn may(n: nodes.Node, want: Int) -> Bool = {
 
 fn parts_of(path: String) -> List[String] = string.split(path, "/") |> list.filter((p) => p != "" and p != ".")
 
-fn magic(ino: Int) -> Bool = procfs.is(ino) and procfs.is_fd(procfs.entry_of(ino))
+fn magic(ino: Int) -> Bool = procfs.is(ino) and (procfs.is_fd(procfs.entry_of(ino)) or procfs.space_of(ino) != none)
 
 fn through(ino: Int) -> Int = {
   let d = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)
@@ -264,24 +265,24 @@ fn saved(dir: Int, name: String, ino: Int) -> Unit = {
 }
 
 fn made(dir: Int, name: String, n: nodes.Node, now: Int) -> Int = {
-  let p = state.us()
+  let p = rights.filer()
   let above = nodes.get(dir)
   let sticky = int.band(above.mode, 1024) != 0
   let mode = if sticky and n.kind == nodes.directory() then int.bor(n.mode, 1024) else n.mode
   let ino = nodes.made({ ...n, mode: mode, uid: p.euid, gid: if sticky then above.gid else p.egid, atime: now, mtime: now, ctime: now })
   nodes.attach(dir, name, ino)
   touched(dir, now)
-  nodes.told(dir, name, if n.kind == nodes.directory() then 1073742080 else 256, 0)
+  nodes.told(dir, name, ino, 256, 0)
   ino
 }
 
 fn touched(dir: Int, now: Int) -> Unit = nodes.put(dir, { ...nodes.get(dir), mtime: now, ctime: now })
 
 fn held_back(dir: Int, ino: Int) -> Int = {
-  let p = state.us()
+  let p = rights.filer()
   let d = nodes.get(dir)
   if not may(d, 3) then 13
-  else if int.band(d.mode, 512) != 0 and int.band(p.caps, 1) == 0 and nodes.get(ino).uid != p.euid and d.uid != p.euid then 1
+  else if int.band(d.mode, 512) != 0 and not state.able(p, 3) and nodes.get(ino).uid != p.euid and d.uid != p.euid then 1
   else 0
 }
 
@@ -313,7 +314,8 @@ fn unlink(dir: Int, name: String, directory: Bool, now: Int) -> Int = {
     let _ = nodes.detach(dir, name)
     nodes.put(ino, { ...nodes.get(ino), ctime: now })
     touched(dir, now)
-    nodes.told(dir, name, if directory then 1073742336 else 512, 0)
+    if not directory then nodes.told(-1, "", ino, 4, 0)
+    nodes.told(dir, name, ino, 512, 0)
     nodes.forget(ino)
     if host != "" then {
       mirror.put(mirror.Removed(host, directory))
@@ -338,6 +340,14 @@ fn under(ino: Int, above: Int) -> Bool = {
   found
 }
 
+// The two halves of a move are told with one number, so that they can be paired.
+fn moved(a: Place, b: Place, now: Int) -> Unit = {
+  let pair = int.max(now / 1000 % 4294967296, 1)
+  nodes.told(a.dir, a.name, a.ino, 64, pair)
+  nodes.told(b.dir, b.name, a.ino, if a.dir == b.dir then 128 + 268435456 else 128, pair)
+  nodes.told(-1, "", a.ino, 2048, 0)
+}
+
 fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
   let moving = node(a.ino)
   let dir = moving.kind == nodes.directory()
@@ -356,6 +366,8 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
       let _ = nodes.detach(b.dir, b.name)
       nodes.attach(a.dir, a.name, b.ino)
       nodes.attach(b.dir, b.name, a.ino)
+      moved(a, b, now)
+      moved(b, a, now)
       0
     }
   }
@@ -370,7 +382,6 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
     let to = host_path(b.dir, b.name)
     if b.ino != 0 then {
       let _ = nodes.detach(b.dir, b.name)
-      nodes.forget(b.ino)
     }
     let links = moving.nlink
     let _ = nodes.detach(a.dir, a.name)
@@ -379,9 +390,11 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
     nodes.put(a.ino, { ...nodes.get(a.ino), ctime: now })
     touched(a.dir, now)
     touched(b.dir, now)
-    let mark = if dir then 1073741824 else 0
-    nodes.told(a.dir, a.name, 64 + mark, now / 1000 % 4294967296)
-    nodes.told(b.dir, b.name, 128 + mark, now / 1000 % 4294967296)
+    moved(a, b, now)
+    if b.ino != 0 then {
+      if not nodes.is_dir(b.ino) then nodes.told(-1, "", b.ino, 4, 0)
+      nodes.forget(b.ino)
+    }
     if from != "" and to != "" then mirror.put(mirror.Moved(from, to))
     0
   }
@@ -593,6 +606,8 @@ fn furnished() -> Unit = {
   linked(dev, "stderr", "/proc/self/fd/2")
   let _ = directories("/dev/pts")
   open_to_all(directories("/dev/shm"))
+  // The kernel can have huge pages, and has none of any size.
+  let _ = directories("/sys/kernel/mm/hugepages")
   nodes.put(directories("/sys"), { ...nodes.get(directories("/sys")), mode: 365 })
   if nodes.child(nodes.root(), "tmp") == 0 then open_to_all(directories("/tmp"))
   for (path, text) in [("/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\tnautra\n"), ("/etc/hostname", "nautra\n"), ("/etc/resolv.conf", "nameserver 127.0.0.1\n")] {
@@ -617,7 +632,7 @@ fn tar_entry(name: String, flag: Int, link: String, data: String) -> Bytes = {
 test "layers are laid over each other" {
   start()
   state.start()
-  state.put_proc({ ...state.no_one(), pid: 1, caps: 1 })
+  state.put_proc({ ...state.no_one(), pid: 1, caps: rights.most() })
   add_layer(tar_entry("a/", 53, "", "") + tar_entry("a/one", 48, "", "first") + tar_entry("a/two", 48, "", "second") + tar_entry("to", 50, "a", "") + tar_entry("a/same", 49, "a/one", ""))
   assert_eq(bytes.to_string_lossy(nodes.contents(at("/a/one"))), "first")
   assert_eq(at("/to/two"), at("/a/two"))
@@ -637,7 +652,7 @@ test "layers are laid over each other" {
 test "names are looked up as Linux does" {
   start()
   state.start()
-  state.put_proc({ ...state.no_one(), pid: 1, caps: 1 })
+  state.put_proc({ ...state.no_one(), pid: 1, caps: rights.most() })
   add_layer(tar_entry("d/", 53, "", "") + tar_entry("d/f", 48, "", "x") + tar_entry("loop", 50, "loop", "") + tar_entry("d/up", 50, "../d/f", ""))
   furnished()
   assert_eq(resolve(1, "/d/../d/./f", true), ok(at("/d/f")))

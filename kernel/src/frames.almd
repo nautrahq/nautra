@@ -37,6 +37,9 @@ var ALLOWED: Int = 0
 // time in 8, and a 16-byte one one time in 4.
 var NEXT: Int = 65540
 
+// So a frame starts this far past a multiple of its size.
+let PAST = 4
+
 // The spare frames, as runs of frames that lie one after another. There are
 // two kinds: a run that still holds what was in it, and a run that was given
 // to the host, which made it zeros that hold no memory. The n-th run of a

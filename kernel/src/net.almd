@@ -16,9 +16,9 @@ fn host_recv(id: Int, m: Bytes, at: Int, count: Int, wait: Int) -> Int
 @extern(wasm, "nautra_kernel", "net_ready")
 fn host_ready(id: Int) -> Int
 
-@extern(rs, "host", "nk_net_wait")
-@extern(wasm, "nautra_kernel", "net_wait")
-fn host_wait(ms: Int) -> Int
+@extern(rs, "host", "nk_net_wait_us")
+@extern(wasm, "nautra_kernel", "net_wait_us")
+fn host_wait(us: Int) -> Int
 
 @extern(rs, "host", "nk_net_close")
 @extern(wasm, "nautra_kernel", "net_close")
@@ -131,7 +131,8 @@ fn recv(id: Int, m: Span, at: Int, count: Int, wait: Bool) -> Int = host_recv(id
 
 fn ready(id: Int) -> Int = host_ready(id)
 
-fn wait(ms: Int) -> Int = host_wait(ms)
+// Until something comes, or for so many microseconds: above 0 when something came.
+fn wait(us: Int) -> Int = host_wait(us)
 
 fn close(id: Int) -> Int = host_close(id)
 

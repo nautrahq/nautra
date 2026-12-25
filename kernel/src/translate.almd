@@ -234,8 +234,9 @@ fn exit_when(mut out: Buf, here: Int, j: Int, extra: Int) -> Unit = {
 // comparison and an addition, made before it is known to be there so that the
 // usual way has no jump. Any other calls lookup(), and its page takes
 // that entry. Page 0 is never remembered (its entry is 0, no key), so an
-// address below 4096, which is never the guest's, is always looked up.
-fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
+// address below 4096, which is never the guest's, is always looked up. A page
+// is remembered for reading and for writing apart, as its rights are.
+fn within(mut out: Buf, n: Int, writes: Bool, here: Int, j: Int) -> Unit = {
   let aligned = int.min(n, 8)
   g(out, l_mb())
   g(out, l_a())
@@ -252,7 +253,7 @@ fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 124)
   s(out, l_ma())
   g(out, l_rb_e())
-  wasm.access(out, 41, 3, pages.remembered())
+  wasm.access(out, 41, 3, if writes then pages.remembered_to_write() else pages.remembered())
   g(out, l_a())
   k(out, int.bor(-65536, aligned - 1))
   o(out, 131)
@@ -271,7 +272,7 @@ fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 64)
   g(out, l_mb())
   g(out, l_a())
-  k(out, n)
+  k(out, if writes then n + WRITES else n)
   o(out, 16)
   wasm.uleb(out, 2)
   wasm.tee(out, l_ma())
@@ -281,15 +282,53 @@ fn within(mut out: Buf, n: Int, here: Int, j: Int) -> Unit = {
   o(out, 11)
 }
 
+let WRITES = 65536
+
 // Function 2 of a module of translated regions, (m, a, n) -> where the n
 // bytes at the guest's address a are among the frames, or -1 if a is not the guest's,
-// they leave its page, or the page has no frame (the interpreter gives it
-// one). The table is pages.almd's: a top table at 65536, one word for each
-// 4 GiB, each naming a lower table, one word for each 64 KiB page. A page
-// found takes its entry among those within() remembers, so the code each
-// access carries is only the call.
+// they leave its page, the page has no frame (the interpreter gives it one) or
+// its rights do not allow it. n has WRITES added for a store. The table is
+// pages.almd's: a top table at 65536, one word for each 4 GiB, each naming a
+// lower table, one word for each 64 KiB page. A page found takes its entry
+// among those within() remembers, so the code each access carries is only the
+// call; one whose pieces differ in rights is looked up each time.
 fn lookup() -> Bytes = {
   var out = bytes.new_buf()
+  // A piece remembered: its code is at least what is asked, and the bytes lie in it.
+  g(out, 1)
+  k(out, 12)
+  o(out, 136)
+  s(out, 3)
+  piece_entry(out)
+  wasm.access(out, 41, 3, pages.remembered_pieces())
+  g(out, 3)
+  k(out, 2)
+  o(out, 134)
+  o(out, 125)
+  asked(out)
+  o(out, 125)
+  k(out, 3)
+  asked(out)
+  o(out, 125)
+  o(out, 88)
+  g(out, 1)
+  k(out, 4095)
+  o(out, 131)
+  g(out, 2)
+  k(out, 65535)
+  o(out, 131)
+  o(out, 124)
+  k(out, 4096)
+  o(out, 88)
+  o(out, 113)
+  o(out, 4)
+  o(out, 64)
+  piece_entry(out)
+  wasm.access(out, 41, 3, pages.remembered_pieces() + 8)
+  g(out, 1)
+  o(out, 124)
+  o(out, 15)
+  o(out, 11)
   g(out, 1)
   k(out, 4096)
   o(out, 125)
@@ -301,6 +340,8 @@ fn lookup() -> Bytes = {
   o(out, 131)
   k(out, 65536)
   g(out, 2)
+  k(out, 65535)
+  o(out, 131)
   o(out, 125)
   o(out, 86)
   fails(out)
@@ -330,15 +371,127 @@ fn lookup() -> Bytes = {
   o(out, 106)
   wasm.access(out, 41, 3, 0)
   wasm.tee(out, 3)
-  k(out, 0)
-  o(out, 87)
+  o(out, 80)
   fails(out)
+  // The usual page: its word is its frame, and all of it may be read and written.
+  g(out, 3)
+  k(out, 0)
+  o(out, 85)
+  o(out, 4)
+  o(out, 64)
+  in_frame(out)
+  remember(out, pages.remembered())
+  remember(out, pages.remembered_to_write())
+  remember_place(out)
+  g(out, 3)
+  o(out, 15)
+  o(out, 11)
+  // Any other: the number of its frame, and the codes of its pieces.
+  g(out, 3)
+  k(out, 32)
+  o(out, 136)
+  k(out, pages.NO_FRAME)
+  o(out, 131)
+  wasm.tee(out, 4)
+  k(out, pages.NO_FRAME)
+  o(out, 81)
+  fails(out)
+  refused(out, 0)
+  refused(out, 1)
+  g(out, 4)
+  k(out, 16)
+  o(out, 134)
+  k(out, frames.PAST)
+  o(out, 124)
+  g(out, 3)
+  s(out, 4)
+  s(out, 3)
+  in_frame(out)
+  // All of it may be read, as a program's own code may.
+  g(out, 4)
+  k(out, 2863311530)
+  o(out, 131)
+  k(out, 2863311530)
+  o(out, 81)
+  o(out, 4)
+  o(out, 64)
+  remember(out, pages.remembered())
+  entry(out)
+  k(out, 0)
+  wasm.access(out, 55, 3, pages.remembered_to_write())
+  remember_place(out)
+  o(out, 5)
+  remember_piece(out)
+  o(out, 11)
+  g(out, 3)
+  bytes.freeze(out)
+}
+
+// In lookup(): the code asked for, 2 to read and 3 to write.
+fn asked(mut out: Buf) -> Unit = {
+  g(out, 2)
+  k(out, 16)
+  o(out, 136)
+  k(out, 2)
+  o(out, 124)
+}
+
+// In lookup(), with the number of a's piece in local 3: where in m its entry is.
+fn piece_entry(mut out: Buf) -> Unit = {
+  g(out, 0)
+  g(out, 3)
+  k(out, 255)
+  o(out, 131)
+  k(out, 4)
+  o(out, 134)
+  o(out, 167)
+  o(out, 106)
+}
+
+// In lookup(), with the place of a in local 3 and its page's word in local 4:
+// the piece of a is remembered with its code. The place stays in local 3.
+fn remember_piece(mut out: Buf) -> Unit = {
+  g(out, 3)
+  g(out, 1)
+  k(out, 12)
+  o(out, 136)
+  s(out, 3)
+  piece_entry(out)
+  g(out, 3)
+  k(out, 2)
+  o(out, 134)
+  g(out, 4)
+  g(out, 3)
+  k(out, 15)
+  o(out, 131)
+  k(out, 1)
+  o(out, 134)
+  o(out, 136)
+  k(out, 3)
+  o(out, 131)
+  o(out, 132)
+  wasm.access(out, 55, 3, pages.remembered_pieces())
+  wasm.tee(out, 4)
+  piece_entry(out)
+  g(out, 4)
+  g(out, 1)
+  o(out, 125)
+  wasm.access(out, 55, 3, pages.remembered_pieces() + 8)
+  s(out, 3)
+}
+
+// In lookup(): the frame in local 3 becomes the place of a in it.
+fn in_frame(mut out: Buf) -> Unit = {
   g(out, 3)
   g(out, 1)
   k(out, 65535)
   o(out, 131)
   o(out, 124)
   s(out, 3)
+}
+
+// In lookup(): the page of a is the one remembered in its entry, in the words at at.
+fn remember(mut out: Buf, at: Int) -> Unit = {
   entry(out)
   g(out, 1)
   k(out, -65536)
@@ -350,14 +503,42 @@ fn lookup() -> Bytes = {
   k(out, 65536)
   o(out, 90)
   o(out, 27)
-  wasm.access(out, 55, 3, pages.remembered())
+  wasm.access(out, 55, 3, at)
+}
+
+fn remember_place(mut out: Buf) -> Unit = {
   entry(out)
   g(out, 3)
   g(out, 1)
   o(out, 125)
   wasm.access(out, 55, 3, pages.remembered() + 8)
+}
+
+// In lookup(): returns -1 when the piece the first byte is in, or the last,
+// has a code below what is asked: 2 to read, 3 to write.
+fn refused(mut out: Buf, last: Int) -> Unit = {
   g(out, 3)
-  bytes.freeze(out)
+  g(out, 1)
+  if last == 1 then {
+    g(out, 2)
+    k(out, 65535)
+    o(out, 131)
+    o(out, 124)
+    k(out, 1)
+    o(out, 125)
+  }
+  k(out, 12)
+  o(out, 136)
+  k(out, 15)
+  o(out, 131)
+  k(out, 1)
+  o(out, 134)
+  o(out, 136)
+  k(out, 3)
+  o(out, 131)
+  asked(out)
+  o(out, 83)
+  fails(out)
 }
 
 // In lookup(): where in m the entry for the page of a is, as within() finds it.
@@ -1131,7 +1312,7 @@ fn literal(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     let n = if vector then int.bshl(4, opc) else (if opc == 1 then 8 else 4)
     k(out, a)
     s(out, l_a())
-    within(out, n, here, j)
+    within(out, n, false, here, j)
     if vector then vload(out, t, n, 0)
     else {
       gload(out, n, opc == 2, 0)
@@ -1163,7 +1344,7 @@ fn pair(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       o(out, 124)
     }
     s(out, l_a())
-    within(out, w * 2, here, j)
+    within(out, w * 2, not loading, here, j)
     if vector then {
       if loading then {
         vload(out, t, w, 0)
@@ -1238,7 +1419,7 @@ fn single(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       },
     }
     s(out, l_a())
-    if not prefetch then within(out, w, here, j)
+    if not prefetch then within(out, w, if vector then bits.bit(i, 22) == 0 else opc == 0, here, j)
     if vector then {
       if bits.bit(i, 22) == 1 then vload(out, t, w, 0) else vstore(out, t, w, 0)
     } else if not prefetch then match opc {
@@ -3571,7 +3752,7 @@ fn exclusive(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   else {
     rxs(out, bits.field(i, 5, 5))
     s(out, l_a())
-    within(out, if two then n * 2 else n, here, j)
+    within(out, if two then n * 2 else n, not loading, here, j)
     if loading then {
       gload(out, n, false, 0)
       s(out, l_u())
@@ -3651,7 +3832,7 @@ fn one_lane(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, eb, here, j)
+    within(out, eb, bits.bit(i, 22) == 0, here, j)
     if bits.bit(i, 22) == 1 then {
       g(out, l_rb())
       ea(out)
@@ -3693,7 +3874,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, total, here, j)
+    within(out, total, false, here, j)
     for (word, slot) in list.enumerate([l_p(), l_q(), l_r1(), l_r2()]) {
       if word < total / 8 then {
         ea(out)
@@ -3731,7 +3912,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, total, here, j)
+    within(out, total, bits.bit(i, 22) == 0, here, j)
     for e in list.range(0, count) {
       let reg = int.band(t + e, 31)
       if bits.bit(i, 22) == 1 then vload(out, reg, w, e * w) else vstore(out, reg, w, e * w)

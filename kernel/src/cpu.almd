@@ -58,6 +58,18 @@ fn halt(mut regs: Buf, why: Int, what: Int) -> Unit = {
   put(regs, at_detail(), what)
 }
 
+// The guest may not touch a. The registers are kept as they were before the
+// instruction, past the ones in use: it may be run again once its handler has
+// made the page there, and must not find its base or a register it loads
+// changed (before).
+fn refused(mut m: Buf, a: Int) -> Unit = {
+  if stop(m) == running() then bytes.copy_within(m, 0, size(), size())
+  halt(m, bad_address(), a)
+}
+
+// The registers as they were before the instruction that was refused.
+fn before(mut regs: Buf, m: Span) -> Unit = bytes.copy_from(regs, m, 0, size(), size())
+
 fn resume(mut regs: Buf) -> Unit = put(regs, at_stop(), running())
 
 fn vat(n: Int) -> Int = at_v() + n * 16
@@ -66,21 +78,41 @@ fn vat(n: Int) -> Int = at_v() + n * 16
 // peek, store, vload, vstore, zeroed, fetch and the register copies; each looks its address up in
 // the space's table of pages (pages.almd). The registers below 1024 are the kernel's own.
 // n bytes at a are the guest's and have frames.
-fn inside(m: Span, a: Int, n: Int) -> Bool =
-  a >= 4096 and n >= 0 and (n == 0 or (pages.has(m, a) and (one_page(a, n) or pages.has(m, a + n - 1))))
+// Most pages are usual ones with a frame, which one look in the table tells.
+fn inside(m: Span, a: Int, n: Int) -> Bool = inside_for(m, a, n, 2)
+
+// The same for what least says the guest may do there: 2 to read, 3 to write.
+// The two pieces the ends lie in are looked at: no access is longer than one.
+fn inside_for(m: Span, a: Int, n: Int, least: Int) -> Bool =
+  (n > 0 and pages.entry(m, a) > 0 and one_page(a, n)) or in_pieces(m, a, n, least)
+
+fn in_pieces(m: Span, a: Int, n: Int, least: Int) -> Bool =
+  a >= 4096 and n >= 0 and (n == 0 or (pages.at_for(m, a, least) >= 0 and (int.band(a, 4095) + n <= 4096 or pages.at_for(m, a + n - 1, least) >= 0)))
 
 // n bytes at a have frames, given now to pages that are the guest's; false if any is not.
 // Most accesses find their frame already there, which costs one look in the table.
-fn ready(mut m: Buf, a: Int, n: Int) -> Bool =
-  inside(m, a, n) or (a >= 4096 and n >= 0 and pages.ready(m, a) and pages.ready(m, a + n - 1))
+fn ready(mut m: Buf, a: Int, n: Int, least: Int) -> Bool =
+  inside_for(m, a, n, least) or (a >= 4096 and n >= 0 and pages.ready_for(m, a, least) and pages.ready_for(m, a + n - 1, least))
 
 // Where the byte at a is in m, after giving its page a frame if it is the guest's; -1 if it is not.
-fn placed_at(mut m: Buf, a: Int) -> Int = {
-  let at = pages.at(m, a)
-  if at >= 0 then at else if pages.ready(m, a) then pages.at(m, a) else -1
+fn placed_at(mut m: Buf, a: Int, least: Int) -> Int = {
+  let at = pages.at_for(m, a, least)
+  if at >= 0 then at else if pages.ready_for(m, a, least) then pages.at_for(m, a, least) else -1
 }
 
-fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+fn refuse(mut m: Buf, a: Int, n: Int, least: Int) -> Unit = {
+  let at = refused_at(m, a, n, least)
+  refused(m, at)
+}
+
+fn touch(mut m: Buf, a: Int, n: Int) -> Unit = if not inside(m, a, n) and not ready(m, a, n, 2) then refuse(m, a, n, 2)
+
+fn touch_to_write(mut m: Buf, a: Int, n: Int) -> Unit = if not inside_for(m, a, n, 3) and not ready(m, a, n, 3) then refuse(m, a, n, 3)
+
+// The first address of n bytes at a that the guest may not reach, which the
+// signal names.
+fn refused_at(m: Span, a: Int, n: Int, least: Int) -> Int =
+  if a < 4096 or n <= 0 or pages.code(m, a) < least then a else int.band(a + n - 1, int.bnot(4095))
 
 fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 
@@ -88,7 +120,8 @@ fn byte_at(m: Span, a: Int) -> Int = frames.u8(pages.at(m, a))
 
 fn peek(m: Span, a: Int, n: Int) -> Int =
   if one_page(a, n) and n > 0 then {
-    let at = pages.at(m, a)
+    let w = pages.entry(m, a)
+    let at = if w > 0 then w + int.band(a, 65535) else pages.at_for(m, a, 2)
     if at < 0 then 0
     else match n {
       1 => frames.u8(at),
@@ -108,9 +141,9 @@ fn peek(m: Span, a: Int, n: Int) -> Int =
 
 fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
   if one_page(a, n) and n > 0 then {
-    let found = pages.at(m, a)
-    let at = if found >= 0 then found else placed_at(m, a)
-    if at < 0 then halt(m, bad_address(), a)
+    let w = pages.entry(m, a)
+    let at = if w > 0 then w + int.band(a, 65535) else if int.band(a, 4095) + n > 4096 and not in_pieces(m, a, n, 3) and not ready(m, a, n, 3) then -1 else placed_at(m, a, 3)
+    if at < 0 then refuse(m, a, n, 3)
     else match n {
       1 => frames.set_u8(at, v),
       2 => frames.set_u16(at, v),
@@ -118,7 +151,7 @@ fn store(mut m: Buf, a: Int, n: Int, v: Int) -> Unit =
       _ => frames.set_i64(at, v),
     }
   }
-  else if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+  else if not inside_for(m, a, n, 3) and not ready(m, a, n, 3) then refuse(m, a, n, 3)
   else for k in 0..<n {
     let at = pages.at(m, a + k)
     frames.set_u8(at, int.bshr(v, k * 8))
@@ -147,7 +180,7 @@ fn from_register(mut m: Buf, r: Int, n: Int, a: Int) -> Unit =
   }
 
 fn vload(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
-  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+  if not inside(m, a, n) and not ready(m, a, n, 2) then refuse(m, a, n, 2)
   else {
     put(m, vat(t), 0)
     put(m, vat(t) + 8, 0)
@@ -155,17 +188,17 @@ fn vload(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
   }
 
 fn vstore(mut m: Buf, t: Int, a: Int, n: Int) -> Unit =
-  if not inside(m, a, n) and not ready(m, a, n) then halt(m, bad_address(), a)
+  if not inside_for(m, a, n, 3) and not ready(m, a, n, 3) then refuse(m, a, n, 3)
   else from_register(m, vat(t), n, a)
 
 // The instruction at pc, which advance has made ready; an instruction never lies across two pages.
 fn fetch(m: Span, pc: Int) -> Int = frames.u32(pages.at(m, pc))
 
 fn zeroed(mut m: Buf, a: Int, n: Int) -> Unit =
-  if (inside(m, a, n) or ready(m, a, n)) and one_page(a, n) then {
+  if (inside_for(m, a, n, 3) or ready(m, a, n, 3)) and one_page(a, n) then {
     let at = pages.at(m, a)
     frames.zero(at, n)
-  } else halt(m, bad_address(), a)
+  } else refused(m, a)
 
 fn vlo(regs: Span, n: Int) -> Int = word(regs, vat(n))
 
@@ -192,9 +225,13 @@ fn step(mut m: Buf, mut regs: Buf) -> Unit = {
 
 fn advance(mut m: Buf) -> Unit = {
   let here = bytes.try_get_int(m, at_pc(), I64Le) ?? 0
-  let found = pages.at(m, here)
-  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here) else -1
-  if at < 0 then halt(m, bad_address(), here)
+  let found = pages.at_for(m, here, 2)
+  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here, 2) else -1
+  if at < 0 then {
+    // As if the instruction had been read, so that its address is 4 before.
+    set_pc(m, here + 4)
+    refused(m, here)
+  }
   else if (bytes.try_get_int(m, at_stop(), I64Le) ?? 0) == running() then {
     let i = frames.u32(at)
     bytes.put_int(m, at_pc(), here + 4, I64Le)
@@ -429,7 +466,7 @@ fn exclusive(mut m: Buf, i: Int) -> Unit = {
   let t = bits.field(i, 0, 5)
   let a = xs(m, bits.field(i, 5, 5))
   if acquire_release and two and bits.field(i, 10, 5) == 31 then {
-    touch(m, a, n)
+    touch_to_write(m, a, n)
     let old = peek(m, a, n)
     let expected = bits.fit(x(m, s), if n == 8 then 1 else 0)
     let masked_expected = if n < 4 then int.band(expected, bits.ones(n * 8)) else expected
@@ -454,7 +491,7 @@ fn exclusive(mut m: Buf, i: Int) -> Unit = {
     store(m, a, n, v)
   }
   else {
-    touch(m, a, if two then n * 2 else n)
+    touch_to_write(m, a, if two then n * 2 else n)
     if stop(m) == running() then {
       let held = word(m, at_reserved()) == a
       release(m)
@@ -584,7 +621,7 @@ fn atomic(mut m: Buf, i: Int, a: Int) -> Unit = {
   }
   else if bits.bit(i, 26) == 1 or (o3 == 1 and opc != 0) then undefined(m, i)
   else {
-    touch(m, a, n)
+    touch_to_write(m, a, n)
     let old = peek(m, a, n)
     let operand = if n == 8 then x(m, s) else int.band(x(m, s), bits.ones(w))
     let sold = bits.sx(old, w)
@@ -627,7 +664,7 @@ fn structures(mut m: Buf, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = regs_count * w
   if regs_count == 0 or (interleave > 1 and eb == 8 and q == 0) then undefined(m, i)
-  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
+  else if not inside_for(m, base, total, if loading then 2 else 3) and not ready(m, base, total, if loading then 2 else 3) then refuse(m, base, total, if loading then 2 else 3)
   else {
     if interleave == 1 then {
       for k in list.range(0, regs_count) {
@@ -675,7 +712,7 @@ fn lane(mut m: Buf, i: Int) -> Unit = {
   let base = xs(m, n)
   let total = selem * eb
   if index < 0 then undefined(m, i)
-  else if not inside(m, base, total) and not ready(m, base, total) then halt(m, bad_address(), base)
+  else if not inside_for(m, base, total, if loading then 2 else 3) and not ready(m, base, total, if loading then 2 else 3) then refuse(m, base, total, if loading then 2 else 3)
   else {
     for j in list.range(0, selem) {
       let r = int.band(t + j, 31)

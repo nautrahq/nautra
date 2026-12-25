@@ -1,4 +1,5 @@
 import self.abi
+import self.areas
 import self.aside
 import self.bits
 import self.nodes
@@ -6,11 +7,11 @@ import self.pages
 import self.state
 import self.user
 
-type Image = { entry: Int, start: Int, phdr: Int, phnum: Int, end: Int, base: Int, stack: Int, top: Int, problem: String }
+type Image = { entry: Int, start: Int, phdr: Int, phnum: Int, end: Int, base: Int, stack: Int, top: Int, problem: String, areas: List[areas.Area] }
 
-type Loaded = { entry: Int, phdr: Int, phnum: Int, end: Int, bad: String }
+type Loaded = { entry: Int, phdr: Int, phnum: Int, end: Int, bad: String, areas: List[areas.Area] }
 
-type Head = { off: Int, va: Int, filesz: Int, memsz: Int, kind: Int }
+type Head = { off: Int, va: Int, filesz: Int, memsz: Int, kind: Int, flags: Int }
 
 // Where a program that may be anywhere (ET_DYN) is put.
 let DYN_BASE = 0x400000
@@ -52,7 +53,7 @@ fn heads(ino: Int, head: Bytes) -> List[Head] = {
   let raw = nodes.read(ino, phoff, n * abi.PHDR_SIZE)
   list.range(0, bytes.len(raw) / abi.PHDR_SIZE) |> list.map((k) => {
     let at = abi.PHDR_SIZE * k
-    { off: bytes.try_get_int(raw, at + 8, I64Le) ?? 0, va: bytes.try_get_int(raw, at + 16, I64Le) ?? 0, filesz: bytes.try_get_int(raw, at + 32, I64Le) ?? 0, memsz: bytes.try_get_int(raw, at + 40, I64Le) ?? 0, kind: bytes.try_get_int(raw, at, U32Le) ?? 0 }
+    { off: bytes.try_get_int(raw, at + 8, I64Le) ?? 0, va: bytes.try_get_int(raw, at + 16, I64Le) ?? 0, filesz: bytes.try_get_int(raw, at + 32, I64Le) ?? 0, memsz: bytes.try_get_int(raw, at + 40, I64Le) ?? 0, kind: bytes.try_get_int(raw, at, U32Le) ?? 0, flags: bytes.try_get_int(raw, at + 4, U32Le) ?? 0 }
   })
 }
 
@@ -63,7 +64,7 @@ fn span(all: List[Head]) -> (Int, Int) = {
   (int.band(low, int.bnot(abi.PAGE_SIZE - 1)), user.page(high))
 }
 
-fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limit: Int) -> Loaded = {
+fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limit: Int, name: String) -> Loaded = {
   let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
   let size = nodes.get(ino).size
   var end = 0
@@ -83,14 +84,29 @@ fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limi
       }
     }
   }
+  // Its rights, once every segment is there; the last page of one that may be
+  // written is written whole, as Linux zeroes it.
+  if bad == "" then for h in all |> list.filter((h) => h.kind == abi.PT_LOAD and int.band(h.flags, abi.PF_W) == 0) {
+    pages.coded(m, base + h.va, base + h.va + h.memsz, if int.band(h.flags, int.bor(abi.PF_R, abi.PF_X)) == 0 then 1 else 2)
+  }
+  let shown = all |> list.filter((h) => h.kind == abi.PT_LOAD) |> list.fold([], (acc, h) => with_segment(acc, h, base, ino, name))
   let at = match list.find(all, (h) => h.kind == 6) {
     some(h) => base + h.va,
     none => phdr,
   }
-  { entry: base + (bytes.try_get_int(head, 24, I64Le) ?? 0), phdr: at, phnum: list.len(all), end: end, bad: bad }
+  { entry: base + (bytes.try_get_int(head, 24, I64Le) ?? 0), phdr: at, phnum: list.len(all), end: end, bad: bad, areas: shown }
 }
 
-fn failed(why: String) -> Image = { entry: 0, start: 0, phdr: 0, phnum: 0, end: 0, base: 0, stack: 0, top: 0, problem: why }
+// A segment as the file it shows, and what is past the file's bytes as memory of its own.
+fn with_segment(all: List[areas.Area], h: Head, base: Int, ino: Int, name: String) -> List[areas.Area] = {
+  let from = int.band(base + h.va, int.bnot(abi.PAGE_SIZE - 1))
+  let shown = user.page(base + h.va + h.filesz)
+  let rights = (if int.band(h.flags, abi.PF_R) != 0 then abi.PROT_READ else 0) + (if int.band(h.flags, abi.PF_W) != 0 then abi.PROT_WRITE else 0) + (if int.band(h.flags, abi.PF_X) != 0 then abi.PROT_EXEC else 0)
+  let file = { lo: from, hi: shown, rights: rights, kind: areas.FILE, ino: ino, off: int.band(h.off, int.bnot(abi.PAGE_SIZE - 1)), name: name }
+  areas.with(areas.with(all, file), { ...file, lo: shown, hi: user.page(base + h.va + h.memsz), kind: 0, ino: 0, off: 0, name: "" })
+}
+
+fn failed(why: String) -> Image = { entry: 0, start: 0, phdr: 0, phnum: 0, end: 0, base: 0, stack: 0, top: 0, problem: why, areas: [] }
 
 fn interpreter_of(ino: Int) -> String = {
   let head = head_of(ino)
@@ -100,7 +116,7 @@ fn interpreter_of(ino: Int) -> String = {
   }
 }
 
-fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
+fn load(mut m: Buf, ino: Int, loader: Int, cap: Int, name: String) -> Image = {
   let head = head_of(ino)
   if check_elf(head) != 0 then failed("not an arm64 executable")
   else {
@@ -114,16 +130,21 @@ fn load(mut m: Buf, ino: Int, loader: Int, cap: Int) -> Image = {
     let at = stack + state.STACK_ROOM + pages.size()
     let top = at + high - low
     let room = if top <= cap then cap else 0
-    let main = place_elf(m, ino, head, all, base, int.min(room, stack))
+    let main = place_elf(m, ino, head, all, base, int.min(room, stack), name)
+    let own = main.areas + [
+      { lo: stack, hi: restorer(stack), rights: 3, kind: areas.GROWS, ino: 0, off: 0, name: "[stack]" },
+      { lo: restorer(stack), hi: restorer(stack) + abi.PAGE_SIZE, rights: 5, kind: 0, ino: 0, off: 0, name: "[vdso]" },
+    ]
     pages.mark(m, stack, restorer(stack) + 2 * INSTRUCTION)
     user.set_u32(m, restorer(stack), MOV_X8_RT_SIGRETURN)
     user.set_u32(m, restorer(stack) + INSTRUCTION, SVC_0)
+    pages.coded(m, restorer(stack), restorer(stack) + 2 * INSTRUCTION, 2)
     if main.bad != "" then failed(main.bad)
-    else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "" }
+    else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "", areas: own }
     else {
-      let placed = place_elf(m, loader, ld_head, ld_all, at - low, room)
+      let placed = place_elf(m, loader, ld_head, ld_all, at - low, room, interpreter_of(ino))
       if check_elf(ld_head) != 0 or placed.bad != "" then failed("the program's interpreter cannot be loaded")
-      else { entry: placed.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: at - low, stack: stack, top: top, problem: "" }
+      else { entry: placed.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: at - low, stack: stack, top: top, problem: "", areas: own + placed.areas }
     }
   }
 }

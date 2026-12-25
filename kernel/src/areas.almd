@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+// What a space has mapped, as Linux keeps it: ranges in order and apart, each
+// with its rights, what it shows and what was asked of it. The pages' table
+// (pages.almd) is what an access is held to; this is what the calls about
+// memory and /proc/PID/maps answer from. Neighbours that say the same are one.
+import self.abi
+
+type Area = { lo: Int, hi: Int, rights: Int, kind: Int, ino: Int, off: Int, name: String }
+
+// Of kind: other processes see what is written to it.
+let SHARED = 1
+// ino is a file, shown from off.
+let FILE = 2
+// Asked to stay in memory (mlock).
+let LOCKED = 4
+// A child finds zeros there (MADV_WIPEONFORK).
+let WIPED = 8
+// It grows down when what lies just below it is touched (MAP_GROWSDOWN).
+let GROWS = 16
+// It shows something opened to be read, so it cannot be given the right to write.
+let READ_ONLY = 32
+// Locked as each page is first touched, not at once (MLOCK_ONFAULT).
+let LAZY = 64
+
+fn is(a: Area, bit: Int) -> Bool = int.band(a.kind, bit) != 0
+
+fn follows(a: Area, b: Area) -> Bool =
+  a.hi == b.lo and a.rights == b.rights and a.kind == b.kind and a.ino == b.ino and a.name == b.name and (not is(a, FILE) or b.off == a.off + a.hi - a.lo)
+
+fn merged(all: List[Area]) -> List[Area] = {
+  var out: List[Area] = []
+  var last: Option[Area] = none
+  for a in all {
+    match last {
+      some(l) if follows(l, a) => {
+        last = some({ ...l, hi: a.hi })
+      },
+      some(l) => {
+        out = out + [l]
+        last = some(a)
+      },
+      none => {
+        last = some(a)
+      },
+    }
+  }
+  match last {
+    some(l) => out + [l],
+    none => out,
+  }
+}
+
+fn part(a: Area, lo: Int, hi: Int) -> Area = {
+  let from = int.max(a.lo, lo)
+  { ...a, lo: from, hi: int.min(a.hi, hi), off: if is(a, FILE) then a.off + from - a.lo else a.off }
+}
+
+fn meets(a: Area, lo: Int, hi: Int) -> Bool = a.lo < hi and lo < a.hi
+
+// All, without what lies from lo up to hi.
+fn cut(all: List[Area], lo: Int, hi: Int) -> List[Area] =
+  if not list.any(all, (a) => meets(a, lo, hi)) then all
+  else all |> list.flat_map((a) => if not meets(a, lo, hi) then [a] else {
+    (if a.lo < lo then [part(a, a.lo, lo)] else []) + (if a.hi > hi then [part(a, hi, a.hi)] else [])
+  })
+
+// All, with this one in the place of what was there.
+fn with(all: List[Area], new: Area) -> List[Area] =
+  if new.lo >= new.hi then all
+  else {
+    let left = cut(all, new.lo, new.hi)
+    merged(list.filter(left, (a) => a.hi <= new.lo) + [new] + list.filter(left, (a) => a.lo >= new.hi))
+  }
+
+// All, with what lies from lo up to hi changed.
+fn changed(all: List[Area], lo: Int, hi: Int, f: (Area) -> Area) -> List[Area] =
+  merged(all |> list.flat_map((a) => if not meets(a, lo, hi) then [a] else {
+    (if a.lo < lo then [part(a, a.lo, lo)] else []) + [f(part(a, lo, hi))] + (if a.hi > hi then [part(a, hi, a.hi)] else [])
+  }))
+
+fn at(all: List[Area], a: Int) -> Option[Area] = list.find(all, (x) => x.lo <= a and a < x.hi)
+
+// The parts of all that lie from lo up to hi.
+fn within(all: List[Area], lo: Int, hi: Int) -> List[Area] = all |> list.filter((a) => meets(a, lo, hi)) |> list.map((a) => part(a, lo, hi))
+
+// Something is mapped all the way from lo up to hi.
+fn holds(all: List[Area], lo: Int, hi: Int) -> Bool = {
+  var edge = lo
+  for a in all {
+    if a.lo <= edge and edge < a.hi then edge = a.hi
+  }
+  lo >= hi or edge >= hi
+}
+
+fn locked(all: List[Area]) -> Int = list.fold(all, 0, (sum, a) => if is(a, LOCKED) then sum + a.hi - a.lo else sum)
+
+fn letters(a: Area) -> String =
+  (if abi.has(a.rights, abi.PROT_READ) then "r" else "-") + (if abi.has(a.rights, abi.PROT_WRITE) then "w" else "-") + (if abi.has(a.rights, abi.PROT_EXEC) then "x" else "-") + (if is(a, SHARED) then "s" else "p")
+
+test "neighbours that say the same are one, and a hole parts them" {
+  let plain = (lo: Int, hi: Int) => { lo: lo, hi: hi, rights: 3, kind: 0, ino: 0, off: 0, name: "" }
+  let two = with(with([], plain(4096, 8192)), plain(8192, 16384))
+  assert_eq(two, [plain(4096, 16384)])
+  let holed = cut(two, 8192, 12288)
+  assert_eq(list.len(holed), 2)
+  assert(not holds(holed, 4096, 16384))
+  assert(holds(holed, 12288, 16384))
+  let mixed = changed(two, 8192, 12288, (a) => { ...a, rights: 1 })
+  assert_eq(mixed |> list.map(letters), ["rw-p", "r--p", "rw-p"])
+  assert_eq(changed(mixed, 0, 65536, (a) => { ...a, rights: 3 }), two)
+}
+
+test "a part of a file knows where in the file it starts" {
+  let all = with([], { lo: 65536, hi: 131072, rights: 1, kind: FILE, ino: 9, off: 4096, name: "/f" })
+  assert_eq(cut(all, 65536, 69632) |> list.map((a) => (a.lo, a.off)), [(69632, 8192)])
+  assert_eq(with(cut(all, 65536, 69632), part({ lo: 65536, hi: 131072, rights: 1, kind: FILE, ino: 9, off: 4096, name: "/f" }, 65536, 69632)), all)
+}
