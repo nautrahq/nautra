@@ -32,6 +32,12 @@ fn address(seq: Int) -> Bytes = {
   message(20, 2, seq, info + attr(1, loopback()) + attr(2, loopback()) + attr(3, bytes.from_string("lo") + bytes.zeros(1)))
 }
 
+// ::1, on the same interface.
+fn long_address(seq: Int) -> Bytes = {
+  let one = bytes.zeros(15) + bytes.from_list([1])
+  message(20, 2, seq, bytes.from_list([10, 128, 128, 254]) + le32(1) + attr(1, one))
+}
+
 fn done(seq: Int) -> Bytes = message(3, 2, seq, le32(0))
 
 fn refused(q: Bytes, seq: Int, code: Int) -> Bytes = message(2, 0, seq, le32(int.band(0 - code, 4294967295)) + bytes.slice(q, 0, 16))
@@ -44,7 +50,7 @@ fn answer(q: Bytes) -> Bytes =
     let family = if bytes.len(q) > 16 then bytes.try_get_int(q, 16, U8) ?? 0 else 0
     match kind {
       18 => if family == 0 or family == 17 then link(seq) + done(seq) else done(seq),
-      22 => if family == 0 or family == 2 then address(seq) + done(seq) else done(seq),
+      22 => (if family == 0 or family == 2 then address(seq) else bytes.new()) + (if family == 0 or family == 10 then long_address(seq) else bytes.new()) + done(seq),
       _ => refused(q, seq, 95),
     }
   }
@@ -61,14 +67,18 @@ test "a link dump names lo alone and ends" {
   assert_eq(bytes.len(a), first + 20)
 }
 
-test "an address dump gives 127.0.0.1 on lo, and IPv6 gives nothing" {
-  let q = le32(17) + le16(22) + le16(769) + le32(9) + le32(0) + bytes.from_list([0])
+test "an address dump gives 127.0.0.1 and ::1 on lo, and either alone when asked" {
+  let q = le32(17) + le16(22) + le16(769) + le32(9) + le32(0) + bytes.from_list([2])
   let a = answer(q)
   assert_eq(bytes.try_get_int(a, 4, U16Le) ?? 0, 20)
   assert_eq(bytes.try_get_int(a, 16, U8) ?? 0, 2)
   assert_eq(bytes.slice(a, 28, 32), loopback())
   let six = answer(le32(17) + le16(22) + le16(769) + le32(9) + le32(0) + bytes.from_list([10]))
-  assert_eq(bytes.try_get_int(six, 4, U16Le) ?? 0, 3)
+  assert_eq(bytes.try_get_int(six, 4, U16Le) ?? 0, 20)
+  assert_eq(bytes.try_get_int(six, 16, U8) ?? 0, 10)
+  assert_eq(bytes.slice(six, 28, 44), bytes.zeros(15) + bytes.from_list([1]))
+  let all = answer(le32(17) + le16(22) + le16(769) + le32(9) + le32(0) + bytes.from_list([0]))
+  assert_eq(bytes.len(all), bytes.len(a) + bytes.len(six) - 20)
 }
 
 test "another request is refused with EOPNOTSUPP" {

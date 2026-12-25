@@ -1514,6 +1514,71 @@ def watched_while_it_runs():
 
 
 @check
+def a_slash_at_the_end():
+    os.mkdir("d")
+    pathlib.Path("f").write_text("x")
+    os.symlink("d", "to_d")
+    os.symlink("f", "to_f")
+    os.symlink("f/", "to_f_slash")
+    os.symlink("new/", "to_new_slash")
+    make = os.O_CREAT | os.O_WRONLY
+    return [
+        named(lambda: os.link("f", "g/")),
+        named(lambda: os.link("f", "d/")),
+        named(lambda: os.link("f/", "h")),
+        named(lambda: os.stat("f/") and None),
+        named(lambda: os.stat("f/.") and None),
+        named(lambda: os.stat("to_f/") and None),
+        named(lambda: stat.S_ISDIR(os.lstat("to_d/").st_mode)),
+        named(lambda: os.stat("to_f_slash") and None),
+        named(lambda: os.close(os.open("to_new_slash", make))),
+        named(lambda: os.close(os.open("n/", make))),
+        sorted(os.listdir()),
+    ]
+
+
+@check
+def children_that_end_without_a_signal():
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def cloned(sig):
+        pid = libc.syscall(220, sig, 0, 0, 0, 0)
+        if pid == 0:
+            os._exit(3)
+        return pid
+
+    said = []
+    for sig in (0, signal.SIGCHLD):
+        for flags in (0, 0x80000000, 0x40000000):
+            pid = cloned(sig)
+            status = ctypes.c_int(0)
+            got = libc.wait4(pid, ctypes.byref(status), ctypes.c_int(flags - (1 << 32) if flags >= 1 << 31 else flags), None)
+            said.append((int(sig), hex(flags), got == pid, status.value, 0 if got > 0 else errno.errorcode.get(ctypes.get_errno())))
+            if got != pid:
+                os.waitpid(pid, 0x40000000)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    # Only a child that ends with SIGCHLD is let go unseen.
+    for sig in (0, signal.SIGCHLD):
+        said.append(named(lambda: os.waitpid(cloned(sig), 0x40000000)[1]))
+    heard = []
+    signal.signal(signal.SIGUSR1, lambda number, _: heard.append(number))
+    os.waitpid(cloned(signal.SIGUSR1), 0x40000000)
+    return said + heard
+
+
+@check
+def names_of_unix_sockets():
+    a, b = socket.socketpair()
+    server = socket.socket(socket.AF_UNIX)
+    server.bind("s")
+    server.listen()
+    client = socket.socket(socket.AF_UNIX)
+    client.connect("s")
+    there, who = server.accept()
+    return [a.getsockname(), a.getpeername(), who, client.getsockname(), client.getpeername(), there.getsockname()]
+
+
+@check
 def where_nothing_is():
     """What the calls on memory say of the lowest pages, of a hole, and of a
     range set aside with no rights."""

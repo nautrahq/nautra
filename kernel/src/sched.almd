@@ -264,7 +264,10 @@ fn carried_between(mut m: Buf, mut other: Buf, here: List[(Int, Int)], there: Li
 
 
 fn told_parent(p: state.Proc, code: Int, value: Int) -> Unit = {
-  if state.proc(p.ppid).pid != 0 then state.raise_at(p.ppid, 17, { code: code, pid: p.pid, uid: p.uid, value: value })
+  let own = aside.row(aside.ends_with(), p.pid)
+  // Only its end is told by the signal it was made to end with (clone).
+  let sig = if own == [] or code > 3 then 17 else list.first(own) ?? 0
+  if state.proc(p.ppid).pid != 0 and sig != 0 then state.raise_at(p.ppid, sig, { code: code, pid: p.pid, uid: p.uid, value: value })
   state.stir()
 }
 
@@ -341,9 +344,11 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   tickers.work_ended(me)
   sysv.ended(me)
   aio.ended(me)
-  let kin = aside.row(aside.children_spent(), me)
+  // What is still asked of it once it has ended, until its parent has waited for it.
+  let (kin, own) = (aside.row(aside.children_spent(), me), aside.row(aside.ends_with(), me))
   aside.gone(me)
-  if kin != [] then aside.put(aside.children_spent(), me, kin)
+  aside.put(aside.children_spent(), me, kin)
+  aside.put(aside.ends_with(), me, own)
   trace.alone(me)
   nodes.release(p.cwd)
   let heir = taken_in_by(p.ppid)
@@ -351,6 +356,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
     let q = state.proc(k)
     if q.ppid == me and k != me then {
       state.put_proc({ ...q, ppid: heir })
+      aside.put(aside.ends_with(), k, [])
       if q.state == state.zombie() then told_parent({ ...q, ppid: heir }, 1, 0)
       else {
         let last = aside.first(aside.told_of_end(), k)
@@ -362,7 +368,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   state.put_proc({ ...p, state: state.zombie(), code: status, told: false, space: 0, cwd: 0, pending: 0 })
   let sig = int.band(status, 127)
   told_parent(p, if sig == 0 then 1 else if status > 127 then 3 else 2, if sig == 0 then int.bshr(status, 8) else sig)
-  if a.handler == 1 or int.band(a.flags, 2) != 0 then buried(me)
+  if own == [] and (a.handler == 1 or int.band(a.flags, 2) != 0) then buried(me)
   gone
 }
 
@@ -376,6 +382,7 @@ fn taken_in_by(p: Int) -> Int =
 // Nothing is left of a process that ended.
 fn buried(p: Int) -> Unit = {
   aside.put(aside.children_spent(), p, [])
+  aside.put(aside.ends_with(), p, [])
   kernel.followed(p, state.proc(p).code)
   state.drop_proc(p)
 }
@@ -712,6 +719,8 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
       files.share_all(p.pid, id)
       locks.runs_too(p.pid, id)
       aside.new_process(p.pid, t.tid, id, shares)
+      if int.band(flags, 32768) != 0 then aside.put(aside.ends_with(), id, aside.row(aside.ends_with(), p.pid))
+      else if int.band(flags, 255) != 17 then aside.put(aside.ends_with(), id, [int.band(flags, 255)])
       if int.band(flags, 4096) != 0 then {
         let _ = user.give_word(m, parent_at, kernel.process_open(id, 0))
       }
@@ -772,9 +781,14 @@ fn gone_child(k: Int, want: Int) -> Bool = {
 
 type Ended = { pid: Int, word: Int, none: Int }
 
-fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> Ended = {
+// Whether a child is waited for with these options: one that ends without
+// SIGCHLD only with __WCLONE or __WALL, any other not with __WCLONE alone.
+fn asked_for(k: Int, options: Int) -> Bool =
+  int.band(options, 1073741824) != 0 or (aside.row(aside.ends_with(), k) != []) == (int.band(options, 2147483648) != 0)
+
+fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, options: Int) -> Ended = {
   let news = trace.news(want, keep)
-  let mine = if news.tid != 0 then [] else list.sort(state.all_procs()) |> list.filter((k) => gone_child(k, want))
+  let mine = if news.tid != 0 then [] else list.sort(state.all_procs()) |> list.filter((k) => gone_child(k, want) and asked_for(k, options))
   let found = mine |> list.find((k) => {
     let q = state.proc(k)
     (exited and q.state == state.zombie()) or (stops and q.state == state.stopped() and not q.told) or (continues and q.state == state.running() and q.code == 65535 and not q.told)
@@ -799,14 +813,15 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool) -> 
   }
 }
 
-fn wait_four(mut m: Buf, want: Int, status_at: Int, options: Int, usage_at: Int) -> Int = {
+fn wait_four(mut m: Buf, want: Int, status_at: Int, how: Int, usage_at: Int) -> Int = {
+  let options = int.band(how, 4294967295)
   let before = kernel.kin_spent(state.pid())
   if int.band(options, int.bnot(3758096395)) != 0 then -22
   // There is no group with the number this would be the negative of.
   else if user.signed(want) == -2147483648 then -3
   else if status_at != 0 and not user.takes(m, status_at, 4) then -14
   else {
-    let e = reaped(user.signed(want), true, int.band(options, 2) != 0, int.band(options, 8) != 0, false)
+    let e = reaped(user.signed(want), true, int.band(options, 2) != 0, int.band(options, 8) != 0, false, options)
     if e.pid != 0 then {
       if status_at != 0 then user.set_u32(m, status_at, e.word)
       if usage_at != 0 then {
@@ -821,7 +836,8 @@ fn wait_four(mut m: Buf, want: Int, status_at: Int, options: Int, usage_at: Int)
   }
 }
 
-fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
+fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, how: Int) -> Int = {
+  let options = int.band(how, 4294967295)
   let want = match kind {
     0 => -1,
     1 => id,
@@ -831,7 +847,7 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, options: Int) -> Int = {
   if int.band(options, 14) == 0 or int.band(options, int.bnot(3774873615)) != 0 or kind < 0 or kind > 3 or (kind == 1 and id <= 0) or (kind > 1 and id < 0 and kind != 3) then -22
   else if kind == 3 and want == 0 then -9
   else {
-    let e = reaped(want, int.band(options, 4) != 0, int.band(options, 2) != 0, int.band(options, 8) != 0, int.band(options, 16777216) != 0)
+    let e = reaped(want, int.band(options, 4) != 0, int.band(options, 2) != 0, int.band(options, 8) != 0, int.band(options, 16777216) != 0, options)
     if e.pid != 0 or (e.none == 0 and int.band(options, 1) != 0) then {
       if at != 0 then {
         let sig = int.band(e.word, 127)

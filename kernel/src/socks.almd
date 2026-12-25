@@ -507,14 +507,14 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
       // that is found out by what is sent next.
       if s.family == 1 or s.proto == 132 then -32 else {
         if count > 0 then SOCKS[id] = { ...s, shut: true, ended: true }
-        count
+        int.min(count, window())
       }
     }
     else if o.ended and s.family == 1 then -32
     else if s.kind == 5 then {
       if list.len(o.packets) >= 256 then -11
       else {
-        arrived(s.other, { from: bytes.new(), data: bytes.slice(m, at, at + count), said: { ...said, cred: s.cred } })
+        arrived(s.other, { from: bytes.new(), data: bytes.slice(m, at, at + count), said: from_us(said) })
         count
       }
     }
@@ -524,7 +524,7 @@ fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, sa
       else {
         let n = int.min(room, count)
         var kept = bytes.thaw(if o.head > 0 then bytes.slice(o.buf, o.head, bytes.len(o.buf)) else o.buf)
-        let apart = said.fds != [] or s.proto == 132
+        let apart = said.fds != [] or s.proto == 132 or said.cred != (0, 0, 0)
         SOCKS[s.other] = { ...o, buf: bytes.new(), head: 0, pieces: if apart then o.pieces + [{ ahead: waiting(o), len: n, said: said }] else o.pieces }
         bytes.append_bytes(kept, bytes.slice(m, at, at + n))
         SOCKS[s.other] = { ...get(s.other), buf: bytes.freeze(kept) }
@@ -541,6 +541,11 @@ fn arrived(id: Int, p: Packet) -> Unit = {
   state.came(object(id))
 }
 
+// Who a unix socket that has no name is, is not said.
+fn named(s: Sock) -> Bytes = if s.family == 1 and bytes.len(s.name) <= 2 then bytes.new() else s.name
+
+fn from_us(said: With) -> With = if said.cred == (0, 0, 0) then { ...said, cred: cred() } else said
+
 fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: With) -> Int = {
   let to = if bytes.len(dest) > 0 then dest else s.peer
   if s.other != 0 and bytes.len(dest) == 0 then {
@@ -548,7 +553,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
     if o.kind == 0 then -111
     else if list.len(o.packets) >= 256 then -11
     else {
-      arrived(s.other, { from: s.name, data: data, said: { ...said, cred: cred() } })
+      arrived(s.other, { from: named(s), data: data, said: from_us(said) })
       bytes.len(data)
     }
   }
@@ -558,7 +563,7 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
     match map.get(KEYS, key) {
       none => -111,
       some(there) => if list.len(get(there).packets) >= 256 then -11 else {
-        arrived(there, { from: s.name, data: data, said: { ...said, cred: cred() } })
+        arrived(there, { from: named(s), data: data, said: from_us(said) })
         bytes.len(data)
       },
     }
@@ -675,7 +680,7 @@ fn from_buffer(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
     if s.other != 0 then state.went(object(s.other))
   }
   let files = if peek then [] else piece.said.fds
-  { count: n, from: bytes.new(), said: { ...piece.said, fds: files, cred: s.their }, size: n, whole: s.proto == 132 and n == piece.ahead + piece.len }
+  { count: n, from: bytes.new(), said: { ...piece.said, fds: files, cred: if piece.said.cred == (0, 0, 0) then s.their else piece.said.cred }, size: n, whole: s.proto == 132 and n == piece.ahead + piece.len }
 }
 
 // What is left of a piece once n more bytes were received; its files went with the first of it.

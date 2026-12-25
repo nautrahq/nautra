@@ -94,7 +94,16 @@ def judged(name):
     return name, said
 
 
-if args.on == "nautra":
+# Installing CPython compiles its tests too. Without that, each process a test
+# starts would compile the modules it imports again.
+compiled = tests / "__pycache__/_test_multiprocessing.cpython-313.pyc"
+if not compiled.is_file():
+    start = ["docker", "run", "--rm", "--platform", "linux/arm64"] if args.on == "docker" else [args.nautra, "run", "--linux", "-q", "-m", "2g"]
+    inside = "/usr/local/lib/python3.13/test"
+    subprocess.run([*start, "-v", f"{tests}:{inside}", image, "python3", "-m", "compileall", "-q", "-x", "bad_coding|badsyntax", inside], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    if not compiled.is_file():
+        sys.exit("the tests did not compile")
+elif args.on == "nautra":
     subprocess.run([args.nautra, "run", "--linux", "-q", image, "python3", "-c", "pass"], env=env, check=True)
 with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
     got = dict(pool.map(judged, wanted))

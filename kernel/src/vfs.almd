@@ -84,6 +84,13 @@ fn may(n: nodes.Node, want: Int) -> Bool = {
 
 fn parts_of(path: String) -> List[String] = string.split(path, "/") |> list.filter((p) => p != "" and p != ".")
 
+// The same for a path that is walked to its end: a `.` after a name, and a slash
+// after the last, want a directory there.
+fn steps_of(path: String) -> List[String] = {
+  let all = string.split(path, "/") |> list.filter((p) => p != "")
+  if string.ends_with(path, "/") then all + ["."] else all
+}
+
 fn magic(ino: Int) -> Bool = procfs.is(ino) and (procfs.is_fd(procfs.entry_of(ino)) or procfs.space_of(ino) != none)
 
 fn through(ino: Int) -> Int = {
@@ -103,6 +110,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
     else if names.too_long(name) then wrong = 36
+    else if name == "." then ahead = rest
     else if name == ".." then {
       cur = if cur == home() then cur else up(cur)
       ahead = rest
@@ -120,7 +128,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
           let link = node(next).link
           left = left - 1
           if string.starts_with(link, "/") then cur = home()
-          ahead = parts_of(link) + rest
+          ahead = steps_of(link) + rest
         }
       } else {
         cur = next
@@ -134,7 +142,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
 fn resolve(base: Int, path: String, follow: Bool) -> Result[Int, Int] =
   if path == "" then err(2)
   else if string.len(path) >= 4096 then err(36)
-  else match walk(if string.starts_with(path, "/") then home() else base, parts_of(path), follow or string.ends_with(path, "/"), 0) {
+  else match walk(if string.starts_with(path, "/") then home() else base, steps_of(path), follow or string.ends_with(path, "/"), 0) {
     err(e) => err(e),
     ok(ino) => if string.ends_with(path, "/") and not is_dir(ino) then err(20) else ok(real(ino)),
   }
@@ -175,6 +183,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
     else if names.too_long(name) then wrong = 36
+    else if name == "." then ahead = rest
     else if name == ".." then {
       if inside and cur == base then wrong = if asks(8) then 18 else 0
       else if cur != home() then cur = up(cur)
@@ -204,7 +213,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
             cur = if asks(16) then base else home()
             last = { dir: up(cur), name: "", ino: cur, slash: true }
           }
-          ahead = parts_of(link) + rest
+          ahead = steps_of(link) + rest
         }
       } else {
         last = { dir: real(cur), name: name, ino: next, slash: slash }
