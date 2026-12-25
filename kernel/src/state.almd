@@ -182,9 +182,33 @@ var NOW: Int = 0
 
 var MONO: Int = 0
 
-fn timed(now: Int, mono: Int) -> Unit = {
-  NOW = now
+// How far the time of day is ahead of the monotonic clock.
+var APART: Int = 0
+
+fn apart() -> Int = APART
+
+// The host tells the time of day in whole milliseconds, and a program that waits
+// until a time of day sees every one of its nanoseconds. So the time of day goes
+// on with the monotonic clock, and moves only when the host's leaves it behind or
+// is left behind: `told` is the millisecond the host is in.
+fn timed(told: Int, mono: Int) -> Unit = {
+  if mono + APART < told then APART = told - mono
+  else if mono + APART >= told + 1000000 then APART = told + 999999 - mono
+  NOW = mono + APART
   MONO = mono
+}
+
+test "the time of day goes on between the host's milliseconds" {
+  timed(5000000000, 1000)
+  assert_eq(now(), 5000000000)
+  timed(5000000000, 401000)
+  assert_eq(now(), 5000400000)
+  timed(5001000000, 701000)
+  assert_eq(now(), 5001000000)
+  timed(5001000000, 1701000)
+  assert_eq(now(), 5001999999)
+  timed(4000000000, 1801000)
+  assert_eq(now(), 4000999999)
 }
 
 fn now() -> Int = NOW

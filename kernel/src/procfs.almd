@@ -399,7 +399,7 @@ effect fn common_text(e: Int) -> String = {
   match e {
     2 => "MemTotal:       ${total} kB\nMemFree:        ${free} kB\nMemAvailable:   ${free} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:         ${used} kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:                 0 kB\nShmem:                 0 kB\nCommitLimit:    ${total} kB\nCommitted_AS:   ${used} kB\nHugePages_Total:       0\nHugepagesize:       2048 kB\n",
     3 => "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: fp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: 0xd0c\nCPU revision\t: 1\n\n",
-    4 => "cpu  ${up / 10000000} 0 0 0 0 0 0 0 0 0\ncpu0 ${up / 10000000} 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ${(datetime.now_ms() * 1000000 - up) / 1000000000}\nprocesses ${list.len(state.all_procs())}\nprocs_running 1\nprocs_blocked 0\n",
+    4 => "cpu  ${up / 10000000} 0 0 0 0 0 0 0 0 0\ncpu0 ${up / 10000000} 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime ${state.apart() / 1000000000}\nprocesses ${list.len(state.all_procs())}\nprocs_running 1\nprocs_blocked 0\n",
     5 => "${tenths(up)} 0.00\n",
     6 => "0.00 0.00 0.00 1/${list.len(state.all_threads())} ${state.pid()}\n",
     7 => "Linux version 6.12.0-nautra (nautra) #1 SMP\n",

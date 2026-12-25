@@ -49,7 +49,14 @@ effect fn say(text: String) -> Unit = match io.stderr() {
   err(_) => (),
 }
 
-effect fn clock() -> Unit = state.timed(datetime.now_ms() * 1000000, datetime.monotonic_ns())
+effect fn clock() -> Unit = {
+  let told = datetime.now_ms() * 1000000
+  let mono = datetime.monotonic_ns()
+  // Only a clock that is still ahead when asked again is ahead: this kernel may
+  // have been kept from running between the two readings.
+  let ahead = mono + state.apart() >= told + 1000000
+  state.timed(if ahead then datetime.now_ms() * 1000000 else told, mono)
+}
 
 fn stored(s: Int) -> Bytes = {
   let m = map.get(MEMORY, s) ?? bytes.new()
