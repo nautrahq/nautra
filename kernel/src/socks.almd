@@ -753,6 +753,8 @@ fn set_option(id: Int, level: Int, name: Int, value: Int) -> Int =
     0
   }
 
+fn as_four(a: Bytes) -> Bytes = inet(int.max(ip_of(a), 0), port_of(a))
+
 // IPV6_ADDRFORM: a connected socket whose other end is an IPv4 address becomes
 // an IPv4 socket.
 fn turned_four(id: Int, value: Int) -> Int = {
@@ -761,8 +763,9 @@ fn turned_four(id: Int, value: Int) -> Int = {
   else if s.kind == 1 and s.stage != connected() then -107
   else if six(s.peer) or bytes.len(s.peer) == 0 then -99
   else {
-    let four_of = (a: Bytes) => inet(int.max(ip_of(a), 0), port_of(a))
-    SOCKS[id] = { ...s, family: 2, name: four_of(s.name), peer: four_of(s.peer) }
+    let name = as_four(s.name)
+    let peer = as_four(s.peer)
+    SOCKS[id] = { ...s, family: 2, name: name, peer: peer }
     0
   }
 }
