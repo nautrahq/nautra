@@ -424,6 +424,13 @@ fn set_slot(p: Int, fd: Int, d: Int, closing: Bool) -> Unit = {
   if fd >= q.high then PROCS[p] = { ...q, high: fd + 1 }
 }
 
+// One more has hold of an open file, besides who holds it by number.
+fn held_again(d: Int) -> Int = {
+  let v = desc(d)
+  OPENS[d] = { ...v, holders: v.holders + 1 }
+  d
+}
+
 fn install(fd: Int, d: Int, closing: Bool) -> Unit = {
   let v = desc(d)
   OPENS[d] = { ...v, holders: v.holders + 1 }

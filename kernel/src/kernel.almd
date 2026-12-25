@@ -684,6 +684,12 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       else if v.kind == state.socket_kind() and request == 35077 and socks.get(v.id).kind == 1 then (if user.give_word(m, at, 0) then 0 else -14)
       else if v.kind == state.text_kind() and request == 3228067345 and procfs.maps_of(v.ino) != none then area_asked(m, procfs.maps_of(v.ino) ?? [], at)
       else if v.kind == state.process_kind() and int.band(request, 3221291007) == 3221290763 then process_told(m, v, int.band(int.bshr(request, 16), 16383), at)
+      else if request == 21521 and v.kind == state.socket_kind() then (if socks.get(v.id).stage == socks.listening() then -22 else if user.give_word(m, at, socks.unread_there(v.id)) then 0 else -14)
+      // SIOCGSTAMP: when the last datagram was received.
+      else if request == 35078 and v.kind == state.socket_kind() then match map.get(socks.STAMPS, v.id) {
+        none => -2,
+        some(when) => if user.give(m, at, user.longs([when / 1000000000, when % 1000000000 / 1000])) then 0 else -14,
+      }
       else if request == 21531 and v.kind == state.socket_kind() then (if user.give_word(m, at, socks.queued(v.id)) then 0 else -14)
       else if request == 21531 and v.kind == state.notice_kind() then (if user.give_word(m, at, state.queue(v.id) |> list.fold(0, (acc, b) => acc + bytes.len(b))) then 0 else -14)
       else if request == 21531 and v.kind == state.file_kind() then (if user.give_word(m, at, int.max(nodes.get(v.ino).size - v.at, 0)) then 0 else -14)
@@ -1047,7 +1053,8 @@ fn connect(m: Span, fd: Int, at: Int, len: Int) -> Int = {
     some(a) => match path_key(m, a) {
       err(e) => state.errno(e),
       ok(key) => {
-        let r = socks.connect(v.id, a, key)
+        let later = int.band(v.flags, state.nonblock()) != 0 and socks.get(v.id).kind == 1 and socks.get(v.id).family != 1 and bytes.try_get_int(a, 0, U16Le) != some(0) and socks.here(socks.ip_of(a)) and bytes.len(a) >= 16
+        let r = if later then socks.connect_later(v.id, a) else socks.connect(v.id, a, key)
         if r == -11 and int.band(v.flags, state.nonblock()) == 0 then blocked() else r
       },
     },
@@ -1062,6 +1069,12 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
     let r = if fd_room < 0 then fd_room else socks.accept(v.id)
     if r == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20)
     else if r < 0 then r
+    else if at != 0 and (not user.takes(m, len_at, 4) or user.int32(m, len_at) < 0) then {
+      for d in socks.close(r) {
+        files.let_go(d)
+      }
+      if user.takes(m, len_at, 4) then -22 else -14
+    }
     else {
       let new = files.added({ ...state.no_desc(), kind: state.socket_kind(), id: r, flags: int.bor(2, int.band(flags, 2048)), name: "socket" }, int.band(flags, state.cloexec()) != 0)
       if at != 0 then {
@@ -1151,6 +1164,14 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
     else if len >= 12 and user.word(m, at + 8) != 0 then (if user.word(m, at + 8) == 1 then socks.set_option(id, level, name, user.int32(m, from)) else -99)
     else if big_word(m, from) == 0 or socks.here(big_word(m, from)) then socks.set_option(id, level, name, user.int32(m, from))
     else -99
+  }
+  else if level == 6 and name == 13 then match user.take(m, at, int.min(len, 15)) {
+    none => -14,
+    some(b) => match names.text(bytes.slice(b, 0, list.find(list.range(0, bytes.len(b)), (k) => bits.byte(b, k) == 0) ?? bytes.len(b))) {
+      "cubic" => socks.set_option(id, 6, 13, 0),
+      "reno" => socks.set_option(id, 6, 13, 1),
+      _ => -2,
+    },
   }
   // SO_LINGER: whether to, and for how long, kept as one number.
   else if level == 1 and name == 13 then {
@@ -1342,7 +1363,7 @@ effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int
     var got = socks.nothing_got(-11)
     var going = true
     while going {
-      got = socks.recv_guest(id, m, buf + done, count - done, int.band(flags, 2) != 0)
+      got = socks.recv_guest(id, m, buf + done, count - done, int.band(flags, 2) != 0, int.band(flags, 32) != 0)
       if got.count > 0 then done = done + got.count
       going = all and got.count > 0 and done < count
     }
@@ -1364,7 +1385,7 @@ effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at
   let wrong = socket_of(fd) >= 0 and at != 0 and len_at != 0 and user.int32(m, len_at) < 0
   let (n, got) = if wrong then (-22, socks.nothing_got(-22)) else receive(m, fd, buf, count, flags)!
   if n >= 0 and at != 0 and len_at != 0 then {
-    let _ = give_address(m, at, len_at, if bytes.len(got.from) > 0 then got.from else if socks.get(state.file(fd).id).family == 1 then bytes.new() else socks.get(state.file(fd).id).peer)
+    let _ = give_address(m, at, len_at, if bytes.len(got.from) > 0 then got.from else if socks.get(state.file(fd).id).family == 1 or socks.tcp(socks.get(state.file(fd).id)) then bytes.new() else socks.get(state.file(fd).id).peer)
   }
   n
 }
@@ -1403,8 +1424,9 @@ effect fn receive_message(mut m: Buf, fd: Int, at: Int, flags: Int) -> Int =
           var b = bytes.buf(total)
           let waits = int.band(state.file(fd).flags, state.nonblock()) == 0 and int.band(flags, 64) == 0
           let g = if id < 0 then socks.nothing_got(id) else socks.recv(id, b, 0, total, int.band(flags, 2) != 0)
-          if g.count > 0 then scattered(m, all, b, g.count)
-          (if g.count == -11 and waits then socket_waits(id, 20) else g.count, g)
+          let lost = int.band(flags, 32) != 0
+          if g.count > 0 and not (lost and socks.tcp(socks.get(id))) then scattered(m, all, b, g.count)
+          (if g.count == -11 and waits then socket_waits(id, 20) else if lost and g.count >= 0 and socks.get(id).kind != 1 then g.size else g.count, g)
         },
       }
       if n >= 0 then {
@@ -2251,7 +2273,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   205 => {
     let id = socket_of(a0)
-    if id < 0 then id else if socks.get(id).stage != socks.connected() then -107 else give_address(m, a1, a2, if bytes.len(socks.get(id).peer) > 0 then socks.get(id).peer else NAMELESS)
+    if id < 0 then id else if socks.get(id).stage != socks.connected() or (socks.get(id).family != 1 and socks.port_of(socks.get(id).peer) == 0) then -107 else give_address(m, a1, a2, if bytes.len(socks.get(id).peer) > 0 then socks.get(id).peer else NAMELESS)
   },
   206 => if not user.fits(m, a1, a2) then -14 else match address_at(m, a4, if a4 == 0 then 0 else a5) {
     none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
@@ -2269,7 +2291,8 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     else if user.int32(m, a4) < 0 then -22
     else if socks.optionless(id, a1, a2, false) != 0 then socks.optionless(id, a1, a2, false)
     else {
-      let b = user.words(socks.option(id, a1, a2))
+      // TCP_CONGESTION is a name, in sixteen bytes.
+      let b = if a1 == 6 and a2 == 13 then bytes.from_string(if socks.option(id, 6, 13) == [1] then "reno" else "cubic") + bytes.zeros(if socks.option(id, 6, 13) == [1] then 12 else 11) else user.words(socks.option(id, a1, a2))
       let n = int.min(user.int32(m, a4), bytes.len(b))
       if user.give(m, a3, bytes.slice(b, 0, n)) and user.give_word(m, a4, n) then 0 else -14
     }
