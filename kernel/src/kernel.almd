@@ -660,7 +660,7 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       0
     },
     _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
-      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
+      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, v.kind == state.master_kind(), request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
       else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35092, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
       else if v.kind == state.socket_kind() and request == 35090 then interfaces(m, at)
