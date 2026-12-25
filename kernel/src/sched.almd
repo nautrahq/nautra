@@ -144,8 +144,8 @@ fn earliest() -> Int = {
 
 effect fn rest() -> Unit = {
   let at = earliest()
-  let ms = if at == 0 then 1000 else int.min(int.max((at - state.mono() + 999999) / 1000000, 0), 1000)
-  let said = net.wait(ms)
+  let us = if at == 0 then 1000000 else int.min(int.max((at - state.mono() + 999) / 1000, 0), 1000000)
+  let said = net.wait(us)
   clock()!
   socks.let_in()
   if said > 0 then state.stir()

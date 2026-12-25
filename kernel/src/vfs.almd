@@ -74,7 +74,7 @@ fn in_group(p: state.Proc, gid: Int) -> Bool = p.egid == gid or list.contains(p.
 
 fn may(n: nodes.Node, want: Int) -> Bool = {
   let p = rights.filer()
-  if state.able(p, 1) then want != 1 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
+  if state.able(p, 1) then int.band(want, 1) == 0 or n.kind == nodes.directory() or int.band(n.mode, 73) != 0
   else {
     let shift = if n.uid == p.euid then 6 else if in_group(p, n.gid) then 3 else 0
     int.band(int.bshr(n.mode, shift), want) == want

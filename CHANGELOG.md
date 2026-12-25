@@ -101,6 +101,19 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- Memory in a Linux guest has the rights it was given, 4 KiB at a time. Before,
+  a page that was read-only or not to be touched (`PROT_READ`, `PROT_NONE`)
+  could be written, and a small hole could be read. `/proc/PID/maps` shows what
+  is mapped, with files by name.
+- An instruction that touched memory it may not left its registers changed, so
+  a program that handles `SIGSEGV` and tries again, as some garbage collectors
+  do, could go on with a wrong value.
+- File locks find deadlocks and end with who held them, and there are leases,
+  pipe sizes, file seals, `dnotify` and `O_ASYNC`.
+- The root of a Linux guest has the capabilities Docker gives one, each kept
+  and dropped by itself. Resource limits are held to.
+- Sleeps and time limits in a Linux guest end within a fraction of a
+  millisecond of their time; they were up to two late.
 - `/proc` in a Linux guest says what it says in a container on Linux: what is
   written to `oom_score_adj` is kept (it was taken and forgotten), and there
   are `config.gz`, `fdinfo`, `sysvipc` and the settings a program looks up,

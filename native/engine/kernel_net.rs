@@ -206,6 +206,22 @@ fn net<'a>(caller: &'a mut Caller<'_, ModuleCtx>) -> Option<&'a mut KernelNet> {
     caller.data_mut().net.as_mut()
 }
 
+/// Waits this long and no longer than a tenth of a millisecond or so past it.
+/// Tokio counts in whole milliseconds and rounds up, so that a guest's sleep
+/// ended one or two late: the last of it is a sleep of the system's own, on a
+/// thread that may block.
+async fn rested(time: Duration) {
+    const LAST: Duration = Duration::from_micros(2500);
+    let end = std::time::Instant::now() + time;
+    if time > LAST {
+        tokio::time::sleep(time - LAST).await;
+    }
+    let left = end.saturating_duration_since(std::time::Instant::now());
+    if !left.is_zero() && tokio::task::spawn_blocking(move || std::thread::sleep(left)).await.is_err() {
+        tokio::time::sleep(left).await;
+    }
+}
+
 pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error> {
     linker.func_wrap("nautra_kernel", "net_open", |mut caller: Caller<'_, ModuleCtx>, name: i32, port: i64| -> Result<i64, Error> {
         let memory = memory(&mut caller)?;
@@ -389,11 +405,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
             Ok(readable | writable | if conn.ended { 16 } else { 0 } | if conn.broken { 8 } else { 0 })
         })
     })?;
-    linker.func_wrap_async("nautra_kernel", "net_wait", |mut caller: Caller<'_, ModuleCtx>, (ms,): (i64,)| {
+    linker.func_wrap_async("nautra_kernel", "net_wait_us", |mut caller: Caller<'_, ModuleCtx>, (us,): (i64,)| {
         Box::new(async move {
             let Some(net) = net(&mut caller) else {
-                if ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+                if us > 0 {
+                    rested(Duration::from_micros(us as u64)).await;
                 }
                 return 0i64;
             };
@@ -408,13 +424,20 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                     () = wake.notified() => {}
                 }
             };
-            if ms < 0 {
+            if us < 0 {
                 woken.await;
                 return 1;
             }
-            match tokio::time::timeout(Duration::from_millis(ms as u64), woken).await {
-                Ok(()) => 1,
-                Err(_) => 0,
+            if us == 0 {
+                return match tokio::time::timeout(Duration::ZERO, woken).await {
+                    Ok(()) => 1,
+                    Err(_) => 0,
+                };
+            }
+            tokio::select! {
+                biased;
+                () = woken => 1,
+                () = rested(Duration::from_micros(us as u64)) => 0,
             }
         })
     })?;

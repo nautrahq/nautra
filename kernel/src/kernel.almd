@@ -1,4 +1,5 @@
 import self.abi
+import self.areas
 import self.aio
 import self.aside
 import self.bits
@@ -659,7 +660,11 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
     _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
       else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, request, at)
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
-      else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
+      else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35092, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
+      else if v.kind == state.socket_kind() and request == 35090 then interfaces(m, at)
+      // SIOCATMARK: urgent data is not told apart, so its mark is never reached.
+      else if v.kind == state.socket_kind() and request == 35077 and socks.get(v.id).kind == 1 then (if user.give_word(m, at, 0) then 0 else -14)
+      else if v.kind == state.text_kind() and request == 3228067345 and procfs.maps_of(v.ino) != none then area_asked(m, procfs.maps_of(v.ino) ?? [], at)
       else if v.kind == state.process_kind() and int.band(request, 3221291007) == 3221290763 then process_told(m, v, int.band(int.bshr(request, 16), 16383), at)
       else if request == 21531 and v.kind == state.socket_kind() then (if user.give_word(m, at, socks.queued(v.id)) then 0 else -14)
       else if request == 21531 and v.kind == state.notice_kind() then (if user.give_word(m, at, state.queue(v.id) |> list.fold(0, (acc, b) => acc + bytes.len(b))) then 0 else -14)
@@ -848,7 +853,7 @@ fn unfit(m: Span, a: Int, size: Int) -> Bool = a != 0 and not user.takes(m, a, s
 fn select(mut m: Buf, n: Int, r_at: Int, w_at: Int, e_at: Int, timeout: Int, sig_at: Int) -> Int = {
   let size = (n + 63) / 64 * 8
   if n < 0 or n > 1048576 then -22
-  else if unfit(m, r_at, size) or unfit(m, w_at, size) or unfit(m, e_at, size) then -14
+  else if unfit(m, r_at, size) or unfit(m, w_at, size) or unfit(m, e_at, size) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
   else {
     if sig_at != 0 then swapped_mask(m, user.long(m, sig_at))
     var count = 0
@@ -947,7 +952,7 @@ fn epoll_wait(mut m: Buf, epfd: Int, at: Int, most: Int, ns: Int, mask: Int) -> 
   let e = state.file(epfd)
   if e.kind < 0 then -9
   else if e.kind != state.epoll_kind() or most <= 0 then -22
-  else if not user.takes(m, at, most * 16) then -14
+  else if not user.takes(m, at, most * 16) or (mask != 0 and not user.fits(m, mask, 8)) then -14
   else {
     swapped_mask(m, mask)
     let found = files.epoll_collect(e.id, most)
@@ -1032,6 +1037,9 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
     }
   }
 }
+
+// The address of a unix socket that was given none: its family.
+let NAMELESS: Bytes = bytes.from_list([1, 0])
 
 fn give_address(mut m: Buf, at: Int, len_at: Int, a: Bytes) -> Int =
   if not user.takes(m, len_at, 4) then -14
@@ -1118,6 +1126,8 @@ fn interface_asked(mut m: Buf, request: Int, at: Int) -> Int =
   if not user.fits(m, at, 40) then -14
   else if request == 35088 then (if user.word(m, at + 16) != 1 then -19 else if user.give(m, at, bytes.from_string("lo") + bytes.zeros(14)) then 0 else -14)
   else if user.cstring(m, at) != some("lo") then -19
+  // Only who has CAP_NET_ADMIN changes one.
+  else if request == 35092 then -1
   else {
     let told = match request {
       35123 => user.words([1]) + bytes.zeros(12),
@@ -1128,6 +1138,49 @@ fn interface_asked(mut m: Buf, request: Int, at: Int) -> Int =
     }
     if user.give(m, at + 16, told) then 0 else -14
   }
+
+// SIOCGIFCONF: the interfaces that have an address, as far as there is room.
+fn interfaces(mut m: Buf, at: Int) -> Int = {
+  let one = bytes.from_string("lo") + bytes.zeros(14) + bytes.slice(socks.inet(2130706433, 0), 0, 16) + bytes.zeros(8)
+  if not user.takes(m, at, 16) then -14
+  else {
+    let to = user.long(m, at + 8)
+    let n = if to == 0 or user.int32(m, at) >= bytes.len(one) then bytes.len(one) else 0
+    if to != 0 and n > 0 and not user.give(m, to, one) then -14
+    else if user.give_word(m, at, n) then 0
+    else -14
+  }
+}
+
+// PROCMAP_QUERY of a maps file: the area an address is in, or the next.
+fn area_asked(mut m: Buf, all: List[areas.Area], at: Int) -> Int = {
+  let size = user.long(m, at)
+  let flags = user.long(m, at + 8)
+  let a = user.long(m, at + 16)
+  if not user.takes(m, at, 104) then -14
+  else if size < 104 then -22
+  else if size > 4096 then -7
+  else if int.band(flags, int.bnot(63)) != 0 then -22
+  // The name goes with room for it, and the other way round; no build ids are kept.
+  else if (user.word(m, at + 80) == 0) != (user.long(m, at + 88) == 0) or user.word(m, at + 84) != 0 or user.long(m, at + 96) != 0 then -22
+  else {
+    let shown = (x: areas.Area) => int.bor(int.band(x.rights, 7), if areas.is(x, areas.SHARED) then 8 else 0)
+    let asked = int.band(flags, 15)
+    let fits = (x: areas.Area) => int.band(shown(x), asked) == asked and (int.band(flags, 32) == 0 or areas.is(x, areas.FILE))
+    match list.find(all, (x) => a < x.hi and (int.band(flags, 16) != 0 or x.lo <= a) and (fits(x) or int.band(flags, 16) == 0)) {
+      some(x) if fits(x) => {
+        let file = areas.is(x, areas.FILE)
+        let room = user.word(m, at + 80)
+        let name = if x.name == "" then bytes.new() else bytes.from_string(x.name) + bytes.zeros(1)
+        if room > 0 and bytes.len(name) > room then -36
+        else if room > 0 and not user.give(m, user.long(m, at + 88), name) then -14
+        else if user.give(m, at + 24, user.longs([x.lo, x.hi, shown(x), abi.PAGE_SIZE, if file then x.off else 0, if file then x.ino else 0]) + user.words([if file then 8 else 0, if file then 1 else 0, if room > 0 then bytes.len(name) else 0])) then 0
+        else -14
+      },
+      _ => -2,
+    }
+  }
+}
 
 fn send(fd: Int, src: Bytes, at: Int, count: Int, dest: Bytes, key: String, fds: List[Int], flags: Int) -> Int = {
   let v = state.file(fd)
@@ -1257,7 +1310,8 @@ effect fn receive(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int) -> (Int
 }
 
 effect fn receive_from(mut m: Buf, fd: Int, buf: Int, count: Int, flags: Int, at: Int, len_at: Int) -> Int = {
-  let (n, got) = receive(m, fd, buf, count, flags)!
+  let wrong = socket_of(fd) >= 0 and at != 0 and len_at != 0 and user.int32(m, len_at) < 0
+  let (n, got) = if wrong then (-22, socks.nothing_got(-22)) else receive(m, fd, buf, count, flags)!
   if n >= 0 and at != 0 and len_at != 0 then {
     let _ = give_address(m, at, len_at, if bytes.len(got.from) > 0 then got.from else if socks.get(state.file(fd).id).family == 1 then bytes.new() else socks.get(state.file(fd).id).peer)
   }
@@ -1996,7 +2050,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   275 => turns.attributes_of(m, a0, a1, a2, a3),
   30 => turns.set_input(a0, a1, a2),
   31 => turns.input_of(a0, a1),
-  122 => if not user.fits(m, a2, int.max(int.min(a1, 128), 0)) then -14 else if turns.real(a0) == 0 then -3 else if a1 <= 0 or int.band(user.at_u8(m, a2), 1) == 0 then -22 else 0,
+  122 => if not user.fits(m, a2, int.max(int.min(a1, 128), 0)) then -14 else if turns.real(a0) == 0 then -3 else if not turns.ours(turns.real(a0)) then -1 else if a1 <= 0 or int.band(user.at_u8(m, a2), 1) == 0 then -22 else 0,
   123 => if a1 < 8 or int.band(a1, 7) != 0 then -22 else if turns.real(a0) == 0 then -3 else if user.give(m, a2, user.longs([1])) then 8 else -14,
   124 => {
     state.stir()
@@ -2143,7 +2197,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   205 => {
     let id = socket_of(a0)
-    if id < 0 then id else if socks.get(id).stage != socks.connected() then -107 else give_address(m, a1, a2, socks.get(id).peer)
+    if id < 0 then id else if socks.get(id).stage != socks.connected() then -107 else give_address(m, a1, a2, if bytes.len(socks.get(id).peer) > 0 then socks.get(id).peer else NAMELESS)
   },
   206 => if not user.fits(m, a1, a2) then -14 else match address_at(m, a4, if a4 == 0 then 0 else a5) {
     none => if socket_of(a0) < 0 then socket_of(a0) else wrong_address(a5),
@@ -2173,7 +2227,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   211 => if socket_of(a0) < 0 then socket_of(a0) else send_message(m, a0, a1, a2),
   212 => if socket_of(a0) < 0 then socket_of(a0) else receive_message(m, a0, a1, a2)!,
   269 => if socket_of(a0) < 0 then socket_of(a0) else many_messages(m, a0, a1, a2, a3, true)!,
-  243 => if socket_of(a0) < 0 then socket_of(a0) else many_messages(m, a0, a1, a2, a3, false)!,
+  243 => if socket_of(a0) < 0 then socket_of(a0) else if a4 != 0 and user.time_at(m, a4) == none then (if user.fits(m, a4, 16) then -22 else -14) else many_messages(m, a0, a1, a2, a3, false)!,
   214 => maps.grow(m, a0),
   215 => maps.unmap(m, a0, a1),
   216 => maps.remap(m, a0, a1, a2, a3, a4),

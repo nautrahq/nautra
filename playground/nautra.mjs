@@ -443,9 +443,9 @@ export async function createLinux({ write, layers, args, names = [], env: given 
       if (!c) return 8n;
       return BigInt((c.toGuest.waiting || c.toGuest.ended ? 1 : 0) | 4 | (c.toGuest.ended ? 16 : 0));
     },
-    net_wait: suspending(async (ms) => {
+    net_wait_us: suspending(async (us) => {
       const quiet = [stdin, ...[...conns.values()].map((c) => c.toGuest)].filter((p) => !p.waiting && !p.done);
-      const limit = ms < 0n ? [] : [new Promise((r) => setTimeout(() => r(0n), Number(ms)))];
+      const limit = us < 0n ? [] : [new Promise((r) => setTimeout(() => r(0n), Math.ceil(Number(us) / 1000)))];
       return Promise.race([...quiet.map((p) => p.until().then(() => 1n)), ...limit]);
     }),
     input: (m, at, count) => {

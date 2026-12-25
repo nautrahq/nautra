@@ -70,9 +70,14 @@ fn attributes(m: Span, who: Int, at: Int, flags: Int) -> Int =
       let asked = user.long(m, at + 8)
       let policy = if int.band(asked, 8) != 0 then -1 else user.int32(m, at + 4)
       if int.band(asked, int.bnot(127)) != 0 or (policy < 0 and int.band(asked, 8) == 0) then -22
+      // SCHED_DEADLINE: some work in each period, done by its deadline.
+      else if policy == 6 and not feasible(user.long(m, at + 24), user.long(m, at + 32), user.long(m, at + 40)) then -22
       else chosen(real(who), policy, user.int32(m, at + 20), int.max(-20, int.min(19, user.int32(m, at + 16))), int.band(asked, 1))
     }
   }
+
+fn feasible(runtime: Int, deadline: Int, period: Int) -> Bool =
+  runtime >= 1024 and deadline >= runtime and (period == 0 or period >= deadline)
 
 fn attributes_of(mut m: Buf, who: Int, at: Int, size: Int, flags: Int) -> Int =
   if at == 0 or who < 0 or size < 48 or size > 4096 or flags != 0 then -22

@@ -344,6 +344,10 @@ fn stat_line(t: Int) -> String = {
   front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
+// What a maps file shows, or none for any other.
+fn maps_of(ino: Int) -> Option[List[areas.Area]] =
+  if is(ino) and pid_of(ino) != 0 and entry_of(ino) == 4 then some(state.space(state.proc(pid_of(ino)).space).areas) else none
+
 fn maps(p: state.Proc) -> String = state.space(p.space).areas |> list.map(mapping) |> list.join("")
 
 // A line of maps, with the name where Linux puts it.
