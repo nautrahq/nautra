@@ -7,6 +7,17 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+### Added
+
+- [`examples/rails`](examples/rails/), a Rails application in a Linux image:
+  `nautra run --linux -p 3000:3000 ghcr.io/nautrahq/rails-example`.
+
+### Fixed
+
+- A Linux guest in the browser (`playground/nautra.mjs`) could wait for ever
+  for an answer that had already come, when it came at the moment the kernel
+  was busy with something else.
+
 ## 0.9.0 — 2026-12-25
 
 ### Added

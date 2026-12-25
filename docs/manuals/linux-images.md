@@ -179,6 +179,18 @@ None was wrong. In the last half hour the most one of them grew was 5.2 MiB:
 redis on x86-64, which was mostly between 162 and 167 MiB through the
 hour.
 
+## An application of your own
+
+Build the image where you build images now, with its packages installed and
+their C code compiled, and let nautra only run it. Installing them under
+nautra works and is slow.
+
+A language that compiles while it runs can be slower with its compiler than
+without: what it writes is arm64 code, which nautra translates again. For
+Ruby that is YJIT, which Rails turns on in production; `config.yjit = false`
+turns it off. [`examples/rails`](../../examples/rails/README.md) is an
+application made this way.
+
 ## What it does not do
 
 - Only HTTP/1.1 and HTTPS leave the guest: no WebSocket, no other protocol,

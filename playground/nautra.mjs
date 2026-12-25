@@ -19,7 +19,9 @@ function pipe() {
   const chunks = [];
   let ended = false;
   let wake = null;
+  let changed = false; // since net_wait_us last told the kernel
   const poke = () => {
+    changed = true;
     const w = wake;
     wake = null;
     if (w) w();
@@ -41,6 +43,11 @@ function pipe() {
     },
     get done() {
       return ended;
+    },
+    news() {
+      const had = changed;
+      changed = false;
+      return had;
     },
     take(most) {
       const out = [];
@@ -450,9 +457,16 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       return BigInt((c.toGuest.waiting || c.toGuest.ended ? 1 : 0) | 4 | (c.toGuest.ended ? 16 : 0));
     },
     net_wait_us: suspending(async (us) => {
-      const quiet = [stdin, ...[...conns.values()].map((c) => c.toGuest)].filter((p) => !p.waiting && !p.done);
-      const limit = us < 0n ? [] : [new Promise((r) => setTimeout(() => r(0n), Math.ceil(Number(us) / 1000)))];
-      return Promise.race([...quiet.map((p) => p.until().then(() => 1n)), ...limit]);
+      const pipes = [stdin, ...[...conns.values()].map((c) => c.toGuest)];
+      const news = () => pipes.map((p) => p.news()).includes(true);
+      // What came after the kernel last looked, while it was suspended in another call, would wake nobody.
+      if (news()) return 1n;
+      const quiet = pipes.filter((p) => !p.waiting && !p.done);
+      let timer;
+      const limit = us < 0n ? [] : [new Promise((r) => (timer = setTimeout(r, Math.ceil(Number(us) / 1000))))];
+      await Promise.race([...quiet.map((p) => p.until()), ...limit]);
+      clearTimeout(timer);
+      return news() ? 1n : 0n;
     }),
     input: (m, at, count) => {
       if (!stdin.waiting) return stdin.done ? 0n : -11n;

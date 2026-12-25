@@ -4,7 +4,8 @@ Programs to run under nautra, in Go and Rust, each with the run line that
 gives it what it needs and what happens when the line gives less. They are
 in the repository under
 [`examples/`](https://github.com/nautrahq/nautra/tree/main/examples), and the
-integration suite runs every one of them on each change.
+integration suite runs them on each change. `rails` has a workflow of its
+own, for when it changes.
 
 | Example | Language | Shows |
 |---|---|---|
@@ -19,6 +20,7 @@ integration suite runs every one of them on each change.
 | [kv-server](../../examples/rust/kv-server/README.md) | Rust | a server that listens itself on a port published with `-p`, and speaks the Redis protocol |
 | [mcp-tools](../../examples/go/mcp-tools/README.md) | Go | three tools published as an MCP server, each with grants of its own |
 | [agent](../../examples/agent/nautra.toml) | Almide | an agent whose model key it never holds, with two tools |
+| [rails](../../examples/rails/README.md) | Ruby | a Rails application in an ordinary Linux image, run with `--linux` |
 | [platforms](../../examples/platforms/README.md) | Dockerfile | what goes in a container for a platform that hosts agents |
 
 ## Try one

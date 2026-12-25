@@ -6,6 +6,7 @@
 - net TestIPConnRemoteName there are no raw sockets
 - net TestIPConnSpecificMethods there are no raw sockets
 - runtime TestUnsafePoint fails on Linux too
+- time TestLongAdjustTimers has a minute, and takes 25 s on a Mac but more than that in CI
 - testing TestAttrInvalid/0 fails on Linux too
 - testing TestAttrInvalid/1 fails on Linux too
 - testing TestAttrInvalid/2 fails on Linux too
@@ -224,7 +225,7 @@ plugin
 reflect
 regexp
 regexp/syntax
-runtime
+runtime in 6
 runtime/debug
 runtime/metrics
 runtime/pprof
