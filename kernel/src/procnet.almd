@@ -162,7 +162,7 @@ test "a listening socket and one that is bound are shown as Linux shows them" {
   let _ = socks.bind(there, socks.inet(2130706433, 4000), "")
   assert_eq(string.len(tcp(2)), 150)
   let _ = socks.listen(there, 5)
-  let line = string.split(tcp(2), "\n") |> list.get(1) |> option.unwrap_or("")
+  let line = string.split(tcp(2), "\n") |> list.get(1) ?? ""
   assert_eq(string.trim(line), "0: 0100007F:0FA0 00000000:0000 0A 00000005:00000000 00:00000000 00000000     0        0 ${inode(there)} 1 0000000000000000 100 0 0 10 0")
   let heard = socks.made(2, 2, 17)
   let _ = socks.bind(heard, socks.inet(0, 4660), "")

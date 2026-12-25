@@ -7,6 +7,7 @@ import self.notices
 import self.owners
 import self.procfs
 import self.pty
+import self.rights
 import self.socks
 import self.state
 import self.cpu
@@ -32,8 +33,7 @@ fn opened(v: state.Desc) -> Int = {
     state.went(state.object(v))
   }
   if v.kind == state.mail_kind() then mq.held(v.id, 1)
-  if v.kind == state.master_kind() then pty.put(v.id, { ...pty.get(v.id), masters: pty.get(v.id).masters + 1 })
-  if v.kind == state.slave_kind() then pty.put(v.id, { ...pty.get(v.id), slaves: pty.get(v.id).slaves + 1 })
+  if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.opened(v.id, v.kind == state.master_kind())
   state.opened(v)
 }
 
@@ -71,6 +71,7 @@ fn let_go(d: Int) -> Unit = {
       let left = { ...p, readers: p.readers - (if reads(v) then 1 else 0), writers: p.writers - (if writes(v) then 1 else 0) }
       if left.readers <= 0 and left.writers <= 0 then {
         state.drop_pipe(v.id)
+        OWNED = map.remove(OWNED, state.object(v))
         state.unstir(state.object(v))
         if v.ino != 0 then {
           nodes.put(v.ino, { ...nodes.get(v.ino), rdev: 0 })
@@ -84,28 +85,19 @@ fn let_go(d: Int) -> Unit = {
       }
     }
     else if v.kind == state.socket_kind() then {
+      OWNED = map.remove(OWNED, state.object(v))
       for carried in socks.close(v.id) {
         let_go(carried)
       }
     }
     else if v.kind == state.master_kind() then {
-      let p = pty.get(v.id)
-      pty.put(v.id, { ...p, masters: p.masters - 1 })
-      if p.masters <= 1 then {
-        if p.group != 0 then for q in state.all_procs() {
-          if state.proc(q).pgid == p.group then state.raise_at(q, 1, { code: 128, pid: 0, uid: 0, value: 0 })
-        }
+      if pty.closed(v.id, true) then {
         let pts = vfs.at("/dev/pts")
         if pts != 0 and nodes.child(pts, int.to_string(v.id)) != 0 then nodes.discard(nodes.detach(pts, int.to_string(v.id)))
-        if p.slaves <= 0 then pty.drop(v.id)
-        state.came(pty.slave(v.id))
       }
     }
     else if v.kind == state.slave_kind() then {
-      let p = pty.get(v.id)
-      pty.put(v.id, { ...p, slaves: p.slaves - 1, group: if p.slaves <= 1 and p.group == 0 then -1 else p.group })
-      if p.slaves <= 1 and p.masters <= 0 then pty.drop(v.id)
-      state.came(pty.master(v.id))
+      let _ = pty.closed(v.id, false)
     }
     else if v.kind == state.mail_kind() then mq.held(v.id, -1)
     else if v.id != 0 then {
@@ -235,7 +227,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
   else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
   else if v.kind == state.signal_kind() then signal_read(v, m, buf, count)
   else if v.kind == state.master_kind() then pty.read_master(v.id, m, buf, count)
-  else if v.kind == state.slave_kind() then pty.read_slave(v.id, m, buf, count)
+  else if v.kind == state.slave_kind() then pty.read_slave(v.id, m, buf, count, int.band(v.flags, state.nonblock()) == 0)
   else -22
 }
 
@@ -593,14 +585,33 @@ fn device(v: state.Desc) -> Int = {
   else 1282
 }
 
+// Whose a pipe or a socket is that has no name, and its mode, where that is not root's
+// and the usual one.
+var OWNED: Map[Int, (Int, Int, Int)] = map.new()
+
+fn held_by(v: state.Desc, n: nodes.Node) -> nodes.Node = match map.get(OWNED, state.object(v)) {
+  some((u, g, mode)) => { ...n, uid: u, gid: g, mode: mode },
+  none => n,
+}
+
+fn given_away(v: state.Desc, u: Int, g: Int, mode: Int) -> Unit = {
+  OWNED[state.object(v)] = (u, g, mode)
+}
+
+// One that was just made is whoever's made it.
+fn made_by_us(v: state.Desc) -> Unit = {
+  let p = rights.filer()
+  if p.euid != 0 or p.egid != 0 then given_away(v, p.euid, p.egid, if v.kind == state.pipe_kind() then 384 else 511)
+}
+
 fn node_of(d: Int) -> (Int, nodes.Node) = {
   let v = state.desc(d)
   if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then (v.ino, vfs.node(v.ino))
   else if v.kind == state.text_kind() then (v.ino, vfs.node(v.ino))
-  else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 }))
+  else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, held_by(v, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })))
   // The run's own input and output are pipes, as a container engine's are with no terminal.
   else if list.contains([state.stdin_kind(), state.stdout_kind(), state.stderr_kind()], v.kind) then (100 + v.kind, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })
-  else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
+  else if v.kind == state.socket_kind() then (1000000 + v.id, held_by(v, { ...nodes.blank(nodes.socket(), 511), nlink: 1 }))
   else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
   // A device that was opened by a name is the file of that name.
   else if v.ino != 0 and nodes.has(v.ino) then (v.ino, vfs.node(v.ino))

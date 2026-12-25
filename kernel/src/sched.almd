@@ -22,6 +22,7 @@ import self.owners
 import self.pages
 import self.pool
 import self.procfs
+import self.pty
 import self.rights
 import self.seccomp
 import self.socks
@@ -185,11 +186,10 @@ fn across(mut m: Buf, pid: Int, iov: Int, n: Int, far_iov: Int, far_n: Int, flag
     let there = stretches(m, far_iov, far_n)
     let q = state.proc(pid)
     let p = state.us()
-    let same_owner = q.uid == p.euid and q.euid == p.euid and q.suid == p.euid and q.gid == p.egid and q.egid == p.egid and q.sgid == p.egid
     if list.any(here + there, ((_, len)) => len < 0) then -22
     else if list.all(here, ((_, len)) => len == 0) or list.all(there, ((_, len)) => len == 0) then 0
     else if q.pid == 0 or q.state == state.zombie() then -3
-    else if q.pid != p.pid and not same_owner then -1
+    else if not rights.may_look_into(q) then -1
     else if q.space == p.space then {
       let done = elsewhere.carried(m, here, there, writes)
       if done == 0 then -14 else done
@@ -275,13 +275,16 @@ fn lock_left(mut m: Buf, who: Int, entry: Int, off: Int) -> Unit = {
 
 effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   let me = state.pid()
+  let watched = trace.is(me)
   for t in state.threads_of(me) {
     trace.ended(t, if t == me then state.us().ppid else 0, status)
     locks_left(m, t)
     if t != me then aside.gone(t)
     files.loosened(t)
+    rights.thread_gone(t)
     state.drop_thread(t)
   }
+  pty.given_up(me, true)
   files.close_all(me)
   locks.runs_no_more(me)
   let gone = leave_space(m)
@@ -293,10 +296,12 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   sysv.ended(me)
   aio.ended(me)
   // What is still asked of it once it has ended, until its parent has waited for it.
-  let (kin, own) = (aside.row(aside.children_spent(), me), aside.row(aside.ends_with(), me))
+  let (kin, own, by) = (aside.row(aside.children_spent(), me), aside.row(aside.ends_with(), me), aside.row(aside.made_by(), me))
   aside.gone(me)
   aside.put(aside.children_spent(), me, kin)
   aside.put(aside.ends_with(), me, own)
+  aside.put(aside.made_by(), me, by)
+  if watched then aside.put(aside.watched(), me, [1])
   trace.alone(me)
   nodes.release(p.cwd)
   let heir = taken_in_by(p.ppid)
@@ -331,6 +336,8 @@ fn taken_in_by(p: Int) -> Int =
 fn buried(p: Int) -> Unit = {
   aside.put(aside.children_spent(), p, [])
   aside.put(aside.ends_with(), p, [])
+  aside.put(aside.made_by(), p, [])
+  aside.put(aside.watched(), p, [])
   kernel.followed(p, state.proc(p).code)
   state.drop_proc(p)
 }
@@ -557,6 +564,9 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
   else -38
 }
 
+// SIGCONT may go to any process of the caller's session.
+fn may_send(q: state.Proc, sig: Int) -> Bool = (sig == 18 and q.sid == state.us().sid) or may_signal(q)
+
 fn may_signal(q: state.Proc) -> Bool = {
   let p = state.us()
   state.able(p, 5) or p.euid == q.uid or p.euid == q.suid or p.uid == q.uid or p.uid == q.suid
@@ -572,7 +582,7 @@ fn kill(target: Int, sig: Int) -> Int = {
   if who == [] then -3
   else if sig < 0 or sig > 64 then -22
   else {
-    let able = who |> list.filter((k) => may_signal(state.proc(k)))
+    let able = who |> list.filter((k) => may_send(state.proc(k), sig))
     if able == [] then -1
     else {
       if sig != 0 then for k in able {
@@ -588,7 +598,7 @@ fn kill_thread(group: Int, id: Int, sig: Int, what: state.Info) -> Int = {
   if id <= 0 then -22
   else if t.tid == 0 or (group > 0 and t.pid != group) then (if group <= 0 and state.proc(id).pid != 0 then 0 else -3)
   else if sig < 0 or sig > 64 then -22
-  else if not may_signal(state.proc(t.pid)) then -1
+  else if not may_send(state.proc(t.pid), sig) then -1
   else if sig >= 32 and too_many(t) then -11
   else {
     if sig != 0 then state.raise_on(id, sig, what)
@@ -642,6 +652,8 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
     }
     if thread then {
       aside.new_thread(t.tid, id)
+      rights.passed_on(t.tid, id)
+      if vfork then aside.put(aside.lends(), id, [t.tid])
       if int.band(flags, 16777216) != 0 then {
         let _ = user.give_word(m, child_at, id)
       }
@@ -676,6 +688,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
       files.share_all(p.pid, id)
       locks.runs_too(p.pid, id)
       aside.new_process(p.pid, t.tid, id, shares)
+      aside.put(aside.made_by(), id, [t.tid])
       if int.band(flags, 32768) != 0 then aside.put(aside.ends_with(), id, aside.row(aside.ends_with(), p.pid))
       else if int.band(flags, 255) != 17 then aside.put(aside.ends_with(), id, [int.band(flags, 255)])
       if int.band(flags, 4096) != 0 then {
@@ -684,6 +697,7 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
       state.put_thread({ ...state.no_thread(), tid: id, pid: id, regs: bytes.to_bytes(child), mask: t.mask, state: state.running(), alt: if shares and not vfork then 0 else t.alt, alt_size: t.alt_size, clear: if int.band(flags, 2097152) != 0 then child_at else 0, name: t.name })
       if vfork then state.put_thread({ ...state.me(), state: state.lent() })
     }
+    if thread and vfork then state.put_thread({ ...state.me(), state: state.lent() })
     trace.born(t.tid, id, vfork, int.band(flags, 255) == 17)
     id
   }
@@ -709,7 +723,11 @@ fn begun(mut m: Buf, mut regs: Buf, ex: kernel.Exec, shown: String, seed: Bytes,
   let group_id = if int.band(n.mode, 1032) == 1032 and not bound then n.gid else p0.egid
   let caps = rights.started(p0, user_id, bound)
   state.put_proc({ ...p0, euid: user_id, suid: user_id, egid: group_id, sgid: group_id, caps: caps })
-  let img = elf.load(m, ex.ino, ex.loader, state.space(p0.space).size, shown)
+  // One that runs what it may not read shows nobody what it has.
+  let hidden = not vfs.may(vfs.node(ex.ino), 4) or (ex.loader != 0 and not vfs.may(vfs.node(ex.loader), 4))
+  if user_id != p0.uid or group_id != p0.gid then rights.changed_hands()
+  else if hidden then aside.put(aside.undumped(), p0.pid, [1])
+  let img = elf.load(m, ex.ino, ex.loader, state.space(p0.space).size, shown, ex.linker)
   if img.problem != "" then img.problem
   else {
     let sp = elf.prepare_stack(m, img, ex.args, ex.envs, ex.path, seed, state.us())
@@ -740,7 +758,15 @@ type Ended = { pid: Int, word: Int, none: Int }
 
 // Whether a child is waited for with these options: one that ends without
 // SIGCHLD only with __WCLONE or __WALL, any other not with __WCLONE alone.
-fn asked_for(k: Int, options: Int) -> Bool =
+// With __WNOTHREAD only the thread's own are, which are also those of a thread that ended.
+fn asked_for(k: Int, options: Int) -> Bool = {
+  let maker = state.thread(aside.first(aside.made_by(), k))
+  let whose = if maker.tid != 0 and maker.pid == state.pid() then maker.tid else list.first(state.threads_of(state.pid())) ?? 0
+  (int.band(options, 536870912) == 0 or whose == state.tid()) and of_kind(k, options)
+}
+
+fn of_kind(k: Int, options: Int) -> Bool =
+  aside.first(aside.watched(), k) != 0 or
   int.band(options, 1073741824) != 0 or (aside.row(aside.ends_with(), k) != []) == (int.band(options, 2147483648) != 0)
 
 fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, options: Int) -> Ended = {
@@ -751,7 +777,8 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, opt
     (exited and q.state == state.zombie()) or (stops and q.state == state.stopped() and not q.told) or (continues and q.state == state.running() and q.code == 65535 and not q.told)
   })
   match found {
-    none => { pid: news.tid, word: news.word, none: if mine == [] and not news.any then -10 else 0 },
+    // One that has ended is not waited for where its end is not asked about.
+    none => { pid: news.tid, word: news.word, none: if list.all(mine, (k) => not exited and state.proc(k).state == state.zombie()) and not news.any then -10 else 0 },
     some(k) => {
       let q = state.proc(k)
       if not keep then {
@@ -793,8 +820,9 @@ fn wait_four(mut m: Buf, want: Int, status_at: Int, how: Int, usage_at: Int) -> 
   }
 }
 
-fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, how: Int) -> Int = {
+fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, how: Int, usage_at: Int) -> Int = {
   let options = int.band(how, 4294967295)
+  let before = kernel.kin_spent(state.pid())
   let want = match kind {
     0 => -1,
     1 => id,
@@ -806,6 +834,10 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, how: Int) -> Int = {
   else {
     let e = reaped(want, int.band(options, 4) != 0, int.band(options, 2) != 0, int.band(options, 8) != 0, int.band(options, 16777216) != 0, options)
     if e.pid != 0 or (e.none == 0 and int.band(options, 1) != 0) then {
+      if usage_at != 0 and e.pid != 0 then {
+        let after = kernel.kin_spent(state.pid())
+        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, 0))
+      }
       if at != 0 then {
         let sig = int.band(e.word, 127)
         let code = if e.pid == 0 then 0 else if e.word == 65535 then 6 else if sig == 127 then (if trace.is(e.pid) then 4 else 5) else if int.band(e.word, 128) != 0 then 3 else if sig != 0 then 2 else 1
@@ -1132,7 +1164,8 @@ fn stands(t: state.Thread) -> Bool = {
 
 // A word of a watched process's memory, or none where nothing is.
 fn far_word(m: Span, q: state.Proc, at: Int) -> Option[Int] =
-  if q.space == state.us().space then (if user.fits(m, at, 8) then some(user.long(m, at)) else none)
+  if closed_to_us(q) then none
+  else if q.space == state.us().space then (if user.fits(m, at, 8) then some(user.long(m, at)) else none)
   else {
     let far = elsewhere.stored(q.space)
     let v = if user.fits(far, at, 8) then some(user.long(far, at)) else none
@@ -1140,9 +1173,13 @@ fn far_word(m: Span, q: state.Proc, at: Int) -> Option[Int] =
     v
   }
 
+// The memory of one that runs what it may not read is not for who watches it either.
+fn closed_to_us(q: state.Proc) -> Bool = aside.first(aside.undumped(), q.pid) != 0 and not state.able(state.us(), 19)
+
 fn put_far_word(mut m: Buf, q: state.Proc, at: Int, v: Int) -> Int = {
   let me = state.tid()
-  let there = if q.space == state.us().space then user.poke_long(m, at, v)
+  let there = if closed_to_us(q) then false
+    else if q.space == state.us().space then user.poke_long(m, at, v)
     else {
       var far = bytes.thaw(elsewhere.stored(q.space))
       let wrote = user.poke_long(far, at, v)
@@ -1447,6 +1484,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if not stays then left = slice()
       if next != cur or t0.tid == 0 or trace.is(cur) then {
         state.become(next)
+        rights.takes_up()
         regs = bytes.thaw(state.me().regs)
       }
       let space = state.us().space
@@ -1538,7 +1576,12 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let mapping = nodes.any_mapped()
             if mapping and list.contains([46, 64, 66, 68, 70, 71, 285], nr) then maps.flushed_all(m)
             if mapping and list.contains([63, 65, 67, 69, 71, 222, 285, 286], nr) then told_by_others(state.file(if nr == 222 then a4 else if nr == 71 then a1 else a0).ino)
+            let was = if rights.changes(nr, a0) then some(rights.own()) else none
             let r = kernel.answer(m, regs, nr, a0, a1, a2, a3, a4, a5)!
+            match was {
+              some(o) => rights.apart(o),
+              none => (),
+            }
             if mapping and r != state.blocked() then maps.refreshed(m)
             if tracing then say("${who} ${nr}(${a0}, ${a1}, ${a2}, ${a3}) = ${r}")!
             settled(regs, r, nr)
@@ -1553,12 +1596,15 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             let t1 = state.me()
             trace.ended(t1.tid, 0, int.bshl(int.band(a0, 255), 8))
             locks_left(m, t1.tid)
+            let lender = aside.first(aside.lends(), t1.tid)
             aside.gone(t1.tid)
             state.stir()
             if t1.clear != 0 and user.give_word(m, t1.clear, 0) then {
               let _ = futex_wake(maps.place_of(t1.clear, false), 1, all_bits())
             }
             files.loosened(t1.tid)
+            rights.thread_gone(t1.tid)
+            if lender != 0 and state.thread(lender).tid != 0 then state.put_thread({ ...state.thread(lender), state: state.running() })
             state.drop_thread(t1.tid)
             if t1.tid == state.pid() then state.put_proc({ ...state.us(), code: int.bshl(int.band(a0, 255), 8) })
             left = 0
@@ -1595,10 +1641,12 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   let me = state.tid()
                   for other in state.threads_of(state.pid()) {
                     if other != me then files.loosened(other)
+                    if other != me then rights.thread_gone(other)
                     if other != me then state.drop_thread(other)
                   }
                   if me != state.pid() then {
                     aside.new_thread(me, state.pid())
+                    rights.thread_gone(me)
                     aside.gone(me)
                     trace.renamed(me, state.pid())
                     state.put_thread({ ...state.me(), tid: state.pid() })
@@ -1626,6 +1674,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     m = bytes.thaw(pages.fresh(0))
                   }
                   let_parent_go()
+                  rights.thread_gone(state.pid())
                   tickers.ended(state.pid())
                   aio.ended(state.pid())
                   aside.new_program(state.pid())
@@ -1634,7 +1683,11 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   let wrong = begun(m, regs, ex, if procfs.is(ex.ino) then ex.path else shown, random.bytes(16), if turning then state.new_code() else 0, heat)
                   if wrong != "" then {
                     say("${ex.path}: ${wrong}")!
-                    state.raise_at(state.pid(), 9, { code: 128, pid: 0, uid: 0, value: 0 })
+                    // What it was is gone, so there is nobody to tell but by a signal it cannot refuse.
+                    let left = state.us()
+                    state.put_proc({ ...left, handlers: map.filter(left.handlers, (k, _) => k != 11) })
+                    state.put_thread({ ...state.me(), mask: int.band(state.me().mask, int.bnot(1024)) })
+                    state.raise_at(state.pid(), 11, { code: 128, pid: 0, uid: 0, value: 0 })
                   }
                   state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
                   if trace.asks(state.pid(), 16) then trace.meets(state.pid(), 4, trace.event(), me)
@@ -1645,7 +1698,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           }
           else {
             let r = match nr {
-              95 => wait_id(m, a0, a1, a2, a3),
+              95 => wait_id(m, a0, a1, a2, a3, a4),
               117 => ptrace(m, a0, a1, a2, a3),
               98 => futex(m, regs, a0, a1, a2, a3, a4, a5),
               99 => if a1 != 24 then -22 else {

@@ -38,6 +38,13 @@ fn locks_later() -> Int = 21
 fn ends_with() -> Int = 22
 // What of its memory a core of it is to hold (/proc/PID/coredump_filter).
 fn core_filter() -> Int = 23
+// The terminal of a process, by its number and one.
+fn terminal() -> Int = 24
+// The thread that made a process, and the one that waits for a thread it made to end or to run a program.
+fn made_by() -> Int = 25
+fn lends() -> Int = 26
+// A process that was traced when it ended: any wait finds it, whatever it was made with.
+fn watched() -> Int = 27
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -83,7 +90,7 @@ fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn
 
 fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
   new_thread(thread, to)
-  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages(), core_filter()])
+  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages(), core_filter(), terminal()])
   if not shares then passed(thread, to, [rseq()])
   // A thread's own slack is its child's usual one.
   let slack_now = row(slack(), to)
@@ -99,7 +106,7 @@ fn new_program(who: Int) -> Unit = {
 }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<24 {
+  for what in 1..<28 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

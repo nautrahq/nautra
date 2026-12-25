@@ -202,9 +202,20 @@ fn become_group(real: Int, effective: Int, saved: Int) -> Int = {
   }
 }
 
+// Whether the caller may see another process from within (PTRACE_MODE_READ): it is
+// its own user's and has not said, nor was made, to be kept from that.
+fn may_look_into(q: state.Proc) -> Bool = {
+  let p = state.us()
+  let same = q.uid == p.uid and q.euid == p.uid and q.suid == p.uid and q.gid == p.gid and q.egid == p.gid and q.sgid == p.gid
+  q.pid == p.pid or q.pid == 0 or state.able(p, 19) or (same and aside.first(aside.undumped(), q.pid) == 0)
+}
+
 // One that acts for another user now may hold what that user must not read, so
 // it leaves no core behind unless it says so (PR_SET_DUMPABLE).
-fn changed_hands() -> Unit = aside.put(aside.undumped(), state.pid(), [1])
+fn changed_hands() -> Unit = {
+  aside.put(aside.undumped(), state.pid(), [1])
+  aside.put(aside.told_of_end(), state.pid(), [])
+}
 
 fn one_id(id: Int, user_id: Bool) -> Int = {
   let v = user.signed(id)
@@ -220,6 +231,67 @@ fn both_ids(real: Int, effective: Int, user_id: Bool) -> Int = {
   let now = if e == -1 then (if user_id then p.euid else p.egid) else e
   let saved = if r != -1 or (e != -1 and e != had) then now else -1
   if user_id then become_user(r, e, saved) else become_group(r, e, saved)
+}
+
+// Who a thread acts for. The kernel keeps it for each: setresuid(2) is one thread's,
+// and a libc makes all of them call it. Here the process's record has it, and only
+// where its threads differ is each one's kept apart, and put in the record as it runs.
+type Own = {
+  uid: Int, euid: Int, suid: Int, gid: Int, egid: Int, sgid: Int, groups: List[Int], caps: Int,
+  files: List[Int], more: List[Int],
+}
+
+var OWN: Map[Int, Own] = map.new()
+
+fn own() -> Own = {
+  let p = state.us()
+  {
+    uid: p.uid, euid: p.euid, suid: p.suid, gid: p.gid, egid: p.egid, sgid: p.sgid, groups: p.groups, caps: p.caps,
+    files: aside.row(aside.to_files(), p.pid), more: aside.row(aside.rights(), p.pid),
+  }
+}
+
+// The calls that change it: capset, setregid to setgroups, and prctl where it is
+// about capabilities (keeping, bounding, how they follow the user, ambient ones).
+fn changes(nr: Int, first: Int) -> Bool = nr == 91 or (nr >= 143 and nr <= 152) or nr == 159 or (nr == 167 and list.contains([8, 24, 28, 47], first))
+
+// The caller has changed from what it was; the other threads of its process have not.
+fn apart(was: Own) -> Unit = {
+  let now = own()
+  let others = state.threads_of(state.pid()) |> list.filter((t) => t != state.tid())
+  if others == [] then thread_gone(state.tid())
+  else if now != was then {
+    for t in others {
+      if not map.contains(OWN, t) then OWN[t] = was
+    }
+    OWN[state.tid()] = now
+    // Once all have followed there is nothing to keep apart.
+    if list.all(others, (t) => map.get(OWN, t) == some(now)) then for t in others + [state.tid()] {
+      OWN = map.remove(OWN, t)
+    }
+  }
+}
+
+fn takes_up() -> Unit =
+  if map.len(OWN) > 0 then match map.get(OWN, state.tid()) {
+    none => (),
+    some(o) => {
+      let p = state.us()
+      state.put_proc({ ...p, uid: o.uid, euid: o.euid, suid: o.suid, gid: o.gid, egid: o.egid, sgid: o.sgid, groups: o.groups, caps: o.caps })
+      if aside.any_to_files() then aside.put(aside.to_files(), p.pid, o.files)
+      aside.put(aside.rights(), p.pid, o.more)
+    },
+  }
+
+fn passed_on(from: Int, to: Int) -> Unit = match map.get(OWN, from) {
+  some(o) => {
+    OWN[to] = o
+  },
+  none => (),
+}
+
+fn thread_gone(t: Int) -> Unit = if map.len(OWN) > 0 then {
+  OWN = map.remove(OWN, t)
 }
 
 // Who a process is to a file: its effective user and group, but where it asked
@@ -258,6 +330,7 @@ fn file_user(id: Int) -> Int = {
       else if v == 0 then state.put_proc({ ...p, caps: both(int.bor(effective(p), int.band(permitted(p), of_files())), permitted(p)) })
     }
     as_files(v, group)
+    changed_hands()
   }
   had
 }
@@ -266,7 +339,10 @@ fn file_group(id: Int) -> Int = {
   let p = state.us()
   let (owner, had) = to_files(p)
   let v = user.signed(id)
-  if v != -1 and v != had and (list.contains([p.gid, p.egid, p.sgid], v) or state.able(p, 6)) then as_files(owner, v)
+  if v != -1 and v != had and (list.contains([p.gid, p.egid, p.sgid], v) or state.able(p, 6)) then {
+    as_files(owner, v)
+    changed_hands()
+  }
   had
 }
 
@@ -327,4 +403,39 @@ test "a program run by root holds what was not given up, and another user's what
   assert_eq(ambient(2, 5, 0, 0), -1)
   assert_eq(started({ ...state.us(), uid: 5, euid: 5 }, 5, false), both(1024, 1024))
   assert_eq(ambient(1, 10, 0, 0), 1)
+}
+
+test "a thread that changes its user alone is told apart until the others follow" {
+  alone({ ...state.no_one(), pid: 1, caps: both(most(), most()) })
+  OWN = map.new()
+  state.put_thread({ ...state.no_thread(), tid: 2, pid: 1 })
+  state.become(2)
+  let was = own()
+  assert_eq(become_user(5, 5, 5), 0)
+  apart(was)
+  state.become(1)
+  takes_up()
+  assert_eq(state.us().uid, 0)
+  let had = own()
+  state.become(2)
+  takes_up()
+  assert_eq(state.us().uid, 5)
+  state.become(1)
+  takes_up()
+  assert_eq(become_user(5, 5, 5), 0)
+  apart(had)
+  assert_eq(map.len(OWN), 0)
+  // One left alone is what the process is.
+  let alike = own()
+  state.put_proc({ ...state.us(), caps: both(most(), most()) })
+  assert_eq(become_user(6, 6, 6), 0)
+  apart(alike)
+  assert_eq(map.len(OWN), 2)
+  state.drop_thread(2)
+  thread_gone(2)
+  let before = own()
+  state.put_proc({ ...state.us(), gid: 9 })
+  apart(before)
+  takes_up()
+  assert_eq(state.us().gid, 9)
 }

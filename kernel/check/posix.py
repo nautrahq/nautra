@@ -1860,6 +1860,15 @@ def held_back_and_looked_at():
     return said + [other.recv(3), other.getsockopt(socket.SOL_SOCKET, 42), other.recv(2, socket.MSG_PEEK)]
 
 
+def until_it_waits(thread):
+    """Until a thread has slept for a while, so that it is in the call it was made for."""
+    slept = 0
+    while slept < 5:
+        with open(f"/proc/self/task/{thread.native_id}/stat") as f:
+            slept = slept + 1 if f.read().rsplit(")", 1)[1].split()[0] == "S" else 0
+        time.sleep(0.05)
+
+
 @check
 def closed_while_it_is_waited_on():
     """A thread that waits on a file goes on waiting though another closes it."""
@@ -1867,11 +1876,210 @@ def closed_while_it_is_waited_on():
     got = []
     reader = threading.Thread(target=lambda: got.append(os.read(r, 9)))
     reader.start()
-    time.sleep(0.2)
+    until_it_waits(reader)
     os.close(r)
     said = [failure(os.fstat, r), os.write(w, b"late")]
     reader.join(5)
     return said + got + [failure(os.write, w, b"x")]
+
+
+def terminal(changes=None):
+    """A new terminal: its master, its slave, both never waited for."""
+    import pty, termios, tty
+    master, slave = pty.openpty()
+    os.set_blocking(master, False)
+    os.set_blocking(slave, False)
+    if changes:
+        modes = termios.tcgetattr(slave)
+        changes(modes)
+        termios.tcsetattr(slave, termios.TCSANOW, modes)
+    return master, slave
+
+
+def all_there_is(fd):
+    out = b""
+    for _ in range(20):
+        time.sleep(0.02)
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            continue
+        out += data
+    return out
+
+
+@check
+def a_terminal_edits_a_line():
+    """What is typed is edited, echoed and read as Linux's line discipline has it."""
+    import termios
+    said = []
+    for typed, bits in (
+        (b"one two\x17six\n", 0), (b"abc\x7f\x7fd\n", 0), (b"a\tb\t\x7f\x7fc\n", 0), (b"\x01\x02\x7fz\n", 0),
+        (b"gone\x15kept\n", 0), (b"a\x16\x03b\n", 0), (b"abc\x12d\n", 0), (b"end\x04", 0), (b"x\x04\x04", 0),
+        (b"abc\x7f\x7f\n", termios.ECHOPRT), (b"\xe3\x81\x82\x7fb\n", 0), (b"stop\x13go\x11on\n", 0),
+    ):
+        def changes(modes):
+            modes[3] |= bits
+        master, slave = terminal(changes)
+        os.write(master, typed)
+        time.sleep(0.05)
+        lines = []
+        for _ in range(3):
+            try:
+                lines.append(os.read(slave, 100))
+            except BlockingIOError:
+                break
+        said.append((typed, lines, all_there_is(master)))
+        os.close(slave)
+        os.close(master)
+    return said
+
+
+@check
+def what_a_terminal_shows():
+    """What is written is shown as the output modes have it, and what a flush or an interrupt drops."""
+    import fcntl, struct, termios
+    said = []
+    for bits, off in ((0, 0), (termios.OCRNL, 0), (termios.ONOCR, 0), (termios.ONLRET, 0), (termios.OLCUC, 0), (termios.TAB3, 0), (0, termios.OPOST)):
+        def changes(modes):
+            modes[1] = (modes[1] | bits) & ~off
+        master, slave = terminal(changes)
+        os.write(slave, b"\ra\tb\nc\r\n\bd\te")
+        said.append(all_there_is(master))
+        os.close(slave)
+        os.close(master)
+    for how in ("in at the slave", "out at the slave", "in at the master", "out at the master", "interrupt"):
+        master, slave = terminal()
+        os.write(master, b"typed\n")
+        time.sleep(0.1)
+        os.write(slave, b"shown")
+        time.sleep(0.1)
+        if how == "interrupt":
+            os.write(master, b"\x03")
+        else:
+            termios.tcflush(slave if "slave" in how else master, termios.TCIFLUSH if how.startswith("in") else termios.TCOFLUSH)
+        time.sleep(0.1)
+        said.append((how, failure(os.read, slave, 99), all_there_is(master)))
+        os.close(slave)
+        os.close(master)
+    return said
+
+
+@check
+def how_a_terminal_ends():
+    """What each end finds before the other was opened and after it was closed."""
+    import select
+    said = []
+    def asked(fd):
+        p = select.poll()
+        p.register(fd, 0x7df)
+        return [event for _, event in p.poll(0)]
+    master = os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    name = os.ptsname(master)
+    said += [asked(master), failure(os.read, master, 9), failure(os.write, master, b"early"), failure(os.open, name, os.O_RDWR | os.O_NOCTTY)]
+    os.unlockpt(master)
+    slave = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    os.write(slave, b"last")
+    os.close(slave)
+    time.sleep(0.05)
+    said += [asked(master), os.read(master, 9), asked(master), failure(os.read, master, 9), failure(os.write, master, b"late")]
+    slave = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    time.sleep(0.1)
+    said += [asked(master), all_there_is(master)]
+    os.close(master)
+    said += [asked(slave), failure(os.read, slave, 9), failure(os.write, slave, b"late"), os.path.exists(name)]
+    os.close(slave)
+    return said
+
+
+@check
+def how_long_a_terminal_waits():
+    """A read without lines waits for so many characters, for so long."""
+    import termios
+    said = []
+    for least, tenths, typed in ((0, 0, b""), (0, 2, b""), (0, 2, b"ab"), (3, 0, b"abc"), (3, 2, b"ab"), (1, 0, b"abc")):
+        def changes(modes):
+            modes[3] &= ~(termios.ICANON | termios.ECHO)
+            modes[6][termios.VMIN] = least
+            modes[6][termios.VTIME] = tenths
+        master, slave = terminal(changes)
+        os.set_blocking(slave, True)
+        os.write(master, typed)
+        start = time.monotonic()
+        got = os.read(slave, 9)
+        said.append((least, tenths, got, time.monotonic() - start > 0.15))
+        os.close(slave)
+        os.close(master)
+    return said
+
+
+@check
+def who_has_a_terminal():
+    """A session's leader takes the first terminal it opens, and gives it up again."""
+    import fcntl, struct, termios
+    def child(out):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        os.setsid()
+        master, slave = os.openpty()
+        name = os.ttyname(slave)
+        ask = lambda fd, request: failure(lambda: struct.unpack("i", fcntl.ioctl(fd, request, b"\0" * 4))[0] == os.getpid())
+        said = [failure(os.open, "/dev/tty", os.O_RDWR), ask(slave, termios.TIOCGPGRP), ask(master, 0x5429)]
+        fd = os.open(name, os.O_RDWR)
+        fields = open("/proc/self/stat").read().rsplit(")", 1)[1].split()
+        said += [int(fields[4]) >> 8, int(fields[5]) == os.getpid(), ask(slave, termios.TIOCGPGRP), ask(master, 0x5429)]
+        tty = os.open("/dev/tty", os.O_RDWR)
+        said += [os.ttyname(tty) == "/dev/tty" or os.ttyname(tty) == name, failure(os.tcsetpgrp, slave, 999999), failure(fcntl.ioctl, master, termios.TIOCNOTTY)]
+        said += [failure(fcntl.ioctl, slave, termios.TIOCNOTTY), failure(os.open, "/dev/tty", os.O_RDWR), ask(slave, termios.TIOCGPGRP)]
+        os.write(out, repr(said).encode())
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            child(w)
+        except BaseException as e:
+            os.write(w, repr(e).encode())
+        os._exit(0)
+    os.close(w)
+    said = os.read(r, 9999).decode()
+    os.waitpid(pid, 0)
+    return said
+
+
+@check
+def programs_that_cannot_be_loaded():
+    """Why a file that is an ELF file in part is not run, and how one ends that is loaded in part."""
+    import struct
+    d = tempfile.mkdtemp()
+    said = []
+    def tried(change, args=None):
+        head = bytearray(b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 183, 1, 0x4000b0, 64, 0, 0, 64, 56, 2, 0, 0, 0))
+        name = {"interpreter": b"/no/such\0", "machine": 183, "count": 2, "size": 56, "kind": 2, "off": 0, "more": 0}
+        name.update(change)
+        head[16:18], head[18:20] = struct.pack("<H", name["kind"]), struct.pack("<H", name["machine"])
+        head[54:56], head[56:58] = struct.pack("<H", name["size"]), struct.pack("<H", name["count"])
+        interpreter = name["interpreter"]
+        first = struct.pack("<IIQQQQQQ", 3 if interpreter is not None else 0, 4, 192, 0, 0, len(interpreter or b""), 0, 1)
+        load = struct.pack("<IIQQQQQQ", 1, 5, name["off"], 0x400000, 0x400000, 192, 192 + name["more"], 4096)
+        path = os.path.join(d, "program")
+        with open(path, "wb") as f:
+            f.write(bytes(head) + first + load + bytes(16) + (interpreter or b""))
+        os.chmod(path, 0o755)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.execv(path, args or [path])
+            except OSError as e:
+                os._exit(e.errno)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    for change in (
+        {}, {"interpreter": b"/no/such"}, {"interpreter": b"\0"}, {"interpreter": b"\0\0"}, {"interpreter": b"/etc/passwd\0"},
+        {"interpreter": b"/etc\0"}, {"machine": 1}, {"kind": 1}, {"count": 0}, {"count": 40}, {"size": 32},
+        {"interpreter": None, "off": 1}, {"interpreter": None},
+    ):
+        said.append((change, tried(change)))
+    said.append(tried({}, ["x" * 131071]))
+    said.append(tried({}, ["x" * 131072]))
+    return said
 
 
 @check

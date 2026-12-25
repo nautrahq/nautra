@@ -30,7 +30,7 @@ import random
 
 // path is what execve was given, and becomes AT_EXECFN and the thread's name; binary is the
 // program actually loaded, the interpreter of a #! script, and becomes /proc/self/exe as on Linux.
-type Exec = { ino: Int, loader: Int, args: List[Bytes], envs: List[Bytes], path: String, binary: String }
+type Exec = { ino: Int, loader: Int, args: List[Bytes], envs: List[Bytes], path: String, binary: String, linker: String }
 
 fn blocked() -> Int = state.blocked()
 
@@ -222,9 +222,10 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
   }
   else if not vfs.may(n, wanted(flags)) then -13
   else if hides and not control.may_hide(n) then -1
+  else if procfs.is(ino) and procfs.guarded(ino) and not rights.may_look_into(state.proc(procfs.pid_of(ino))) then -13
   else if procfs.is(ino) and int.band(flags, 3) != 0 and procfs.fixed(ino) then -30
   else if procfs.is(ino) then files.added({ ...blank, kind: state.text_kind(), text: procfs.text(ino)! }, closing)
-  else if n.kind == nodes.character() then open_device(n.rdev, blank, closing)
+  else if n.kind == nodes.character() then open_device(n.rdev, blank, flags, closing)
   else if n.kind == nodes.fifo() then open_fifo(ino, blank, flags, closing)
   else if n.kind != nodes.regular() then -6
   else if wanted(flags) != 4 and vfs.frozen(dir) then -30
@@ -249,12 +250,36 @@ fn opened(fd: Int) -> Int = {
   fd
 }
 
-fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
+// The slave of a terminal. Who leads a session without one gets it, unless it says
+// not to (O_NOCTTY) or cannot read it.
+fn open_slave(n: Int, v: state.Desc, name: String, flags: Int, closing: Bool) -> Int = {
+  let no = pty.shut(n)
+  if no != 0 then no
+  else {
+    let fd = files.added({ ...v, kind: state.slave_kind(), id: n, name: name }, closing)
+    if fd >= 0 and int.band(flags, 256) == 0 and int.band(flags, 3) != 1 then pty.first_opened(n)
+    fd
+  }
+}
+
+// TIOCGPTPEER: the slave, by its master alone.
+fn open_peer(n: Int, flags: Int) -> Int = {
+  let pts = vfs.at("/dev/pts")
+  let ino = if pts == 0 then 0 else nodes.child(pts, int.to_string(n))
+  open_slave(n, { ...state.no_desc(), ino: ino, flags: control.kept(flags) }, "/dev/pts/${n}", flags, int.band(flags, state.cloexec()) != 0)
+}
+
+fn open_device(rdev: Int, v: state.Desc, flags: Int, closing: Bool) -> Int = match rdev {
   259 => files.added({ ...v, kind: state.null_kind(), name: "/dev/null" }, closing),
   261 => files.added({ ...v, kind: state.zero_kind(), name: "/dev/zero" }, closing),
   263 => files.added({ ...v, kind: state.full_kind(), name: "/dev/full" }, closing),
   264 => files.added({ ...v, kind: state.random_kind(), name: "/dev/random" }, closing),
   265 => files.added({ ...v, kind: state.random_kind(), name: "/dev/urandom" }, closing),
+  // /dev/tty: whatever terminal the caller has.
+  1280 => {
+    let n = pty.terminal_of(state.pid())
+    if n < 0 then -6 else open_slave(n, v, "/dev/tty", 256 + int.band(flags, 3), closing)
+  },
   1282 => {
     let n = pty.made()
     let pts = vfs.at("/dev/pts")
@@ -264,7 +289,7 @@ fn open_device(rdev: Int, v: state.Desc, closing: Bool) -> Int = match rdev {
     }
     files.added({ ...v, kind: state.master_kind(), id: n, name: "/dev/ptmx" }, closing)
   },
-  _ => if rdev >= 136 * 256 and rdev < 137 * 256 then files.added({ ...v, kind: state.slave_kind(), id: rdev - 136 * 256, name: "/dev/pts/${rdev - 136 * 256}" }, closing)
+  _ => if rdev >= 136 * 256 and rdev < 137 * 256 then open_slave(rdev - 136 * 256, v, "/dev/pts/${rdev - 136 * 256}", flags, closing)
     else -6,
 }
 
@@ -330,11 +355,21 @@ effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.text_kind() and procfs.is(v.ino) and procfs.gone(v.ino) and not procfs.outlives(v.ino) then -3
   else {
   let n = files.read_some(d, m, buf, int.min(count, 2147479552), at)!
-  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else blocked())
+  if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else if v.kind == state.slave_kind() and pty.patience(v.id) > 0 then typed_in_time(m, v.id, buf, count) else blocked())
   else {
     if n > 0 then maps.touched(buf, buf + n)
     n
   }
+  }
+}
+
+// A read of a terminal that waits for only so long: then it has what there is.
+fn typed_in_time(mut m: Buf, n: Int, buf: Int, count: Int) -> Int = {
+  let r = pause(pty.patience(n))
+  if r != 0 then r
+  else {
+    let got = pty.read_slave(n, m, buf, count, false)
+    if got == -11 then 0 else got
   }
 }
 
@@ -736,7 +771,7 @@ fn device_control(mut m: Buf, fd: Int, request: Int, at: Int) -> Int = {
       0
     },
     _ => if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then space_asked(m, v.ino, procfs.space_kind(v.ino), request, at)
-      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.control(m, v.id, v.kind == state.master_kind(), request, at)
+      else if v.kind == state.master_kind() or v.kind == state.slave_kind() then (if request == 21569 and v.kind == state.master_kind() then open_peer(v.id, at) else pty.control(m, v.id, v.kind == state.master_kind(), files.reads(v), request, at))
       else if request == 21531 and v.kind == state.pipe_kind() then (if user.give_word(m, at, bytes.len(state.pipe(v.id).data)) then 0 else -14)
       else if v.kind == state.socket_kind() and list.contains([35088, 35091, 35092, 35093, 35099, 35105, 35123], request) then interface_asked(m, request, at)
       else if v.kind == state.socket_kind() and request == 35090 then interfaces(m, at)
@@ -1136,7 +1171,7 @@ effect fn bind(m: Span, fd: Int, at: Int, len: Int) -> Int = {
           err(e) => state.errno(e),
           ok(p) => if p.ino != 0 then -98
             else if socks.get(v.id).key != "" then -22
-            else match vfs.create(p.dir, p.name, nodes.blank(nodes.socket(), int.band(511, int.bnot(state.us().umask))), state.now()) {
+            else match vfs.create(p.dir, p.name, nodes.blank(nodes.socket(), int.band(files.node_of(state.desc_of(fd)).1.mode, int.bnot(state.us().umask))), state.now()) {
               err(e) => state.errno(e),
               ok(ino) => socks.bind(v.id, a, "u:${ino}"),
             },
@@ -1241,7 +1276,7 @@ fn option_set(m: Span, id: Int, level: Int, name: Int, at: Int, len: Int) -> Int
   let least = if (level == 6 and (name == 13 or name == 31)) or (level == 1 and name == 25) then 0 else if level == 1 or level == 6 or level == 41 then 4 else if level == 0 then 0 else 1
   let joins = name == 35 or name == 42
   if len < least then -22
-  else if ((level == 0 and joins) or (level == 41 and (name == 20 or name == 21))) and socks.get(id).kind == 1 and socks.get(id).family != 1 and len >= (if level == 0 then 8 else 20) then -71
+  else if ((level == 0 and name == 35) or (level == 41 and (name == 20 or name == 21))) and socks.get(id).kind == 1 and socks.get(id).family != 1 and len >= (if level == 0 then 8 else 20) then -71
   else if wrong != 0 then wrong
   else if not user.fits(m, at, int.min(len, 4)) then -14
   else if level == 0 and (joins or name == 36 or name == 45) then {
@@ -1689,6 +1724,12 @@ fn marked(m: Span, ino: Int, name: String, at: Int, n: Int, flags: Int) -> Int =
   }
 }
 
+// What a file lets a program do is gone when it is another's (security.capability).
+fn marks_dropped(ino: Int) -> Int = {
+  if map.contains(marks_of(ino), "security.capability") then MARKS[ino] = map.remove(marks_of(ino), "security.capability")
+  0
+}
+
 fn mark_read(mut m: Buf, ino: Int, name: String, at: Int, n: Int) -> Int = {
   let right = mark_right(ino, name, 4)
   if right != 0 then 0 - right
@@ -2087,7 +2128,13 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   51 => root_moved(m, a0),
   52 => {
     let v = state.file(a0)
-    if v.kind < 0 or v.kind == state.path_kind() then -9 else if not control.is_file(v) then 0 else moded(v.ino, a1)
+    if v.kind < 0 or v.kind == state.path_kind() then -9 else if control.is_file(v) then moded(v.ino, a1) else if not nameless(v) then 0 else {
+      let (_, n) = files.node_of(state.desc_of(a0))
+      if not owner(n) then -1 else {
+        files.given_away(v, n.uid, n.gid, int.band(a1, if state.able(state.us(), 4) or vfs.in_group(state.us(), n.gid) then 4095 else 3071))
+        0
+      }
+    }
   },
   53 => match target(m, a0, a1, 0, true) {
     err(e) => state.errno(e),
@@ -2103,7 +2150,14 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   },
   55 => {
     let v = state.file(a0)
-    if v.kind < 0 or v.kind == state.path_kind() then -9 else if not control.is_file(v) then 0 else given_to(v.ino, user.signed(a1), user.signed(a2))
+    let (uid, gid) = (user.signed(a1), user.signed(a2))
+    if v.kind < 0 or v.kind == state.path_kind() then -9 else if control.is_file(v) then given_to(v.ino, uid, gid) else if not nameless(v) then 0 else {
+      let (_, n) = files.node_of(state.desc_of(a0))
+      if not may_give(n, uid, gid) then -1 else {
+        files.given_away(v, if uid == -1 then n.uid else uid, if gid == -1 then n.gid else gid, n.mode)
+        0
+      }
+    }
   },
   437 => open_two(m, a0, a1, a2, a3)!,
   56 => open_at(m, a0, a1, a2, a3)!,
@@ -2123,6 +2177,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     let id = state.new_id()
     let closing = int.band(a1, state.cloexec()) != 0
     let v = { ...state.no_desc(), kind: state.pipe_kind(), id: id, flags: int.band(a1, 2048), name: "pipe:[${id}]" }
+    files.made_by_us(v)
     let r = files.added(v, closing)
     let w = if r < 0 then r else files.added({ ...v, flags: int.bor(int.bor(v.flags, int.band(a1, 65536)), 1) }, closing)
     if w < 0 then w
@@ -2287,6 +2342,9 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   144 => if user.signed(a0) == -1 then -22 else rights.one_id(a0, false),
   145 => rights.both_ids(a0, a1, true),
   146 => if user.signed(a0) == -1 then -22 else rights.one_id(a0, true),
+  // With nothing to change nothing is, not even who files see.
+  147 if user.signed(a0) == -1 and user.signed(a1) == -1 and user.signed(a2) == -1 => 0,
+  149 if user.signed(a0) == -1 and user.signed(a1) == -1 and user.signed(a2) == -1 => 0,
   147 => rights.become_user(user.signed(a0), user.signed(a1), user.signed(a2)),
   148 => if user.give_word(m, a0, state.us().uid) and user.give_word(m, a1, state.us().euid) and user.give_word(m, a2, state.us().suid) then 0 else -14,
   149 => rights.become_group(user.signed(a0), user.signed(a1), user.signed(a2)),
@@ -2318,12 +2376,13 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     if list.any(state.all_procs(), (k) => state.proc(k).pgid == p.pid) then -1
     else {
       state.put_proc({ ...p, sid: p.pid, pgid: p.pid })
+      aside.put(aside.terminal(), p.pid, [])
       p.pid
     }
   },
   158 => {
     let groups = state.us().groups
-    if a0 < 0 then -22 else if a0 == 0 then list.len(groups) else if a0 < list.len(groups) then -22 else if user.give(m, a1, user.words(groups)) then list.len(groups) else -14
+    if user.signed(a0) < 0 then -22 else if a0 == 0 then list.len(groups) else if a0 < list.len(groups) then -22 else if user.give(m, a1, user.words(groups)) then list.len(groups) else -14
   },
   159 => if not state.able(state.us(), 6) then -1 else if a0 < 0 or a0 > 65536 then -22 else if not user.fits(m, a1, a0 * 4) and a0 > 0 then -14 else {
     state.put_proc({ ...state.us(), groups: words_at(m, a1, a0) })
@@ -2631,13 +2690,21 @@ fn moded(ino: Int, mode: Int) -> Int =
   // Only one of a file's group may have it run as that group.
   else changed(ino, (n) => { ...n, mode: int.band(mode, if state.able(state.us(), 4) or vfs.in_group(state.us(), n.gid) then 4095 else 3071) })
 
+// A pipe or a socket that no directory has.
+fn nameless(v: state.Desc) -> Bool = (v.kind == state.pipe_kind() or v.kind == state.socket_kind()) and v.ino == 0
+
+fn may_give(n: nodes.Node, uid: Int, gid: Int) -> Bool = {
+  let p = rights.filer()
+  state.able(p, 0) or (n.uid == p.euid and (uid == -1 or uid == n.uid) and (gid == -1 or vfs.in_group(p, gid)))
+}
+
 fn given_to(ino: Int, uid: Int, gid: Int) -> Int = {
   let n = vfs.node(ino)
   let p = rights.filer()
   if procfs.is(ino) then -1
   else if frozen(ino) then -30
-  else if not state.able(p, 0) and not (n.uid == p.euid and (uid == -1 or uid == n.uid) and (gid == -1 or vfs.in_group(p, gid))) then -1
-  else changed(ino, (x) => { ...x, uid: if uid == -1 then x.uid else uid, gid: if gid == -1 then x.gid else gid, mode: if x.kind == nodes.directory() then x.mode else int.band(x.mode, int.bnot(if int.band(x.mode, 8) != 0 or not (state.able(p, 4) or vfs.in_group(p, x.gid)) then 3072 else 2048)) })
+  else if not may_give(n, uid, gid) then -1
+  else marks_dropped(ino) + changed(ino, (x) => { ...x, uid: if uid == -1 then x.uid else uid, gid: if gid == -1 then x.gid else gid, mode: if x.kind == nodes.directory() then x.mode else int.band(x.mode, int.bnot(if int.band(x.mode, 8) != 0 or not (state.able(p, 4) or vfs.in_group(p, x.gid)) then 3072 else 2048)) })
 }
 
 fn allowed(m: Span, fd: Int, at: Int, want: Int, flags: Int) -> Int = match target(m, fd, at, flags, int.band(flags, 256) == 0) {
@@ -2745,23 +2812,24 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
   }
 }
 
-fn strings(m: Span, at: Int) -> Option[List[Bytes]] =
-  if at == 0 then some([])
+fn strings(m: Span, at: Int) -> Result[List[Bytes], Int] =
+  if at == 0 then ok([])
   else {
     var out: List[Bytes] = []
     var k = 0
-    var bad = false
+    var bad = 0
     var going = true
     while going {
       if not user.fits(m, at + k * 8, 8) or k > 65536 then {
-        bad = true
+        bad = 14
         going = false
       } else {
         let a = user.long(m, at + k * 8)
         if a == 0 then going = false
         else match user.text_at(m, a, 131072) {
           none => {
-            bad = true
+            // One string may have 128 KB, with the zero it ends with.
+            bad = if user.fits(m, a, 131072) then 7 else 14
             going = false
           },
           some(b) => {
@@ -2771,7 +2839,7 @@ fn strings(m: Span, at: Int) -> Option[List[Bytes]] =
         }
       }
     }
-    if bad then none else some(out)
+    if bad != 0 then err(bad) else ok(out)
   }
 
 fn script_line(head: Bytes) -> List[String] =
@@ -2789,10 +2857,9 @@ fn planned(ino: Int, path: String, args: List[Bytes], envs: List[Bytes], depth: 
   let n = vfs.node(ino)
   let head = nodes.read(ino, 0, 256)
   let script = script_line(head)
-  let (writing, _) = locks.opens(ino)
   if n.kind != nodes.regular() then err(13)
   else if not vfs.may(n, 1) then err(13)
-  else if writing > 0 then err(26)
+  else if locks.written(ino) then err(26)
   else if script != [] then {
     let program = list.get(script, 0) ?? ""
     if depth >= 5 then err(40)
@@ -2804,14 +2871,21 @@ fn planned(ino: Int, path: String, args: List[Bytes], envs: List[Bytes], depth: 
       },
     }
   }
-  else if elf.check_elf(head) != 0 then err(8)
-  else {
-    let program = elf.interpreter_of(ino)
-    if program == "" then ok({ ino: ino, loader: 0, args: args, envs: envs, path: path, binary: path })
-    else match vfs.resolve(nodes.root(), program, true) {
+  else if elf.check_whole(ino, head) != 0 then err(8)
+  else match elf.interpreter(ino) {
+    err(e) => err(e),
+    ok(none) => ok({ ino: ino, loader: 0, args: args, envs: envs, path: path, binary: path, linker: "" }),
+    ok(some(program)) => match if program == "" then ok(state.us().cwd) else vfs.resolve(state.us().cwd, program, true) {
       err(e) => err(e),
-      ok(loader) => ok({ ino: ino, loader: loader, args: args, envs: envs, path: path, binary: path }),
-    }
+      ok(loader) => {
+        let its = vfs.node(loader)
+        let said = nodes.read(loader, 0, 256)
+        if its.kind != nodes.regular() or not vfs.may(its, 1) then err(13)
+        else if bytes.len(said) < abi.EHDR_SIZE then err(5)
+        else if elf.check_whole(loader, said) != 0 then err(80)
+        else ok({ ino: ino, loader: loader, args: args, envs: envs, path: path, binary: path, linker: vfs.located(state.us().cwd, program, 0) })
+      },
+    },
   }
 }
 
@@ -2821,13 +2895,14 @@ fn prepared(m: Span, fd: Int, path_at: Int, args_at: Int, envs_at: Int, flags: I
     err(e) => err(e),
     ok(ino) if vfs.node(ino).kind == nodes.symlink() => err(40),
     ok(ino) => match (strings(m, args_at), strings(m, envs_at)) {
-      (some(args), some(envs)) => {
+      (ok(args), ok(envs)) => {
         let path = user.cstring(m, path_at) ?? ""
-        let shown = if path == "" then "/proc/self/fd/${fd}" else path
+        let shown = if path == "" then "/dev/fd/${fd}" else path
         if elf.stack_size(args, envs) > 2097152 then err(7)
         else planned(ino, shown, if args == [] then [bytes.new()] else args, envs, 0)
       },
-      _ => err(14),
+      (err(e), _) => err(e),
+      (_, err(e)) => err(e),
     },
   }
 }

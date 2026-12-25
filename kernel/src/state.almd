@@ -155,6 +155,7 @@ fn start() -> Unit = {
   PROCS = map.new()
   THREADS = map.new()
   GRIPS = map.new()
+  THREADED = false
   OPENED = map.new()
   SPACES = map.new()
   CODES = map.new()
@@ -314,7 +315,10 @@ fn me() -> Thread = thread(TID)
 
 fn holding(t: Thread, regs: Bytes) -> Thread = { ...t, regs: regs }
 
+var THREADED: Bool = false
+
 fn put_thread(t: Thread) -> Unit = {
+  if t.tid != t.pid then THREADED = true
   THREADS[t.tid] = t
 }
 
@@ -428,7 +432,8 @@ fn ungrip(t: Int) -> Unit = {
 
 fn any_grips() -> Bool = map.len(GRIPS) > 0
 
-fn many_threads() -> Bool = map.len(THREADS) > map.len(PROCS)
+// Whether any process has had more than its first thread.
+fn many_threads() -> Bool = THREADED
 
 fn desc_of(fd: Int) -> Int = slot_of(PID, fd) / 2
 

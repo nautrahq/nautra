@@ -5,6 +5,7 @@ import self.elsewhere
 import self.names
 import self.nodes
 import self.procnet
+import self.pty
 import self.rights
 import self.state
 import self.sysv
@@ -34,6 +35,9 @@ fn beside(ino: Int, e: Int) -> Int = ino - entry_of(ino) + e
 
 // Whether the process ino is of is no more.
 fn gone(ino: Int) -> Bool = pid_of(ino) != 0 and whose(pid_of(ino)).pid == 0
+
+// What shows a process from within (maps, environ, smaps, auxv and mem), which not everyone may.
+fn guarded(ino: Int) -> Bool = pid_of(ino) != 0 and list.contains([4, 6, 20, 21, 27], entry_of(ino))
 
 fn is_memory(ino: Int) -> Bool = is(ino) and pid_of(ino) != 0 and entry_of(ino) == 27
 
@@ -447,8 +451,9 @@ fn stat_line(t: Int) -> String = {
   let p = whose(t)
   let s = state.space(p.space)
   let kin = aside.row(aside.children_spent(), p.pid)
+  let tty = pty.terminal_of(p.pid)
   let ticks = [p.spent, p.served, list.first(kin) ?? 0, list.get(kin, 1) ?? 0] |> list.map((ns) => int.to_string(ns / 10000000)) |> list.join(" ")
-  let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 ${if letter(t) == "Z" then 4194308 else 4194304} 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
+  let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} ${if tty < 0 then "0 -1" else "${136 * 256 + tty} ${pty.get(tty).group}"} ${if letter(t) == "Z" then 4194308 else 4194304} 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
   front + " ${mapped(p) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
