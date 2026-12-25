@@ -287,9 +287,8 @@ let WRITES = 65536
 // Function 2 of a module of translated regions, (m, a, n) -> where the n
 // bytes at the guest's address a are among the frames, or -1 if a is not the guest's,
 // they leave its page, the page has no frame (the interpreter gives it one) or
-// its rights do not allow it. n has WRITES added for a store. The table is
-// pages.almd's: a top table at 65536, one word for each 4 GiB, each naming a
-// lower table, one word for each 64 KiB page. A page found takes its entry
+// its rights do not allow it. n has WRITES added for a store. The tables are
+// pages.almd's. A page found takes its entry
 // among those within() remembers, so the code each access carries is only the
 // call; one whose pieces differ in rights is looked up each time.
 fn lookup() -> Bytes = {
@@ -345,34 +344,9 @@ fn lookup() -> Bytes = {
   o(out, 125)
   o(out, 86)
   fails(out)
-  g(out, 0)
-  g(out, 1)
-  k(out, 32)
-  o(out, 136)
-  k(out, 3)
-  o(out, 134)
-  o(out, 167)
-  o(out, 106)
-  wasm.access(out, 41, 3, 65536)
-  wasm.tee(out, 3)
-  o(out, 80)
-  fails(out)
-  g(out, 0)
-  g(out, 3)
-  g(out, 1)
-  k(out, 16)
-  o(out, 136)
-  k(out, 65535)
-  o(out, 131)
-  k(out, 3)
-  o(out, 134)
-  o(out, 124)
-  o(out, 167)
-  o(out, 106)
-  wasm.access(out, 41, 3, 0)
-  wasm.tee(out, 3)
-  o(out, 80)
-  fails(out)
+  below(out, -1, 38, 1023, pages.top())
+  below(out, 3, 27, pages.wide() - 1, 0)
+  below(out, 3, 16, pages.wide() - 1, 0)
   // The usual page: its word is its frame, and all of it may be read and written.
   g(out, 3)
   k(out, 0)
@@ -434,6 +408,31 @@ fn lookup() -> Bytes = {
   o(out, 11)
   g(out, 3)
   bytes.freeze(out)
+}
+
+// In lookup(): the word of a table a's bits from shift up name goes to local 3,
+// and 0 there is the answer -1. The table starts at local from (-1: at the start
+// of m) and at.
+fn below(mut out: Buf, from: Int, shift: Int, mask: Int, at: Int) -> Unit = {
+  g(out, 0)
+  if from >= 0 then {
+    g(out, from)
+    o(out, 167)
+    o(out, 106)
+  }
+  g(out, 1)
+  k(out, shift)
+  o(out, 136)
+  k(out, mask)
+  o(out, 131)
+  k(out, 3)
+  o(out, 134)
+  o(out, 167)
+  o(out, 106)
+  wasm.access(out, 41, 3, at)
+  wasm.tee(out, 3)
+  o(out, 80)
+  fails(out)
 }
 
 // In lookup(): 1 when the page's word, in local l, says others may hold its frame.

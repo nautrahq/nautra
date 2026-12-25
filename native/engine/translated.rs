@@ -558,19 +558,18 @@ fn longs(data: &[u8], base: usize, len: usize) -> Vec<i64> {
 }
 
 /// Where guest address `at` is among the frames: the kernel's block for the
-/// space holds a table of 64 KiB pages (kernel/src/pages.almd), a top table at
-/// 65536 with one entry for every 4 GiB, each naming a table with one entry
-/// for every page, each naming the page's frame. None for a page with no frame.
+/// space holds its tables (kernel/src/pages.almd), a top one at 16384 with an
+/// entry for every 256 GiB, each naming one with an entry for every 128 MiB,
+/// each naming one with an entry for every page of 64 KiB, which names the
+/// page's frame. None for a page with no frame.
 fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     if !(4096..1 << 48).contains(&at) {
         return None;
     }
     let entry = |at: usize| guest.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    let lower = entry(65536 + (at >> 32) as usize * 8)?;
-    if lower <= 0 {
-        return None;
-    }
-    let frame = entry(usize::try_from(lower).ok()? + ((at >> 16) & 65535) as usize * 8)?;
+    let below = |table: i64, index: u64| if table <= 0 { None } else { entry(usize::try_from(table).ok()? + index as usize * 8) };
+    let lower = below(below(TOP_TABLE, at >> 38)?, (at >> 27) & 2047)?;
+    let frame = below(lower, (at >> 16) & 2047)?;
     let offset = (at & 65535) as usize;
     if frame > 0 {
         return Some(usize::try_from(frame).ok()? + offset);
@@ -586,7 +585,8 @@ fn guest_at(guest: &[u8], at: u64) -> Option<usize> {
     Some(usize::try_from(number).ok()? * 65536 + FRAMES_PAST + offset)
 }
 
-/// pages.NO_FRAME and frames.PAST of the kernel.
+/// pages.top(), pages.NO_FRAME and frames.PAST of the kernel.
+const TOP_TABLE: i64 = 16384;
 const NO_FRAME: i64 = (1 << 30) - 1;
 const FRAMES_PAST: usize = 4;
 

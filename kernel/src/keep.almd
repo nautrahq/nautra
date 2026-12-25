@@ -20,7 +20,7 @@ var DATA: Bytes = bytes.new()
 
 var AT: Int = 0
 
-fn mark() -> String = "nautra-kept-8"
+fn mark() -> String = "nautra-kept-9"
 
 fn put(v: Int) -> Unit = {
   let out = OUT
@@ -148,7 +148,6 @@ fn take_memory() -> Bytes = {
   while slot >= 0 {
     let f = frames.taken()
     bytes.put_int(m, slot, pages.word_of(f, pages.codes_of(bytes.try_get_int(m, slot, I64Le) ?? 0)), I64Le)
-    if f != 0 then pages.noted(m, slot)
     var piece = take()
     while piece >= 0 {
       if f != 0 then frames.write(f + piece, DATA, AT, 4096)
