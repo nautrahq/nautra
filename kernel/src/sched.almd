@@ -68,6 +68,15 @@ fn store(s: Int, m: Bytes) -> Unit = {
   MEMORY[s] = m
 }
 
+// What the spaces that do not run wrote to the file ino names, and have not
+// told: only while one of them alone has it mapped.
+fn told_by_others(ino: Int) -> Unit = {
+  let object = maps.file_object(ino)
+  if ino != 0 and state.users(object) == 1 then for s in map.keys(MEMORY) {
+    maps.told_elsewhere(map.get(MEMORY, s) ?? bytes.new(), s, object)
+  }
+}
+
 fn unstore(s: Int) -> Unit = {
   MEMORY = map.remove(MEMORY, s)
 }
@@ -1539,6 +1548,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           else if not kernel.handled_by_scheduler(nr) then {
             let mapping = nodes.any_mapped()
             if mapping and list.contains([46, 64, 66, 68, 70, 71, 285], nr) then maps.flushed_all(m)
+            if mapping and list.contains([63, 65, 67, 69, 71, 222, 285, 286], nr) then told_by_others(state.file(if nr == 222 then a4 else if nr == 71 then a1 else a0).ino)
             let r = kernel.answer(m, regs, nr, a0, a1, a2, a3, a4, a5)!
             if mapping and r != state.blocked() then maps.refreshed(m)
             if tracing then say("${who} ${nr}(${a0}, ${a1}, ${a2}, ${a3}) = ${r}")!

@@ -168,6 +168,16 @@ fn left(mut m: Buf, s: Int) -> Unit = {
   }
 }
 
+// What a space that is not the one running wrote to an object that is about to
+// be used by another.
+fn told_elsewhere(m: Span, s: Int, object: Int) -> Unit =
+  for r in state.space(s).regions {
+    if r.object == object and r.writes then {
+      stored(m, r)
+      state.latest(object, s)
+    }
+  }
+
 fn entered(mut m: Buf, s: Int) -> Unit =
   for r in state.space(s).regions {
     if state.newer(r.object, s) then {

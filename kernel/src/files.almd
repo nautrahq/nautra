@@ -569,6 +569,8 @@ fn node_of(d: Int) -> (Int, nodes.Node) = {
   else if list.contains([state.stdin_kind(), state.stdout_kind(), state.stderr_kind()], v.kind) then (100 + v.kind, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })
   else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
   else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
+  // A device that was opened by a name is the file of that name.
+  else if v.ino != 0 and nodes.has(v.ino) then (v.ino, vfs.node(v.ino))
   else (100 + v.kind, { ...nodes.blank(nodes.character(), 432), nlink: 1, rdev: device(v) })
 }
 
