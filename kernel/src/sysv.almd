@@ -82,8 +82,8 @@ fn found(key: Int, flags: Int, all: List[(Int, Owner)], fits: (Int) -> Bool, mak
   match had {
     none => if key != 0 and int.band(flags, 512) == 0 then -2 else make(),
     some((id, o)) => if int.band(flags, 1536) == 1536 then -17
-      else if not may(o, int.band(int.bor(int.bshr(flags, 6), int.bor(int.bshr(flags, 3), flags)), 6)) then -13
       else if not fits(id) then -22
+      else if not may(o, int.band(int.bor(int.bshr(flags, 6), int.bor(int.bshr(flags, 3), flags)), 6)) then -13
       else id,
   }
 }

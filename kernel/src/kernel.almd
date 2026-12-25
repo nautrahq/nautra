@@ -29,7 +29,9 @@ fn blocked() -> Int = state.blocked()
 
 fn handled_by_scheduler(nr: Int) -> Bool = list.contains([93, 94, 95, 98, 117, 99, 100, 449, 454, 455, 456, 270, 271, 129, 130, 131, 133, 137, 138, 139, 220, 221, 240, 260, 281], nr)
 
-fn capable() -> Bool = int.band(state.us().caps, 1) != 0
+// Whether the caller is trusted as root is. A call that Linux asks one right
+// for asks state.able for that one.
+fn capable() -> Bool = state.able(state.us(), 0)
 
 fn pause(ns: Int) -> Int = state.pause(ns)
 
@@ -2252,7 +2254,7 @@ effect fn answer_rarer(mut m: Buf, nr: Int, a0: Int, a1: Int, a2: Int, a3: Int, 
       let q = state.proc(if who < 0 then state.thread(0 - who).pid else who)
       let what = if a2 == 0 then { code: if who < 0 then -6 else 0, pid: p.pid, uid: p.uid, value: 0 } else { code: code, pid: user.word(m, a2 + 16), uid: user.word(m, a2 + 20), value: user.long(m, a2 + 24) }
       if a2 != 0 and (code >= 0 or code == -6) and q.pid != p.pid then -1
-      else if not capable() and p.euid != q.uid and p.euid != q.suid and p.uid != q.uid and p.uid != q.suid then -1
+      else if not state.able(p, 5) and p.euid != q.uid and p.euid != q.suid and p.uid != q.uid and p.uid != q.suid then -1
       else {
         if a1 != 0 then {
           if who < 0 then state.raise_on(0 - who, a1, what) else state.raise_at(who, a1, what)

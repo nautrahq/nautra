@@ -58,7 +58,8 @@ fn unmakeable(family: Int, kind: Int, proto: Int) -> Int =
   else if kind < 1 or kind > 10 or proto < 0 then -22
   else if family == 1 then (if proto > 1 then -93 else if list.contains([1, 2, 3, 5], kind) then 0 else -94)
   else if family == 16 then (if kind == 2 or kind == 3 then 0 else -94)
-  else if kind == 1 then (if proto == 0 or proto == 6 then 0 else -93)
+  // SCTP is there as a stream between processes here, and goes no further.
+  else if kind == 1 then (if list.contains([0, 6, 132], proto) then 0 else -93)
   else if kind == 2 then (if list.contains([0, 1, 17, 58], proto) then 0 else -93)
   else if kind == 3 and proto == 0 then -93
   else -94
@@ -202,7 +203,7 @@ fn hears(id: Int) -> Unit = {
 
 fn said(family: Int, ip: Int, port: Int) -> Bytes = if family == 10 then inet6(ip, port) else inet(ip, port)
 
-fn letter(s: Sock) -> String = if s.kind == 2 then "d" else "t"
+fn letter(s: Sock) -> String = if s.kind == 2 then "d" else if s.proto == 132 then "s" else "t"
 
 fn free_port(s: Sock) -> Int = {
   var tries = 0
@@ -256,11 +257,11 @@ fn listen(id: Int, backlog: Int) -> Int = {
     }
     let now = get(id)
     if now.key == "" then -22
-    else if now.family != 1 and list.any(holders("t", port_of(now.name)), (other) => other != id and get(other).stage == listening() and overlapping(now, get(other)) and not both_set(now, get(other), 15)) then -98
+    else if now.family != 1 and list.any(holders(letter(s), port_of(now.name)), (other) => other != id and get(other).stage == listening() and overlapping(now, get(other)) and not both_set(now, get(other), 15)) then -98
     else {
       let door = if now.door != 0 or s.family == 1 then now.door else {
         let ip = ip_of(now.name)
-        let opened = if ip == 0 then net.listen(port_of(now.name)) else 0
+        let opened = if ip == 0 and s.proto != 132 then net.listen(port_of(now.name)) else 0
         if opened > 0 then opened else 0
       }
       SOCKS[id] = { ...now, stage: listening(), limit: int.max(int.min(backlog, 4096), 1), door: door }
@@ -307,6 +308,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
   let family = bytes.try_get_int(address, 0, U16Le) ?? 0
   var wrong = 0
   if s.family == 16 then 0
+  else if bytes.len(address) < (if family == 0 or s.family == 1 then 2 else if s.family == 10 and family == 10 then 24 else 16) then -22
   else if s.kind == 2 then {
     if family == 0 then SOCKS[id] = { ...s, peer: bytes.new(), other: 0, stage: if s.key == "" then fresh() else bound() }
     else if s.family == 1 then {
@@ -332,7 +334,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
     let ip = ip_of(address)
     let inside = s.family == 1 or here(ip)
     if inside then {
-      let there = if s.family != 1 then at_port("t", address)
+      let there = if s.family != 1 then at_port(letter(s), address)
         else map.get(KEYS, if path_key != "" then path_key else "a:" + bytes.to_string_lossy(bytes.slice(address, 2, bytes.len(address)))) ?? 0
       let server = get(there)
       if there != 0 and s.family == 1 and server.kind != s.kind then -91
@@ -350,7 +352,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         0
       }
     }
-    else if ip < 0 then {
+    else if ip < 0 or s.proto == 132 then {
       net.refused(net.refused_connection(), shown(address), port_of(address))
       -101
     }
@@ -803,7 +805,7 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
     20 => as_time(kept ?? 0),
     21 => as_time(kept ?? 0),
     30 => [if s.stage == listening() then 1 else 0],
-    38 => [if s.family == 1 then 0 else if s.kind == 1 then 6 else 17],
+    38 => [if s.family == 1 then 0 else if s.proto == 132 then 132 else if s.kind == 1 then 6 else 17],
     39 => [s.family],
     _ => [kept ?? 0],
   }
