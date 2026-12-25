@@ -695,11 +695,34 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-// The layout of kernel/src/wasm.almd's assemble: four types, the four
-// imports, the lookup of an address in the table of pages as function 2
-// (type 3, the first body), then the regions, exported by number.
-const TYPES: [u8; 46] = [4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126];
-const FIRST_REGION: usize = 3;
+// The layout of kernel/src/wasm.almd's assemble: its types, the imports, of which
+// two are functions, then the functions all units may call (the lookup of an
+// address in the table of pages, and sums WebAssembly has no instruction for),
+// then the units, exported by number.
+const IMPORTED: usize = 2;
+
+/// What a module has besides its units: the same for all the kernel makes.
+struct Frame {
+    types: Vec<u8>,
+    /// The type of each function all units may call, and its body.
+    helpers: Vec<(u8, Vec<u8>)>,
+}
+
+impl Frame {
+    fn of(wasm: &[u8]) -> Option<Frame> {
+        let all = sections(wasm)?;
+        let of = |id| all.iter().find(|(own, _)| *own == id).map(|(_, body)| *body);
+        let (funcs, exports) = (of(3)?, of(7)?);
+        let (mut at, mut from) = (0, 0);
+        let own = leb(funcs, &mut at)?.checked_sub(leb(exports, &mut from)?)?;
+        let kinds = funcs.get(at..at + own)?;
+        Some(Frame { types: of(1)?.to_vec(), helpers: kinds.iter().copied().zip(bodies(wasm)?).collect() })
+    }
+
+    fn first_unit(&self) -> usize {
+        IMPORTED + self.helpers.len()
+    }
+}
 
 fn imports(keeps: Keeps) -> Vec<u8> {
     let all = [("memory", &[2u8, 0, 0][..]), ("code", &[1, 112, 0, 0][..]), ("find", &[0, 1][..]), ("crypto", &[0, 2][..]), ("frames", &[2, 4, 0][..])];
@@ -717,7 +740,8 @@ fn imports(keeps: Keeps) -> Vec<u8> {
 /// The same module, with what its units say of their branches (hints.rs).
 pub(super) fn hinted(wasm: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let said = || {
-        let units: Vec<_> = bodies(wasm)?.iter().enumerate().skip(1).filter_map(|(k, body)| Some((k + FIRST_REGION - 1, super::hints::of(body)?))).filter(|(_, said)| !said.is_empty()).collect();
+        let helpers = Frame::of(wasm)?.helpers.len();
+        let units: Vec<_> = bodies(wasm)?.iter().enumerate().skip(helpers).filter_map(|(k, body)| Some((k + IMPORTED, super::hints::of(body)?))).filter(|(_, said)| !said.is_empty()).collect();
         let name = "metadata.code.branch_hint";
         let mut hints = Vec::new();
         put_leb(&mut hints, name.len());
@@ -743,13 +767,13 @@ pub(super) fn hinted(wasm: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     said().map_or(wasm.into(), Into::into)
 }
 
-fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
+fn combine(frame: &Frame, parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
     let mut out = vec![0, 97, 115, 109, 1, 0, 0, 0];
-    section(&mut out, 1, &TYPES);
+    section(&mut out, 1, &frame.types);
     section(&mut out, 2, &imports(keeps));
     let mut funcs = Vec::new();
-    put_leb(&mut funcs, parts.len() + 1);
-    funcs.push(3);
+    put_leb(&mut funcs, parts.len() + frame.helpers.len());
+    funcs.extend(frame.helpers.iter().map(|(kind, _)| kind));
     funcs.extend(std::iter::repeat_n(0u8, parts.len()));
     section(&mut out, 3, &funcs);
     let mut exports = Vec::new();
@@ -759,14 +783,12 @@ fn combine(helper: &[u8], parts: &[Vec<u8>], keeps: Keeps) -> Vec<u8> {
         put_leb(&mut exports, name.len());
         exports.extend_from_slice(name.as_bytes());
         exports.push(0);
-        put_leb(&mut exports, k + FIRST_REGION);
+        put_leb(&mut exports, k + frame.first_unit());
     }
     section(&mut out, 7, &exports);
     let mut code = Vec::new();
-    put_leb(&mut code, parts.len() + 1);
-    put_leb(&mut code, helper.len());
-    code.extend_from_slice(helper);
-    for part in parts {
+    put_leb(&mut code, parts.len() + frame.helpers.len());
+    for part in frame.helpers.iter().map(|(_, body)| body).chain(parts) {
         put_leb(&mut code, part.len());
         code.extend_from_slice(part);
     }
@@ -791,22 +813,23 @@ fn read_bundle(dir: &Path, shard: i64, kind: &str) -> Option<(String, usize, usi
 fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<Known>, considered: usize, base: usize, kind: &'static str) {
     let mut parts = Vec::new();
     let mut listed = Vec::new();
-    let mut helper = None;
+    let mut frame = None;
     for region in known {
         let Ok(wasm) = std::fs::read(wasm_file(&dir, &compiled::written(&region.wasm))) else { continue };
         let Some(found) = bodies(&wasm) else { continue };
-        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k + 1)) else { continue };
-        if helper.is_none() {
-            helper = found.first().cloned();
+        let Some(own) = Frame::of(&wasm) else { continue };
+        let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k + own.helpers.len())) else { continue };
+        if frame.is_none() {
+            frame = Some(own);
         }
         listed.push(Known { k: parts.len() as i64, ..region });
         parts.push(body.clone());
     }
-    let Some(helper) = helper else { return };
+    let Some(frame) = frame else { return };
     if parts.is_empty() {
         return;
     }
-    let combined = combine(&helper, &parts, Keeps::of_dir(&dir));
+    let combined = combine(&frame, &parts, Keeps::of_dir(&dir));
     let digest = compiled::mark(&combined);
     if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
         return;
