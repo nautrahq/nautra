@@ -390,9 +390,9 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
   let s = state.space(at)
   let v = if anonymous then state.no_desc() else state.file(fd)
   let of_file = v.kind == state.file_kind()
-  let writable = int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR
+  let writable = int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR and not nodes.barred(v.ino, 24)
   if not abi.aligned(off) then abi.EINVAL
-  else if not anonymous and v.kind < 0 then abi.EBADF
+  else if not anonymous and (v.kind < 0 or v.kind == state.path_kind()) then abi.EBADF
   else if len == 0 then abi.EINVAL
   else if size <= 0 or size > abi.TASK_SIZE then abi.ENOMEM
   else if fixed and not abi.aligned(want) then abi.EINVAL
@@ -404,6 +404,8 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
   // There are no huge pages to give.
   else if anonymous and abi.has(flags, abi.MAP_HUGETLB) then abi.ENOMEM
   else if of_file and int.band(v.flags, abi.O_ACCMODE) == abi.O_WRONLY then abi.EACCES
+  // A file sealed against writing (F_SEAL_WRITE, F_SEAL_FUTURE_WRITE).
+  else if of_file and shared and abi.has(rights, abi.PROT_WRITE) and nodes.barred(v.ino, 24) then abi.EPERM
   else if of_file and shared and abi.has(rights, abi.PROT_WRITE) and not writable then abi.EACCES
   else if not anonymous and not of_file and v.kind != state.zero_kind() then abi.ENODEV
   // What processes share is kept in the kernel's own memory, as one block of bytes.
@@ -425,7 +427,7 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
         else state.put_shared(object, bytes.zeros(size))
         let _ = state.use_shared(object, 1)
         let now = state.space(at)
-        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR }] })
+        state.put_space(at, { ...now, regions: now.regions + [{ at: addr, size: size, object: object, off: if v.kind == state.file_kind() then off else 0, writes: v.kind != state.file_kind() or (int.band(v.flags, abi.O_ACCMODE) == abi.O_RDWR and not nodes.barred(v.ino, 24)) }] })
       }
       let extra = (if abi.has(flags, abi.MAP_LOCKED) then areas.LOCKED else 0) + (if abi.has(flags, abi.MAP_GROWSDOWN) and not shared then areas.GROWS else 0) + (if shared and not anonymous and not writable then areas.READ_ONLY else 0)
       put_area(at, { lo: addr, hi: addr + size, rights: rights, kind: (if shared then areas.SHARED else 0) + (if of_file then areas.FILE else 0) + extra, ino: if of_file then v.ino else object, off: if of_file then off else 0, name: if of_file then v.name else if shared then "/dev/zero (deleted)" else "" })
@@ -559,6 +561,9 @@ fn remap(mut m: Buf, old: Int, old_size: Int, new_size: Int, flags: Int, to: Int
     },
   }
 }
+
+// Whether any process has a file mapped so that it may write to it there.
+fn written_through(ino: Int) -> Bool = state.all_spaces() |> list.any((s) => list.any(state.space(s).regions, (r) => r.object == file_object(ino) and r.writes))
 
 // Whether something is mapped all the way from from up to to, a range set
 // aside with no rights included.

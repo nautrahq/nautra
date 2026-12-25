@@ -29,7 +29,8 @@ fn of(ctx: Int) -> Option[Context] = if ctx <= 0 or int.band(ctx, 4095) != 0 the
 // ring of results; it finds none there, and asks by system call.
 fn made(mut m: Buf, n: Int, at: Int) -> Int =
   if not user.takes(m, at, 8) then -14
-  else if user.long(m, at) != 0 or int.band(n, 4294967295) == 0 then -22
+  // More than Linux could count the memory of, before more than it lets one have.
+  else if user.long(m, at) != 0 or int.band(n, 4294967295) == 0 or int.band(n, 4294967295) > 4194304 then -22
   else if int.band(n, 4294967295) > 65536 then -11
   else {
     let ctx = maps.map_memory(m, 0, 4096, 3, 34, -1, 0)
@@ -56,7 +57,7 @@ fn ended(p: Int) -> Unit =
 fn told(d: Int) -> Unit =
   if d > 0 then {
     let v = state.desc(d)
-    state.put_count(v.id, state.counted(v.id) + 1)
+    if state.counted(v.id) != -1 then state.put_count(v.id, state.counted(v.id) + 1)
     state.came(state.object(v))
   }
 
@@ -111,9 +112,11 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
         let tells = int.band(user.word(m, block + 56), 1) != 0
         let tell = if tells then state.desc_of(user.int32(m, block + 60)) else 0
         let data = user.long(m, block)
-        if not state.is_open(fd) then wrong = -9
+        let ends = int.band(state.file(fd).flags, 3)
+        if not state.is_open(fd) or state.file(fd).kind == state.path_kind() then wrong = -9
         else if tells and state.desc(tell).kind != state.event_kind() then wrong = if tell == 0 then -9 else -22
         else if not list.contains([0, 1, 2, 3, 5, 6, 7, 8], op) or user.long(m, block + 48) != 0 then wrong = -22
+        else if (list.contains([0, 7], op) and ends == 1) or (list.contains([1, 8], op) and ends == 0) then wrong = -9
         else {
           let _ = user.give_word(m, block + 8, 0)
           if op == 5 then waits_more(key(ctx), { data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell })

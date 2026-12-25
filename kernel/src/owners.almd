@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+// Whom an open file sends a signal to when something comes to it (F_SETOWN and
+// its kin), which signal, and the files that were asked to (O_ASYNC).
+import self.state
+
+// kind says what who is: 0 a thread, 1 a process, 2 a group of processes.
+type Owner = { kind: Int, who: Int, sig: Int, uid: Int, euid: Int }
+
+var OWNERS: Map[Int, Owner] = map.new()
+
+// The files that tell their owners, by the object each is open on: the open
+// file, and the number it had when it was asked to.
+var TELLING: Map[Int, List[(Int, Int)]] = map.new()
+
+fn start() -> Unit = {
+  OWNERS = map.new()
+  TELLING = map.new()
+  state.listen(false)
+}
+
+fn any() -> Bool = map.len(OWNERS) > 0 or map.len(TELLING) > 0
+
+fn of(d: Int) -> Owner = map.get(OWNERS, d) ?? { kind: 0, who: 0, sig: 0, uid: 0, euid: 0 }
+
+fn exists(who: Int) -> Bool =
+  state.proc(who).pid != 0 or state.thread(who).tid != 0 or list.any(state.all_procs(), (p) => state.proc(p).pgid == who or state.proc(p).sid == who)
+
+fn put(d: Int, kind: Int, who: Int) -> Int =
+  if kind < 0 or kind > 2 then -22
+  else if who != 0 and not exists(who) then -3
+  else {
+    let p = state.us()
+    OWNERS[d] = { ...of(d), kind: kind, who: who, uid: p.uid, euid: p.euid }
+    0
+  }
+
+// The caller is the owner of a file that has none.
+fn put_if_none(d: Int) -> Unit =
+  if of(d).who == 0 then {
+    let _ = put(d, 1, state.pid())
+  }
+
+fn put_signal(d: Int, sig: Int) -> Int =
+  if sig < 0 or sig > 64 then -22
+  else {
+    OWNERS[d] = { ...of(d), sig: sig }
+    0
+  }
+
+fn tells(d: Int, fd: Int, on: Bool) -> Unit = {
+  let o = state.object(state.desc(d))
+  let rest = (map.get(TELLING, o) ?? []) |> list.filter(((x, _)) => x != d)
+  let all = if on then rest + [(d, fd)] else rest
+  if all == [] then TELLING = map.remove(TELLING, o) else TELLING[o] = all
+  state.listen(map.len(TELLING) > 0)
+}
+
+fn gone(d: Int) -> Unit =
+  if map.len(OWNERS) > 0 or map.len(TELLING) > 0 then {
+    OWNERS = map.remove(OWNERS, d)
+    tells(d, 0, false)
+  }
+
+// Signals whose codes say something of their own.
+fn has_own_codes(sig: Int) -> Bool = list.contains([4, 5, 7, 8, 11, 17, 31], sig)
+
+fn may_reach(o: Owner, q: state.Proc) -> Bool = o.euid == 0 or o.euid == q.suid or o.euid == q.uid or o.uid == q.suid or o.uid == q.uid
+
+// Tells a file's owner what came: why is 1 for something to read, 2 for room to
+// write, 3 for a message.
+fn send(d: Int, fd: Int, why: Int) -> Unit = {
+  let o = of(d)
+  let band = if why == 1 then 65 else if why == 2 then 772 else 1089
+  let sig = if o.sig == 0 then 29 else o.sig
+  let what = if o.sig == 0 then { code: 128, pid: 0, uid: 0, value: 0 } else { code: if has_own_codes(o.sig) then -5 else why, pid: band, uid: 0, value: fd }
+  if o.who == 0 then ()
+  else if o.kind == 0 then {
+    let t = state.thread(o.who)
+    if t.tid != 0 and may_reach(o, state.proc(t.pid)) then state.raise_on(o.who, sig, what)
+  }
+  else for p in state.all_procs() {
+    let q = state.proc(p)
+    if (if o.kind == 1 then p == o.who else q.pgid == o.who) and may_reach(o, q) then state.raise_at(p, sig, what)
+  }
+}
+
+fn due() -> Unit =
+  for (o, input) in state.take_arrived() {
+    for (d, fd) in map.get(TELLING, o) ?? [] {
+      let ends = int.band(state.desc(d).flags, 3)
+      if (if input then ends != 1 else ends != 0) then send(d, fd, if input then 1 else 2)
+    }
+  }
+
+test "a file's owner is told what came to it by the signal it asked for" {
+  state.start()
+  start()
+  state.put_proc({ ...state.no_one(), pid: 1, pgid: 1, state: state.running() })
+  state.put_thread({ ...state.no_thread(), tid: 1, pid: 1 })
+  state.become(1)
+  let d = state.opened({ ...state.no_desc(), kind: state.pipe_kind(), id: 9 })
+  assert_eq(put(d, 1, 77), -3)
+  assert_eq(put(d, 1, 1), 0)
+  assert_eq(put_signal(d, 10), 0)
+  tells(d, 5, true)
+  state.came(state.object(state.desc(d)))
+  due()
+  assert_eq(state.proc(1).pending, state.sig_bit(10))
+  assert_eq(state.info(1, 10).value, 5)
+  gone(d)
+  assert(not any())
+}

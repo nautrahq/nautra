@@ -11,6 +11,7 @@ var TO_FILES: Bool = false
 
 // Whether some process may run for only so long (RLIMIT_CPU, the first limit).
 var TIMED: Bool = false
+var LIMITED: Bool = false
 
 fn robust() -> Int = 1
 fn rseq() -> Int = 2
@@ -42,6 +43,7 @@ fn start() -> Unit = {
   ROOTED = false
   TO_FILES = false
   TIMED = false
+  LIMITED = false
 }
 
 fn row(what: Int, who: Int) -> List[Int] = map.get(ROWS, key(what, who)) ?? []
@@ -54,6 +56,7 @@ fn put(what: Int, who: Int, v: List[Int]) -> Unit = {
   if what == rooted() and v != [] then ROOTED = true
   if what == to_files() and v != [] then TO_FILES = true
   if what == limits() and (list.first(v) ?? -1) >= 0 then TIMED = true
+  if what == limits() and v != [] then LIMITED = true
 }
 
 fn any_filter() -> Bool = FILTERED
@@ -63,6 +66,8 @@ fn any_root() -> Bool = ROOTED
 fn any_to_files() -> Bool = TO_FILES
 
 fn any_timed() -> Bool = TIMED
+
+fn any_limit() -> Bool = LIMITED
 
 fn passed(from: Int, to: Int, which: List[Int]) -> Unit =
   for what in which {

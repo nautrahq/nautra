@@ -121,7 +121,7 @@ let SETTINGS: List[(Int, String, String)] = [
 // /proc/config.gz learns what it may use. Only what is here is listed.
 let OPTIONS: List[String] = [
   "64BIT", "ARM64", "MMU", "MULTIUSER", "SYSVIPC", "POSIX_MQUEUE", "FUTEX", "EPOLL", "SIGNALFD", "TIMERFD", "EVENTFD", "AIO", "ADVISE_SYSCALLS", "MEMBARRIER", "RSEQ", "SECCOMP", "SECCOMP_FILTER", "POSIX_TIMERS", "HIGH_RES_TIMERS",
-  "FILE_LOCKING", "FSNOTIFY", "INOTIFY_USER", "PROC_FS", "PROC_SYSCTL", "TMPFS", "SHMEM", "MEMFD_CREATE", "UNIX98_PTYS", "BINFMT_ELF", "BINFMT_SCRIPT", "NET", "UNIX", "INET", "IPV6", "IKCONFIG", "IKCONFIG_PROC",
+  "FILE_LOCKING", "FSNOTIFY", "DNOTIFY", "INOTIFY_USER", "PROC_FS", "PROC_SYSCTL", "TMPFS", "SHMEM", "MEMFD_CREATE", "UNIX98_PTYS", "BINFMT_ELF", "BINFMT_SCRIPT", "NET", "UNIX", "INET", "IPV6", "IKCONFIG", "IKCONFIG_PROC",
   "NAMESPACES", "UTS_NS", "TIME_NS", "IPC_NS", "USER_NS", "PID_NS", "NET_NS", "CHECKPOINT_RESTORE",
 ]
 
@@ -425,12 +425,15 @@ effect fn common_text(e: Int) -> String = {
   }
 }
 
+fn watches(id: Int) -> String =
+  state.notices(id) |> list.map((w) => "inotify wd:${int.to_hex(w.number)} ino:${int.to_hex(w.ino)} sdev:800001 mask:${int.to_hex(w.mask)} ignored_mask:0 \n") |> list.join("")
+
 // What fdinfo says of a file a process has open.
 fn info(p: Int, fd: Int) -> String = {
   let slot = state.slot_of(p, fd)
   let d = state.desc(slot / 2)
-  let flags = int.bor(int.bor(d.flags, 131072), if slot % 2 == 1 then state.cloexec() else 0)
-  "pos:\t${d.at}\nflags:\t0${user.octal(flags)}\nmnt_id:\t1\nino:\t${d.ino}\n"
+  let flags = int.bor(int.bor(int.band(d.flags, 4294967295), 131072), if slot % 2 == 1 then state.cloexec() else 0)
+  "pos:\t${d.at}\nflags:\t0${user.octal(flags)}\nmnt_id:\t1\nino:\t${d.ino}\n" + (if d.kind == state.notice_kind() then watches(d.id) else "")
 }
 
 effect fn text(ino: Int) -> Bytes = {
