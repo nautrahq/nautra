@@ -2334,6 +2334,19 @@ fn joined(spans: List[(Int, Int)]) -> List[(Int, Int)] = list.fold(spans, [], (a
   _ => acc + [(a, b)],
 })
 
+// The guest goes on at pc, a place known here, or where l_pc says.
+fn goes_to(mut code: Buf, pc: Int) -> Unit = {
+  g(code, l_rb())
+  k(code, pc)
+  wasm.access(code, 55, 3, 256)
+}
+
+fn put_pc(mut code: Buf) -> Unit = {
+  g(code, l_rb())
+  g(code, l_pc())
+  wasm.access(code, 55, 3, 256)
+}
+
 fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, Int]) -> Option[Built] = {
   JOINS = heat
   let pieces = gather(m, start, heat, done, [start], [], [], [], [])
@@ -2371,6 +2384,11 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     wasm.access(code, 55, 3, at_left())
     wasm.br(code, 2)
     o(code, 11)
+    // Where a way back arrives, and in it where a way out does. Which block or
+    // unit is next is in the state by then: a local would have a constant for
+    // each way, and those are made ready where the unit starts.
+    o(code, 2)
+    o(code, 64)
     o(code, 2)
     o(code, 64)
     for _ in pieces {
@@ -2416,8 +2434,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         let jdx = map.get(index_of, t) ?? -1
         if jdx > idx then wasm.br(code, jdx - idx + 1)
         else {
-          k(code, t)
-          s(code, l_pc())
+          goes_to(code, t)
           wasm.br(code, (if again and jdx >= 0 then n - idx + 1 else n - idx) + 1)
         }
       }
@@ -2432,7 +2449,10 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         o(code, 125)
         s(code, l_left())
         let calls = is_call(last)
-        if calls then called_unit(code, n - idx)
+        if calls then {
+          put_pc(code)
+          called_unit(code, n - idx)
+        }
         if is_return(last) then returned(code)
         let next = if chosen then [] else if calls then [p.end] else list.unique(p.next)
         if chosen then for (way, t) in list.enumerate(p.next) {
@@ -2445,8 +2465,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
               o(code, 4)
               o(code, 64)
             }
-            k(code, t)
-            s(code, l_pc())
+            goes_to(code, t)
             wasm.br(code, (if again and jdx >= 0 then n - idx + 1 else n - idx) + 1 - way)
             if way == 0 then o(code, 11)
           }
@@ -2460,6 +2479,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
             wasm.br_if(code, jdx - idx)
           }
         }
+        if not chosen and not calls then put_pc(code)
         for t in next {
           if not map.contains(index_of, t) then {
             g(code, l_pc())
@@ -2471,12 +2491,11 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         if not chosen then wasm.br(code, if again then n - idx + 1 else n - idx)
       }
       o(code, 11)
-      wasm.br(code, n - idx + 1)
+      wasm.br(code, n - idx + 2)
     }
     o(code, 11)
-    g(code, l_rb())
-    g(code, l_pc())
-    wasm.access(code, 55, 3, 256)
+    regload(code, 256)
+    s(code, l_pc())
     where_to(code)
     s(code, l_a())
     g(code, l_a())
@@ -2499,6 +2518,12 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     o(code, 19)
     wasm.uleb(code, 0)
     wasm.uleb(code, 0)
+    o(code, 11)
+    if again then {
+      regload(code, 256)
+      s(code, l_pc())
+      wasm.br(code, 0)
+    } else o(code, 0)
     o(code, 11)
     o(code, 11)
     spill_carried(code)
