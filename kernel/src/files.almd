@@ -362,7 +362,8 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
     }
     count
   }
-  else if v.kind == state.null_kind() or v.kind == state.zero_kind() or v.kind == state.random_kind() or v.kind == state.text_kind() then (if writes(v) then count else -9)
+  else if v.kind == state.null_kind() or v.kind == state.zero_kind() or v.kind == state.random_kind() then (if writes(v) then count else -9)
+  else if v.kind == state.text_kind() then (if writes(v) then procfs.written(v.ino, bytes.slice(src, from, from + count)) else -9)
   else if v.kind == state.full_kind() then -28
   else if v.kind == state.pipe_kind() then (if writes(v) then pipe_write(v, src, from, count) else -9)
   else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", [])
@@ -545,5 +546,6 @@ fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   bytes.put_int(b, 132, n.rdev % 256, U32Le)
   bytes.put_int(b, 136, 8, U32Le)
   bytes.put_int(b, 140, 1, U32Le)
+  bytes.put_int(b, 144, 1, I64Le)
   bytes.freeze(b)
 }

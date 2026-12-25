@@ -190,6 +190,7 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
     else files.added({ ...blank, kind: state.dir_kind() }, closing)
   }
   else if not vfs.may(n, wanted(flags)) then -13
+  else if procfs.is(ino) and int.band(flags, 3) != 0 and procfs.fixed(ino) then -30
   else if procfs.is(ino) then files.added({ ...blank, kind: state.text_kind(), text: procfs.text(ino)! }, closing)
   else if n.kind == nodes.character() then open_device(n.rdev, blank, closing)
   else if n.kind == nodes.fifo() then open_fifo(ino, blank, flags, closing)

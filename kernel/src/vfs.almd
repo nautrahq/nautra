@@ -82,7 +82,7 @@ fn may(n: nodes.Node, want: Int) -> Bool = {
 
 fn parts_of(path: String) -> List[String] = string.split(path, "/") |> list.filter((p) => p != "" and p != ".")
 
-fn magic(ino: Int) -> Bool = procfs.is(ino) and procfs.entry_of(ino) >= procfs.first_fd()
+fn magic(ino: Int) -> Bool = procfs.is(ino) and procfs.is_fd(procfs.entry_of(ino))
 
 fn through(ino: Int) -> Int = {
   let d = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2)

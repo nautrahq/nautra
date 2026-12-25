@@ -333,6 +333,23 @@ def memory_given_back_and_moved():
 
 
 @check
+def what_proc_says_and_takes():
+    def put(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+    adjust = "/proc/self/oom_score_adj"
+    seen = [named(lambda: put(adjust, text)) for text in ("500", "1001", "x", "-1000")] + [open(adjust).read()]
+    put(adjust, "0")
+    seen += [open(adjust).read(), named(lambda: put("/proc/sys/kernel/shmmax", "1"))]
+    for name in ("kernel/shmmax", "kernel/shmall", "kernel/shmmni", "kernel/sem", "kernel/msgmni", "kernel/overflowuid", "fs/lease-break-time", "fs/pipe-user-pages-soft", "fs/mqueue/msg_max", "fs/inotify/max_queued_events"):
+        seen.append(open("/proc/sys/" + name).read())
+    seen += [open("/proc/sysvipc/" + name).readline() for name in ("shm", "sem", "msg")]
+    r, w = os.pipe()
+    told = [line.split(":")[0] for line in open(f"/proc/self/fdinfo/{w}")]
+    return seen + [told, str(w) in os.listdir("/proc/self/fdinfo")]
+
+
+@check
 def standard_streams_of_a_run_given_no_input():
     told = [(oct(stat.S_IFMT(os.fstat(fd).st_mode)), os.isatty(fd)) for fd in (0, 1, 2)]
     found = [told, os.fstat(0).st_rdev, os.readlink("/proc/self/fd/0"), os.read(0, 10), os.lseek(0, 0, 1)]

@@ -2,10 +2,12 @@ import self.abi
 import self.aside
 import self.nodes
 import self.state
+import self.sysv
 import self.trace
 import self.user
 import datetime
 import random
+import zlib
 
 fn floor() -> Int = 1099511627776
 
@@ -20,6 +22,11 @@ fn pid_of(ino: Int) -> Int = (ino - floor()) / 1048576
 fn entry_of(ino: Int) -> Int = (ino - floor()) % 1048576
 
 fn first_fd() -> Int = 65536
+
+// What fdinfo says of a file: the entry of the file's number, past those of fd.
+fn first_info() -> Int = 589824
+
+fn is_fd(e: Int) -> Bool = e >= first_fd() and e < first_info()
 
 type Entry = { id: Int, up: Int, name: String, kind: Int }
 
@@ -60,7 +67,59 @@ fn common() -> List[Entry] = [
   { id: 46, up: 45, name: "uuid", kind: 32768 },
   { id: 47, up: 45, name: "boot_id", kind: 32768 },
   { id: 48, up: 45, name: "entropy_avail", kind: 32768 },
-  { id: 49, up: 14, name: "mmap_min_addr", kind: 32768 },
+  { id: 49, up: 15, name: "inotify", kind: 16384 },
+  { id: 50, up: 15, name: "mqueue", kind: 16384 },
+  { id: 51, up: 15, name: "epoll", kind: 16384 },
+  { id: 52, up: 1, name: "sysvipc", kind: 16384 },
+  { id: 53, up: 52, name: "shm", kind: 32768 },
+  { id: 54, up: 52, name: "sem", kind: 32768 },
+  { id: 55, up: 52, name: "msg", kind: 32768 },
+  { id: 56, up: 1, name: "config.gz", kind: 32768 },
+] + (SETTINGS |> list.enumerate |> list.map(((k, (up, name, _))) => { id: first_setting() + k, up: up, name: name, kind: 32768 }))
+
+fn first_setting() -> Int = 1000
+
+// The settings under /proc/sys that do not change while the kernel runs: the
+// directory each is in, its name, and what it says.
+let SETTINGS: List[(Int, String, String)] = [
+  (13, "version", "#1 SMP"),
+  (13, "tainted", "0"),
+  (13, "domainname", "(none)"),
+  (13, "core_pattern", "core"),
+  (13, "core_uses_pid", "0"),
+  (13, "randomize_va_space", "0"),
+  (13, "overflowuid", "65534"),
+  (13, "overflowgid", "65534"),
+  (13, "shmmax", "18446744073692774399"),
+  (13, "shmall", "18446744073692774399"),
+  (13, "shmmni", "4096"),
+  (13, "sem", "32000\t1024000000\t500\t32000"),
+  (13, "msgmax", "8192"),
+  (13, "msgmnb", "16384"),
+  (13, "msgmni", "32000"),
+  (14, "mmap_min_addr", int.to_string(abi.MMAP_MIN_ADDR)),
+  (15, "aio-max-nr", "65536"),
+  (15, "lease-break-time", "45"),
+  (15, "leases-enable", "1"),
+  (15, "pipe-user-pages-soft", "16384"),
+  (15, "pipe-user-pages-hard", "0"),
+  (15, "suid_dumpable", "0"),
+  (15, "overflowuid", "65534"),
+  (15, "overflowgid", "65534"),
+  (49, "max_queued_events", "16384"),
+  (49, "max_user_instances", "8192"),
+  (49, "max_user_watches", "1048576"),
+  (50, "msg_max", "10"),
+  (50, "msgsize_max", "8192"),
+  (50, "queues_max", "256"),
+  (51, "max_user_watches", "1048576"),
+]
+
+// What this kernel has of what Linux calls its options: a program that asks
+// /proc/config.gz learns what it may use. Only what is here is listed.
+let OPTIONS: List[String] = [
+  "64BIT", "ARM64", "MMU", "MULTIUSER", "SYSVIPC", "POSIX_MQUEUE", "FUTEX", "EPOLL", "SIGNALFD", "TIMERFD", "EVENTFD", "AIO", "ADVISE_SYSCALLS", "MEMBARRIER", "RSEQ", "SECCOMP", "SECCOMP_FILTER", "POSIX_TIMERS", "HIGH_RES_TIMERS",
+  "FILE_LOCKING", "FSNOTIFY", "INOTIFY_USER", "PROC_FS", "PROC_SYSCTL", "TMPFS", "SHMEM", "MEMFD_CREATE", "UNIX98_PTYS", "BINFMT_ELF", "BINFMT_SCRIPT", "NET", "UNIX", "INET", "IPV6", "IKCONFIG", "IKCONFIG_PROC",
 ]
 
 fn own() -> List[Entry] = [
@@ -84,6 +143,7 @@ fn own() -> List[Entry] = [
   { id: 19, up: 1, name: "loginuid", kind: 32768 },
   { id: 20, up: 1, name: "smaps", kind: 32768 },
   { id: 21, up: 1, name: "auxv", kind: 32768 },
+  { id: 22, up: 1, name: "fdinfo", kind: 16384 },
 ]
 
 fn table(pid: Int) -> List[Entry] = if pid == 0 then common() else own()
@@ -91,7 +151,8 @@ fn table(pid: Int) -> List[Entry] = if pid == 0 then common() else own()
 fn kind_of(ino: Int) -> Int = {
   let e = entry_of(ino)
   if e == 1 then nodes.directory()
-  else if e >= first_fd() then nodes.symlink()
+  else if is_fd(e) then nodes.symlink()
+  else if e >= first_info() then nodes.regular()
   else match list.find(table(pid_of(ino)), (x) => x.id == e) {
     some(x) => x.kind,
     none => 0,
@@ -102,12 +163,16 @@ fn parent(ino: Int) -> Int = {
   let e = entry_of(ino)
   let p = pid_of(ino)
   if e == 1 then (if p == 0 then nodes.root() else top())
-  else if e >= first_fd() then at(p, 11)
+  else if is_fd(e) then at(p, 11)
+  else if e >= first_info() then at(p, 22)
   else match list.find(table(p), (x) => x.id == e) {
     some(x) => at(p, x.up),
     none => top(),
   }
 }
+
+// Under /proc/sys, which a container has to read only.
+fn fixed(ino: Int) -> Bool = pid_of(ino) == 0 and entry_of(ino) != 1 and (entry_of(ino) == 12 or fixed(parent(ino)))
 
 fn alive(pid: Int) -> Bool = state.proc(pid).pid != 0
 
@@ -122,6 +187,7 @@ fn child(dir: Int, name: String) -> Int = {
     if group > 0 then at(group, 1) else 0
   }
   else if p != 0 and e == 11 then (if number(name) >= 0 and state.slot_of(p, number(name)) != 0 then at(p, first_fd() + number(name)) else 0)
+  else if p != 0 and e == 22 then (if number(name) >= 0 and state.slot_of(p, number(name)) != 0 then at(p, first_info() + number(name)) else 0)
   else if p != 0 and e == 12 then (if state.thread(number(name)).pid == p then at(p, 1) else 0)
   else match list.find(table(p), (x) => x.up == e and x.name == name) {
     some(x) => at(p, x.id),
@@ -134,7 +200,7 @@ fn names(dir: Int) -> List[String] = {
   let e = entry_of(dir)
   let fixed = table(p) |> list.filter((x) => x.up == e) |> list.map((x) => x.name)
   if p == 0 and e == 1 then fixed + (state.all_procs() |> list.sort |> list.map(int.to_string))
-  else if p != 0 and e == 11 then state.fds_of(p) |> list.map(int.to_string)
+  else if p != 0 and (e == 11 or e == 22) then state.fds_of(p) |> list.map(int.to_string)
   else if p != 0 and e == 12 then state.threads_of(p) |> list.map(int.to_string)
   else fixed
 }
@@ -165,7 +231,7 @@ fn link(ino: Int) -> String = {
     10 => "${state.pid()}/task/${state.tid()}",
     _ => "",
   }
-  else if e >= first_fd() then named(state.desc(state.slot_of(p, e - first_fd()) / 2))
+  else if is_fd(e) then named(state.desc(state.slot_of(p, e - first_fd()) / 2))
   else match e {
     8 => state.proc(p).exe,
     9 => nodes.path_of(state.proc(p).cwd),
@@ -288,7 +354,6 @@ effect fn common_text(e: Int) -> String = {
     35 => "40\n",
     36 => "65536\n",
     37 => "0\n",
-    49 => "${abi.MMAP_MIN_ADDR}\n",
     38 => "65530\n",
     39 => "9223372036854775807\n",
     40 => "1048576\n",
@@ -299,14 +364,27 @@ effect fn common_text(e: Int) -> String = {
     46 => uuid(random.bytes(16)),
     47 => uuid(state.boot()),
     48 => "256\n",
-    _ => "",
+    53 => sysv.memory_listed(),
+    54 => sysv.semaphores_listed(),
+    55 => sysv.queues_listed(),
+    _ => if e >= first_setting() then ((list.get(SETTINGS, e - first_setting()) |> option.map(((_, _, says)) => says + "\n")) ?? "") else "",
   }
+}
+
+// What fdinfo says of a file a process has open.
+fn info(p: Int, fd: Int) -> String = {
+  let slot = state.slot_of(p, fd)
+  let d = state.desc(slot / 2)
+  let flags = int.bor(int.bor(d.flags, 131072), if slot % 2 == 1 then state.cloexec() else 0)
+  "pos:\t${d.at}\nflags:\t0${user.octal(flags)}\nmnt_id:\t1\nino:\t${d.ino}\n"
 }
 
 effect fn text(ino: Int) -> Bytes = {
   let p = state.proc(pid_of(ino))
   let e = entry_of(ino)
-  if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
+  if ino == at(0, 56) then zlib.gzip(bytes.from_string(OPTIONS |> list.map((o) => "CONFIG_${o}=y\n") |> list.join("")))!
+  else if pid_of(ino) == 0 then bytes.from_string(common_text(e)!)
+  else if e >= first_info() then bytes.from_string(info(p.pid, e - first_info()))
   else if e == 5 then p.args
   else if e == 21 then user.longs(aside.row(aside.started_with(), p.pid))
   else bytes.from_string(match e {
@@ -315,13 +393,28 @@ effect fn text(ino: Int) -> Bytes = {
     4 => maps(p),
     20 => smaps(p),
     7 => "${short(p)}\n",
-    13 => "1 0 0:1 / / rw,relatime - overlay overlay rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n3 1 0:3 / /dev rw,nosuid - tmpfs tmpfs rw\n",
+    13 => "1 0 8:1 / / rw,relatime - overlay overlay rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n3 1 0:3 / /dev rw,nosuid - tmpfs tmpfs rw\n",
     14 => "overlay / overlay rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\n",
     15 => limits(p),
     16 => "${resident(p) / 4 + 1024} ${resident(p) / 4} 512 1 0 ${resident(p) / 4} 0\n",
-    17 => "0\n",
+    17 => "${aside.first(aside.killed_sooner(), p.pid)}\n",
     18 => "0::/\n",
     19 => "4294967295\n",
     _ => "",
   })
+}
+
+// What is written to a file of /proc: how much was taken, or why it was not.
+// A process may ask to be killed sooner when memory runs out. To be killed
+// later than it started with takes CAP_SYS_RESOURCE, which a container has not.
+fn written(ino: Int, said: Bytes) -> Int = {
+  let who = pid_of(ino)
+  if who == 0 or entry_of(ino) != 17 then bytes.len(said)
+  else match int.parse(string.trim(bytes.to_string_lossy(said))) {
+    ok(v) => if v < -1000 or v > 1000 then -22 else if v < 0 then -13 else {
+      aside.put(aside.killed_sooner(), who, if v == 0 then [] else [v])
+      bytes.len(said)
+    },
+    err(_) => -22,
+  }
 }

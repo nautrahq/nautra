@@ -113,6 +113,11 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- `/proc` in a Linux guest says what it says in a container on Linux: what is
+  written to `oom_score_adj` is kept (it was taken and forgotten), and there
+  are `config.gz`, `fdinfo`, `sysvipc` and the settings a program looks up,
+  such as `kernel/shmmax` and `fs/inotify`. What is under `/proc/sys` is
+  read-only (`EROFS`); before, a write there seemed to be done.
 - The standard streams of a Linux run are pipes, as they are under Docker
   without `-t`, and without `-i` the input is `/dev/null`; before, they were
   character devices that no program knows. Input that arrives is told to a

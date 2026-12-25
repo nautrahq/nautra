@@ -17,6 +17,7 @@ fn filters() -> Int = 7
 fn no_new_rights() -> Int = 8
 fn limits() -> Int = 9
 fn started_with() -> Int = 10
+fn killed_sooner() -> Int = 11
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -50,7 +51,7 @@ fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn
 
 fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
   new_thread(thread, to)
-  passed(from, to, [rooted(), limits(), started_with()])
+  passed(from, to, [rooted(), limits(), started_with(), killed_sooner()])
   if not shares then passed(thread, to, [rseq()])
 }
 
@@ -61,7 +62,7 @@ fn new_program(who: Int) -> Unit =
   }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<11 {
+  for what in 1..<12 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 
