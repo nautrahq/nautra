@@ -1,3 +1,4 @@
+import self.abi
 import self.aside
 import self.nodes
 import self.state
@@ -59,6 +60,7 @@ fn common() -> List[Entry] = [
   { id: 46, up: 45, name: "uuid", kind: 32768 },
   { id: 47, up: 45, name: "boot_id", kind: 32768 },
   { id: 48, up: 45, name: "entropy_avail", kind: 32768 },
+  { id: 49, up: 14, name: "mmap_min_addr", kind: 32768 },
 ]
 
 fn own() -> List[Entry] = [
@@ -212,7 +214,7 @@ fn stat_line(p: state.Proc) -> String = {
   let s = state.space(p.space)
   let ticks = p.spent / 10000000
   let front = "${p.pid} (${short(p)}) ${letter(p)} ${p.ppid} ${p.pgid} ${p.sid} 0 -1 4194304 0 0 0 0 ${ticks} 0 0 0 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
-  front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + 8388608} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
+  front + " ${(resident(p) + 4096) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
 
 fn maps(p: state.Proc) -> String = {
@@ -220,7 +222,7 @@ fn maps(p: state.Proc) -> String = {
   if s.size == 0 then ""
   else {
     let row = (lo: Int, hi: Int, rights: String, name: String) => if hi <= lo then "" else "${hex(lo, 8)}-${hex(hi, 8)} ${rights} 00000000 00:00 0 ${if name == "" then "" else string.repeat(" ", 25) + name}\n"
-    let base = s.stack + 8388608
+    let base = s.stack + state.STACK_ROOM
     let ends = (s.gaps |> list.map(((lo, _)) => lo)) + [s.top]
     let begins = [base] + (s.gaps |> list.map(((_, hi)) => hi))
     let mapped = list.zip(begins, ends) |> list.map(((lo, hi)) => row(lo, hi, "rwxp", "")) |> list.join("")
@@ -286,6 +288,7 @@ effect fn common_text(e: Int) -> String = {
     35 => "40\n",
     36 => "65536\n",
     37 => "0\n",
+    49 => "${abi.MMAP_MIN_ADDR}\n",
     38 => "65530\n",
     39 => "9223372036854775807\n",
     40 => "1048576\n",

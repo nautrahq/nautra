@@ -10,6 +10,8 @@ import self.vfs
 import io
 import random
 
+var INPUT_TOLD = false
+
 fn pipe_room() -> Int = 65536
 
 fn ends(v: state.Desc) -> Int = int.band(v.flags, 3)
@@ -158,6 +160,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
   else if v.kind == state.stdin_kind() then {
     var came = bytes.zeros(int.min(count, 1048576))
     let n = net.input(came, 0, bytes.len(came))
+    INPUT_TOLD = false
     if n > 0 then user.copy_in(m, buf, came, 0, n)
     if n != -95 then n
     else {
@@ -420,8 +423,17 @@ fn readiness(d: Int) -> Int = {
   else if v.kind == state.master_kind() then pty.ready(v.id, true)
   else if v.kind == state.slave_kind() then pty.ready(v.id, false)
   else if v.kind == state.stdout_kind() or v.kind == state.stderr_kind() then 260
-  else if v.kind == state.stdin_kind() then (if net.input_ready() then 65 else 0)
+  else if v.kind == state.stdin_kind() then (if input_came(v) then 65 else 0)
   else 325
+}
+
+// Whether the run's input has something to read. What arrives is told to those
+// who watch for a change (EPOLLET) once, and once more after each read.
+fn input_came(v: state.Desc) -> Bool = {
+  let now = net.input_ready()
+  if now and not INPUT_TOLD then state.came(state.object(v))
+  INPUT_TOLD = now
+  now
 }
 
 // What a pidfd names has ended: a process, or below 0 one thread of one.
@@ -481,6 +493,8 @@ fn node_of(d: Int) -> (Int, nodes.Node) = {
   if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then (v.ino, vfs.node(v.ino))
   else if v.kind == state.text_kind() then (v.ino, vfs.node(v.ino))
   else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 }))
+  // The run's own input and output are pipes, as a container engine's are with no terminal.
+  else if list.contains([state.stdin_kind(), state.stdout_kind(), state.stderr_kind()], v.kind) then (100 + v.kind, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })
   else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
   else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
   else (100 + v.kind, { ...nodes.blank(nodes.character(), 432), nlink: 1, rdev: device(v) })

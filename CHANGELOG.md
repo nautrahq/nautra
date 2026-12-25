@@ -107,6 +107,12 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- The standard streams of a Linux run are pipes, as they are under Docker
+  without `-t`, and without `-i` the input is `/dev/null`; before, they were
+  character devices that no program knows. Input that arrives is told to a
+  program that waits for a change with `EPOLLET`, once for each arrival.
+  `epoll_ctl` refuses `/dev/null`, `/dev/zero` and `/dev/full` with `EPERM`,
+  and `/proc/sys/vm/mmap_min_addr` says 65536.
 - Claude Code, a program compiled with Bun, starts in a Linux
   guest. It asks that nothing be mapped at the lowest addresses, and nautra
   kept two instructions of its own there and said yes to `madvise` and `msync`

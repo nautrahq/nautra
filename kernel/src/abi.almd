@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+// The numbers Linux has given its interface, under the names its headers give
+// them, in one place: what a program was compiled with, so none of them is
+// ours to choose. What the kernel chose for itself (where a stack goes, how
+// large a frame is) is named in the module it belongs to, not here.
+
+// include/uapi/asm-generic/errno-base.h; a call answers with the negative.
+let EPERM = -1
+let EBADF = -9
+let ENOMEM = -12
+let EACCES = -13
+let EEXIST = -17
+let ENODEV = -19
+let EINVAL = -22
+
+// arch/arm64/include/asm/page-def.h, with 4 KiB pages: what AT_PAGESZ says.
+let PAGE_SIZE = 4096
+
+// vm.mmap_min_addr as distributions set it (security/min_addr.c): no program
+// without CAP_SYS_RAWIO maps anything below it, and a program may count on a
+// fault there.
+let MMAP_MIN_ADDR = 65536
+
+// TASK_SIZE of a 47-bit half: arch/arm64/include/asm/processor.h.
+let TASK_SIZE = 0x800000000000
+
+// include/uapi/asm-generic/mman-common.h: rights.
+let PROT_NONE = 0
+let PROT_WRITE = 2
+let PROT_EXEC = 4
+
+// include/uapi/linux/mman.h and asm-generic/mman-common.h: mmap(2).
+let MAP_SHARED = 1
+let MAP_TYPE = 3
+let MAP_SHARED_VALIDATE = 3
+let MAP_FIXED = 0x10
+let MAP_ANONYMOUS = 0x20
+let MAP_FIXED_NOREPLACE = 0x100000
+
+// include/uapi/linux/mman.h: mremap(2).
+let MREMAP_MAYMOVE = 1
+let MREMAP_FIXED = 2
+
+// include/uapi/asm-generic/mman-common.h: madvise(2).
+let MADV_DONTNEED = 4
+
+// include/uapi/asm-generic/fcntl.h: how a file was opened.
+let O_ACCMODE = 3
+let O_WRONLY = 1
+let O_RDWR = 2
+
+// include/uapi/linux/elf.h and elf-em.h: the head of a program.
+let ELF_MAGIC = 0x464c457f
+let ELFCLASS64 = 2
+let EM_AARCH64 = 183
+let ET_DYN = 3
+let PT_LOAD = 1
+// sizeof(struct elf64_hdr) and sizeof(struct elf64_phdr).
+let EHDR_SIZE = 64
+let PHDR_SIZE = 56
+
+// include/uapi/linux/auxvec.h: what a program is told as it starts.
+let AT_NULL = 0
+let AT_PHDR = 3
+let AT_PHENT = 4
+let AT_PHNUM = 5
+let AT_PAGESZ = 6
+let AT_BASE = 7
+let AT_FLAGS = 8
+let AT_ENTRY = 9
+let AT_UID = 11
+let AT_EUID = 12
+let AT_GID = 13
+let AT_EGID = 14
+let AT_PLATFORM = 15
+let AT_HWCAP = 16
+let AT_CLKTCK = 17
+let AT_SECURE = 23
+let AT_RANDOM = 25
+let AT_EXECFN = 31
+let AT_MINSIGSTKSZ = 51
+
+fn has(flags: Int, flag: Int) -> Bool = int.band(flags, flag) != 0
+
+// at starts a page.
+fn aligned(at: Int) -> Bool = int.band(at, PAGE_SIZE - 1) == 0
+
+test "the numbers are the ones of Linux's headers" {
+  assert_eq([EPERM, EBADF, ENOMEM, EACCES, EEXIST, ENODEV, EINVAL], [-1, -9, -12, -13, -17, -19, -22])
+  assert_eq(MAP_FIXED_NOREPLACE, int.bshl(1, 20))
+  assert_eq(TASK_SIZE, int.bshl(1, 47))
+  assert(aligned(0) and aligned(8192) and not aligned(4097))
+}

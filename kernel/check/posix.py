@@ -333,6 +333,16 @@ def memory_given_back_and_moved():
 
 
 @check
+def standard_streams_of_a_run_given_no_input():
+    told = [(oct(stat.S_IFMT(os.fstat(fd).st_mode)), os.isatty(fd)) for fd in (0, 1, 2)]
+    found = [told, os.fstat(0).st_rdev, os.readlink("/proc/self/fd/0"), os.read(0, 10), os.lseek(0, 0, 1)]
+    watch = select.epoll()
+    for fd in (0, *(os.open(path, os.O_RDWR) for path in ("/dev/null", "/dev/zero", "/dev/full"))):
+        found.append(named(lambda: watch.register(fd, select.EPOLLIN)))
+    return found
+
+
+@check
 def memory_shared_with_a_child():
     m = mmap.mmap(-1, 8192)
     pid = os.fork()
