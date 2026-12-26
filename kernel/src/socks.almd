@@ -38,14 +38,16 @@ var PORTS: Map[String, List[Int]] = map.new()
 
 var DOORS: List[Int] = []
 
-var PORT: Int = 32768
+var EVEN: Int = 32766
+var ODD: Int = 32767
 
 fn start() -> Unit = {
   SOCKS = map.new()
   KEYS = map.new()
   PORTS = map.new()
   DOORS = []
-  PORT = 32768
+  EVEN = 32766
+  ODD = 32767
   CORKS = map.new()
   DEFERRED = map.new()
   WRONGS = map.new()
@@ -55,6 +57,8 @@ fn start() -> Unit = {
   STAMPS = map.new()
   LINE = []
   REMAINS = map.new()
+  STANDING = map.new()
+  WAITED = map.new()
   LEFT_BY = map.new()
 }
 
@@ -308,19 +312,49 @@ fn said(family: Int, ip: Int, port: Int) -> Bytes = if family == 10 then inet6(i
 
 fn letter(s: Sock) -> String = if s.kind == 2 then (if s.proto == 136 then "l" else "d") else if s.proto == 132 then "s" else "t"
 
-fn free_port(s: Sock) -> Int = {
-  let first = port_after(s, true)
+// A port for one that names none. As on Linux those that connect take the even
+// ones first and those that are bound the odd, so that neither uses up the
+// other's; and a connection may take one that is waited out since a second.
+fn free_port(s: Sock, connects: Bool) -> Int = {
+  let waited = if connects then MINUTE - 1000000000 else 0
+  let half = if connects then 0 else 1
+  let first = port_unless_full(s, half, waited)
+  let other = if first != 0 then first else port_unless_full(s, 1 - half, waited)
+  let second = if other != 0 then other else port_after(s, half, waited)
   // Where every port is waited out, one of those will do.
-  if first != 0 then first else port_after(s, false)
+  if second != 0 then second else port_after(s, half, MINUTE * 1000000)
 }
 
-fn port_after(s: Sock, unwaited: Bool) -> Int = {
+// Halves with no port left to give, and until when that is taken as known: to go
+// through one for each socket that is made takes long.
+var FULL: Map[String, Int] = map.new()
+
+fn port_unless_full(s: Sock, half: Int, longest: Int) -> Int = {
+  let key = "${letter(s)}:${half}:${longest}"
+  if (map.get(FULL, key) ?? 0) > state.mono() then 0
+  else {
+    let found = port_after(s, half, longest)
+    if found == 0 then FULL[key] = state.mono() + 200000000
+    found
+  }
+}
+
+// The next that nobody holds, and that is waited out for no longer than so.
+fn port_after(s: Sock, half: Int, longest: Int) -> Int = {
+  let kind = letter(s)
+  let latest = state.mono() + longest
+  var port = if half == 0 then EVEN else ODD
   var tries = 0
   var found = 0
-  while found == 0 and tries < 28232 {
-    PORT = if PORT >= 60999 then 32768 else PORT + 1
+  while found == 0 and tries < 14116 {
+    port = if port + 2 > 60999 then 32768 + half else port + 2
     tries = tries + 1
-    if holders(letter(s), PORT) == [] and not (unwaited and remains("${letter(s)}:${PORT}") != []) then found = PORT
+    if holders(kind, port) == [] and list.all(remains("${kind}:${port}"), (x) => x.until <= latest) then found = port
+  }
+  if half == 0 then EVEN = port else ODD = port
+  // A connection that was waited out makes way for the next.
+  if longest > 0 and found != 0 then for x in remains("${kind}:${found}") {
+    waits(x.until, -1)
   }
   found
 }
@@ -341,12 +375,33 @@ var LEFT_BY: Map[Int, Sock] = map.new()
 fn remains(key: String) -> List[Left] =
   if map.len(REMAINS) == 0 then [] else (map.get(REMAINS, key) ?? []) |> list.filter((x) => x.until > state.mono())
 
-fn leaves(s: Sock, until: Int) -> Unit = {
+// How many connections are waited out, by the second they are done with. Linux
+// waits for so many at once and lets go of the rest (tcp_max_tw_buckets).
+var WAITED: Map[Int, Int] = map.new()
+
+let MOST_WAITED = 32768
+
+fn waited_out() -> Int = {
+  let now = state.mono() / 1000000000
+  if map.len(WAITED) > 64 then WAITED = map.filter(WAITED, (second, _) => second >= now)
+  map.to_list(WAITED) |> list.fold(0, (sum, (second, n)) => if second >= now then sum + n else sum)
+}
+
+fn waits(until: Int, more: Int) -> Unit = {
+  let second = until / 1000000000
+  WAITED[second] = (map.get(WAITED, second) ?? 0) + more
+}
+
+fn leaves(s: Sock, until: Int) -> Unit = if waited_out() >= MOST_WAITED then () else {
+  waits(until, 1)
   if map.len(REMAINS) >= 1024 and state.mono() > SWEPT + 1000000000 then {
     SWEPT = state.mono()
     REMAINS = map.filter(REMAINS, (_, all) => list.any(all, (x) => x.until > SWEPT))
   }
   let key = "${letter(s)}:${port_of(s.name)}"
+  for x in remains(key) |> list.filter((x) => x.of == s) {
+    waits(x.until, -1)
+  }
   REMAINS[key] = list.filter(remains(key), (x) => x.of != s) + [{ of: s, until: until }]
 }
 
@@ -354,7 +409,11 @@ var SWEPT: Int = 0
 
 fn forgotten(s: Sock) -> Unit = {
   let key = "${letter(s)}:${port_of(s.name)}"
-  let rest = remains(key) |> list.filter((x) => x.of != s)
+  let had = remains(key)
+  for x in had |> list.filter((x) => x.of == s) {
+    waits(x.until, -1)
+  }
+  let rest = had |> list.filter((x) => x.of != s)
   if rest == [] then REMAINS = map.remove(REMAINS, key) else REMAINS[key] = rest
 }
 
@@ -456,13 +515,13 @@ fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
   // A datagram socket may be bound to a group, or to all, to hear only what is sent there.
   else if not here(ip_of(address)) and not (s.kind == 2 and to_many(ip_of(address))) then -99
   else {
-    let port = if port_of(address) == 0 then free_port(s) else port_of(address)
+    let port = if port_of(address) == 0 then free_port(s, false) else port_of(address)
     let new = { ...s, key: "${letter(s)}:${port}", name: ported(address, port), stage: int.max(s.stage, bound()), options: map.merge(s.options, map.from_list((if ip_of(address) != 0 then [(-1, 1)] else []) + (if port_of(address) != 0 then [(-2, 1)] else []))) }
     if port < 1024 and not state.able(state.us(), 10) then -13
     else if list.any(holders(letter(s), port), (other) => refuses(new, get(other))) then -98
     // A connection has the address of the listener that took it, as long as it lasts.
     else if tcp(s) and list.any(remains("t:${port}"), (x) => refuses(new, x.of)) then -98
-    else if tcp(s) and list.any(map.keys(SOCKS), (other) => taken_in(get(other), port) and refuses(new, get(other))) then -98
+    else if tcp(s) and list.any(map.get(STANDING, port) ?? [], (other) => taken_in(get(other), port) and refuses(new, get(other))) then -98
     else {
       SOCKS[id] = new
       hears(id)
@@ -470,6 +529,24 @@ fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
     }
   }
 }
+
+// The connections that have a port without having been bound to it, by port.
+var STANDING: Map[Int, List[Int]] = map.new()
+
+fn stands(id: Int) -> Unit = {
+  let s = get(id)
+  if tcp(s) and s.key == "" then {
+    let port = port_of(s.name)
+    STANDING[port] = (map.get(STANDING, port) ?? []) + [id]
+  }
+}
+
+fn stands_no_more(id: Int, s: Sock) -> Unit =
+  if tcp(s) and s.key == "" and map.len(STANDING) > 0 then {
+    let port = port_of(s.name)
+    let left = list.filter(map.get(STANDING, port) ?? [], (x) => x != id)
+    if left == [] then STANDING = map.remove(STANDING, port) else STANDING[port] = left
+  }
 
 fn taken_in(s: Sock, port: Int) -> Bool = s.key == "" and s.stage == connected() and tcp(s) and port_of(s.name) == port
 
@@ -530,7 +607,7 @@ fn accept(id: Int) -> Int = {
   let_in()
   let s = get(id)
   if s.kind != 1 and s.kind != 5 then -95
-  else if s.stage != listening() or s.ended then -22
+  else if s.stage != listening() then -22
   else match list.find(s.backlog, (b) => not map.contains(DEFERRED, b)) {
     none => -11,
     some(first) => {
@@ -610,7 +687,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
       }
       else if list.len(server.backlog) > server.limit then -11
       else {
-        if s.family != 1 then SOCKS[id] = { ...s, name: name_towards(s, address, if s.key == "" then free_port(s) else port_of(s.name)) }
+        if s.family != 1 then SOCKS[id] = { ...s, name: name_towards(s, address, if s.key == "" then free_port(s, true) else port_of(s.name)) }
         if s.family != 1 and s.key == "" then {
           SOCKS[id] = { ...get(id), key: "${letter(s)}:${port_of(get(id).name)}", options: map.set(get(id).options, -6, 1) }
           hears(id)
@@ -619,6 +696,7 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         let new = made(server.family, server.kind, server.proto)
         SOCKS[new] = { ...get(new), options: map.filter(server.options, (k, _) => k >= 0 and k < group_key(0)), stage: connected(), other: id, name: if s.family == 1 then server.name else seen(server.family, address, port_of(address)), peer: if s.family == 1 then now.name else seen(server.family, now.name, port_of(now.name)), cred: server.cred, their: if s.family == 1 then cred() else (0, 4294967295, 4294967295) }
         SOCKS[id] = { ...now, stage: connected(), other: new, peer: if s.family == 1 then server.name else address, options: map.remove(now.options, -3), their: if s.family == 1 then server.their else now.their }
+        stands(new)
         if tcp(s) then {
           agreed(id, new)
           counts("asked", 1)
@@ -646,7 +724,8 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
         let conn = net.open(name, port_of(address))
         if conn < 0 then conn
         else {
-          SOCKS[id] = { ...s, stage: connected(), host: conn, peer: address, name: name_towards(s, address, if s.key == "" then free_port(s) else port_of(s.name)) }
+          SOCKS[id] = { ...s, stage: connected(), host: conn, peer: address, name: name_towards(s, address, if s.key == "" then free_port(s, true) else port_of(s.name)) }
+          stands(id)
           0
         }
       }
@@ -1067,7 +1146,7 @@ fn recv(id: Int, mut m: Buf, at: Int, count: Int, peek: Bool) -> Got = {
     }
   }
   else if refused(s) then nothing_got(0)
-  else if s.stage != connected() and s.stage != reset() then nothing_got(-107)
+  else if s.stage != connected() and s.stage != reset() then nothing_got(if s.family == 1 then -22 else if s.ended and s.stage != listening() then 0 else -107)
   else if waiting(s) > (if peek then int.max(looks_from(s), 0) else 0) then from_buffer(id, m, at, count, peek)
   else if s.ended or s.other == 0 then nothing_got(0)
   else nothing_got(-11)
@@ -1160,7 +1239,7 @@ fn shutdown(id: Int, how: Int) -> Int = {
   if how < 0 or how > 2 then -22
   else if s.stage == listening() then {
     // It listens no more, unless it is only to send nothing, which it does not anyway.
-    if how != 1 and s.family == 1 then SOCKS[id] = { ...s, ended: true }
+    if s.family == 1 then SOCKS[id] = { ...s, ended: s.ended or how != 1, shut: s.shut or how != 0 }
     else if how != 1 then {
       for b in s.backlog {
         let _ = cut_off(b)
@@ -1178,7 +1257,14 @@ fn shutdown(id: Int, how: Int) -> Int = {
     state.came(object(id))
     0
   }
-  else if s.stage != connected() or (tcp(s) and state_of(s) == 7) then -107
+  // One without another end takes note of it as well, and who waits is told,
+  // though all but a unix socket are answered that there is none.
+  else if s.stage != connected() or (tcp(s) and state_of(s) == 7) then {
+    SOCKS[id] = { ...s, ended: s.ended or how != 1, shut: s.shut or how != 0 }
+    state.came(object(id))
+    state.went(object(id))
+    if s.family == 1 then 0 else -107
+  }
   else {
     if how != 0 then {
       let _ = let_out(id)
@@ -1267,6 +1353,7 @@ fn close(id: Int) -> List[Int] = {
     state.came(object(s.other))
     state.went(object(s.other))
   }
+  stands_no_more(id, s)
   let carried = (s.pieces |> list.flat_map((p) => p.said.fds)) + (s.packets |> list.flat_map((p) => p.said.fds))
   let rest = s.backlog |> list.flat_map((b) => cut_off(b))
   SOCKS = map.remove(SOCKS, id)
@@ -1295,11 +1382,20 @@ fn on_its_way(s: Sock, id: Int) -> Bool = map.contains(ASKED, id) and s.stage < 
 // socket: while no more than a quarter of what it may send waits), 8 for an error, 16 for a
 // connection that is over, 8192 where the other end sends no more.
 fn ready(id: Int) -> Int = {
+  let r = ready_for(id)
+  // All but the streams of the network have a second word for that one may write.
+  let s = get(id)
+  if int.band(r, 4) != 0 and (s.family == 1 or s.kind != 1) then r + 512 else r
+}
+
+fn over(s: Sock) -> Int = if not s.ended then 0 else if s.shut then 8209 else 8193
+
+fn ready_for(id: Int) -> Int = {
   let s = get(id)
   let wrong = if s.trouble != 0 or map.contains(WRONGS, id) then 8 else 0
   if s.stage == listening() then {
     let_in()
-    if list.any(get(id).backlog, (b) => not map.contains(DEFERRED, b)) then 1 else 0
+    int.bor(if list.any(get(id).backlog, (b) => not map.contains(DEFERRED, b)) then 1 else 0, over(s))
   }
   else if on_its_way(s, id) then 0
   else if s.kind != 1 then {
@@ -1310,7 +1406,7 @@ fn ready(id: Int) -> Int = {
   }
   else if s.host != 0 then int.bor(net.ready(s.host), if waiting(s) > 0 then 1 else 0)
   else if refused(s) or (s.stage == bound() and wrong != 0) then 8213 + wrong
-  else if s.stage != connected() and s.stage != reset() then 20 + wrong
+  else if s.stage != connected() and s.stage != reset() then int.bor(20 + wrong, over(s))
   else {
     let gone = s.other == 0
     let ended = s.ended or gone

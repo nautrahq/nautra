@@ -236,7 +236,7 @@ effect fn open_node(dir: Int, name: String, found: Int, n: nodes.Node, flags: In
   else if hides and not control.may_hide(n) then -1
   else if procfs.is(ino) and procfs.guarded(ino) and not rights.may_look_into(state.proc(procfs.pid_of(ino))) then -13
   else if procfs.is(ino) and int.band(flags, 3) != 0 and procfs.fixed(ino) then -30
-  else if procfs.is(ino) then opened(files.added({ ...blank, kind: state.text_kind(), text: procfs.text(ino)! }, closing))
+  else if procfs.is(ino) then opened(files.added({ ...blank, kind: state.text_kind(), text: if procfs.is_memory(ino) then memory_seen(procfs.pid_of(ino)) else procfs.text(ino)! }, closing))
   else if n.kind == nodes.character() then open_device(n.rdev, blank, flags, closing)
   else if n.kind == nodes.fifo() then open_fifo(ino, blank, flags, closing)
   else if n.kind != nodes.regular() then -6
@@ -396,9 +396,17 @@ fn typed_in_time(mut m: Buf, n: Int, buf: Int, count: Int) -> Int = {
 }
 
 // A process's memory as a file (/proc/PID/mem), where an address is a place in it.
+// Which program's memory a process has.
+fn memory_seen(p: Int) -> Bytes = {
+  let q = procfs.whose(p)
+  user.longs([q.space, state.runs(q.pid)])
+}
+
 fn memory_moved(mut m: Buf, d: Int, buf: Int, count: Int, at: Int, writes: Bool) -> Int = {
   let v = state.desc(d)
   let n = if not (if writes then files.writes(v) else files.reads(v)) then -9
+    // What it was opened to is gone once its process runs another program.
+    else if v.text != memory_seen(procfs.pid_of(v.ino)) then 0
     else elsewhere.moved(m, procfs.whose(procfs.pid_of(v.ino)).pid, if at >= 0 then at else v.at, buf, int.min(count, MOST), writes)
   if n > 0 and at < 0 then files.moved(d, v.at + n)
   n
@@ -1292,7 +1300,7 @@ fn accept(mut m: Buf, fd: Int, at: Int, len_at: Int, flags: Int) -> Int = {
   else {
     let fd_room = state.free_fd(0)
     let r = if fd_room < 0 then fd_room else socks.accept(v.id)
-    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20)
+    if r == -11 and int.band(v.flags, state.nonblock()) == 0 then (if socks.get(v.id).ended then -22 else socket_waits(v.id, 20))
     else if r < 0 then r
     else if at != 0 and (not user.takes(m, len_at, 4) or user.int32(m, len_at) < 0) then {
       for d in socks.close(r) {
@@ -1775,12 +1783,32 @@ fn interval(mut m: Buf, which: Int, new: Int, old: Int) -> Int = {
   }
 }
 
+// Until when a thread sleeps that goes by the time some process or thread runs.
+var SLEEPS: Map[Int, Int] = map.new()
+
+// Such a clock goes no faster than the other, so what is missing is waited for
+// by that one and looked at again.
+fn sleep_by_work(clock: Int, there: Bool, ns: Int) -> Int = {
+  let t = state.me()
+  let now = tickers.spent_by(clock)
+  if t.deadline == 0 then SLEEPS[t.tid] = if there then ns else now + ns
+  let until = map.get(SLEEPS, t.tid) ?? 0
+  if now >= until or not tickers.is_clock(clock) then {
+    SLEEPS = map.remove(SLEEPS, t.tid)
+    0
+  }
+  else {
+    state.put_thread({ ...t, deadline: state.mono() + int.max(until - now, 100000) })
+    blocked()
+  }
+}
+
 fn sleep_until(m: Span, clock: Int, flags: Int, at: Int) -> Int = match user.time_at(m, at) {
   none => if user.fits(m, at, 16) then -22 else -14,
   some(ns) => {
     let now = if clock == 0 or clock == 5 or clock == 11 then state.now() else state.mono()
     let wait = if int.band(flags, 1) != 0 then int.max(ns - now, 0) else ns
-    pause(wait)
+    if tickers.counts_work(clock) then sleep_by_work(clock, int.band(flags, 1) != 0, ns) else pause(wait)
   },
 }
 
@@ -1814,6 +1842,8 @@ fn marked(m: Span, ino: Int, name: String, at: Int, n: Int, flags: Int) -> Int =
   let had = map.contains(marks_of(ino), name)
   let right = mark_right(ino, name, 2)
   if frozen(ino) and not procfs.is(ino) then -30
+  // A list of who may do what is looked over before the file is.
+  else if string.starts_with(name, "system.posix_acl_") and n > 0 and (n < 4 or (user.word(m, at) == 2 and n % 8 != 4)) then -22
   else if right != 0 then 0 - right
   else if flags == 1 and had then -17
   else if flags == 2 and not had then -61
@@ -2054,12 +2084,6 @@ fn cached(mut m: Buf, fd: Int, range: Int, at: Int, flags: Int) -> Int = {
     let n = if end <= off then 0 else (end + 4095) / 4096 - off / 4096
     if user.give(m, at, user.longs([n, 0, 0, 0, 0])) then 0 else -14
   }
-}
-
-// A clock below 0 counts the work of the process or thread it names.
-fn strange_clock(clock: Int) -> Bool = {
-  let who = int.bnot(int.bshr(clock + 34359738368, 3) - 4294967296)
-  int.band(clock, 3) == 3 or (who != 0 and state.thread(who).tid == 0 and state.proc(who).pid == 0)
 }
 
 // Every page of a range is the guest's.
@@ -2393,7 +2417,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     state.tid()
   },
   101 => sleep_until(m, 1, 0, a0),
-  115 => if a0 < 0 and int.band(a0, 7) != 3 and not user.fits(m, a2, 16) then -14 else if a0 < 0 or a0 > 11 or a0 == 10 then -22 else if list.contains([3, 4, 5, 6], a0) then -95 else sleep_until(m, a0, a1, a2),
+  115 => if a0 < 0 and int.band(a0, 7) != 3 and not user.fits(m, a2, 16) then -14 else if a0 > 11 or a0 == 10 or (a0 < 0 and (not tickers.is_clock(a0) or tickers.named(a0) == tickers.named(int.band(a0, 7) - 8 * (state.tid() + 1)) and int.band(a0, 4) != 0)) then -22 else if list.contains([3, 4, 5, 6], a0) then -95 else sleep_until(m, a0, a1, a2),
   102 => if a0 < 0 or a0 > 2 then -22 else if user.give(m, a1, interval_shown(a0)) then 0 else -14,
   103 => if a1 != 0 and not user.fits(m, a1, 32) then -14 else if a0 < 0 or a0 > 2 then -22 else interval(m, a0, a1, a2),
   107 => tickers.made(m, a0, a1, a2),
@@ -2401,18 +2425,20 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   109 => tickers.missed(a0),
   110 => tickers.set(m, a0, a1, a2, a3),
   111 => tickers.dropped(a0),
-  113 => if a0 > 11 or a0 == 10 or (a0 < 0 and strange_clock(a0)) then -22 else {
-    let ns = match int.band(a0, 15) {
+  113 => if a0 > 11 or a0 == 10 or (a0 < 0 and not tickers.is_clock(a0)) then -22 else {
+    let ns = if tickers.counts_work(a0) then tickers.spent_by(a0) else match a0 {
       0 => state.now(),
       5 => state.now(),
       11 => state.now(),
-      2 => state.us().spent + state.us().served,
-      3 => state.us().spent + state.us().served,
       _ => state.mono(),
     }
-    if user.give(m, a1, user.time_bytes(if a0 < 0 then state.us().spent + state.us().served else ns)) then 0 else -14
+    if user.give(m, a1, user.time_bytes(ns)) then 0 else -14
   },
-  114 => if a0 > 11 or a0 == 10 or (a0 < 0 and strange_clock(a0)) then -22 else if a1 == 0 or user.give(m, a1, user.longs([0, 1])) then 0 else -14,
+  114 => if a0 > 11 or a0 == 10 or (a0 < 0 and not tickers.is_clock(a0)) then -22 else {
+    // The coarse clocks, and those of time spent that go by the tick, say how long one is.
+    let step = if a0 == 5 or a0 == 6 or (a0 < 0 and int.band(a0, 3) < 2) then 4000000 else 1
+    if a1 == 0 or user.give(m, a1, user.longs([0, step])) then 0 else -14
+  },
   118 => turns.parameter(m, a0, a1),
   119 => turns.scheduler(m, a0, a1, a2),
   120 => turns.policy_of(a0),
@@ -2520,7 +2546,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   261 => limited(m, a0, a1, a2, a3),
   165 => if a0 < -1 or a0 > 1 then -22 else {
     let p = state.us()
-    let (user_ns, kernel_ns) = if a0 == -1 then kin_spent(p.pid) else (p.spent, p.served)
+    let (user_ns, kernel_ns) = if a0 == -1 then kin_spent(p.pid) else if a0 == 1 then state.thread_time(state.me()) else (p.spent, p.served)
     if user.give(m, a1, usage(user_ns, kernel_ns, if a0 == -1 then kin_most(p.pid) else procfs.resident(p))) then 0 else -14
   },
   166 => {
@@ -2549,7 +2575,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   179 => {
     var b = bytes.buf(112)
     let total = state.ours().size
-    bytes.put_int(b, 0, state.mono() / 1000000000, I64Le)
+    bytes.put_int(b, 0, (state.mono() + 999999999) / 1000000000, I64Le)
     bytes.put_int(b, 32, total, I64Le)
     bytes.put_int(b, 40, int.max(total - procfs.resident(state.us()) * 1024, 0), I64Le)
     bytes.put_int(b, 80, list.len(state.all_threads()), U16Le)

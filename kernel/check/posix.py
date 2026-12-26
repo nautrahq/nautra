@@ -1998,6 +1998,106 @@ def how_a_terminal_ends():
 
 
 @check
+def sockets_shut_without_another_end():
+    """What shutdown does to a socket that is not connected: what it says, and what one finds after it."""
+    import select
+    def finds(s):
+        p = select.poll()
+        p.register(s, 0x3fff)
+        return [event for _, event in p.poll(0)]
+    said = []
+    there = socket.socket()
+    there.bind(("127.0.0.1", 0))
+    there.listen()
+    for family, kind in ((socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_DGRAM), (socket.AF_UNIX, socket.SOCK_STREAM)):
+        for how in (0, 1, 2):
+            with socket.socket(family, kind) as s:
+                s.setblocking(False)
+                if family == socket.AF_INET:
+                    s.bind(("127.0.0.1", 0))
+                row = [finds(s), failure(s.shutdown, how), finds(s), failure(s.recv, 5)]
+                if family == socket.AF_INET and kind == socket.SOCK_DGRAM:
+                    row += [failure(s.sendto, b"x", s.getsockname()), failure(s.recv, 5)]
+                elif family == socket.AF_INET:
+                    row += [failure(s.send, b"x"), failure(s.connect, there.getsockname())]
+                    time.sleep(0.02)
+                    row += [finds(s), failure(s.send, b"q"), failure(s.recv, 5)]
+                said.append(row)
+    # Who waits is woken by it.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        got = []
+        waits = threading.Thread(target=lambda: got.append(s.recv(5)))
+        waits.start()
+        time.sleep(0.05)
+        failure(s.shutdown, socket.SHUT_RD)
+        waits.join(5)
+        said.append(got)
+    return said
+
+
+@check
+def whose_time_a_clock_counts():
+    """The clocks of work done: of a thread, of another process, also when it has ended; sleeping by one; and which of two like signals is kept."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    def call(number, *a):
+        room = (ctypes.c_long * 2)()
+        ctypes.set_errno(0)
+        done = libc.syscall(number, *[room if x is room_here else x for x in a])
+        return errno.errorcode[ctypes.get_errno()] if done else room[0] + room[1] / 1e9
+    room_here = object()
+    read = lambda clock: call(113, clock, room_here)
+    clock = lambda who, kind: (~who << 3) | kind
+    said = []
+    ready, go = threading.Event(), threading.Event()
+    def works():
+        while time.thread_time() < 0.3:
+            pass
+        said.append(0.3 <= time.thread_time() < 0.6)
+        ready.set()
+        go.wait()
+    worker = threading.Thread(target=works)
+    before = time.thread_time()
+    worker.start()
+    ready.wait()
+    said += [time.thread_time() - before < 0.2, 0.3 <= read(clock(worker.native_id, 6)) < 0.6, read(clock(os.getpid(), 2)) >= 0.3, read(clock(worker.native_id, 2)), read(clock(os.getpid(), 3)), read(clock(1 << 20, 2))]
+    go.set()
+    worker.join()
+    pid = os.fork()
+    if pid == 0:
+        while time.process_time() < 0.5:
+            pass
+        os._exit(0)
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    said += [0.5 <= read(clock(pid, 2)) < 1, read(clock(pid, 6))]
+    os.wait()
+    said.append(read(clock(pid, 2)))
+    stop = []
+    def spins():
+        while not stop:
+            pass
+    spinner = threading.Thread(target=spins)
+    spinner.start()
+    for which in (2, clock(os.getpid(), 2)):
+        begun = time.process_time()
+        long = (ctypes.c_long * 2)(0, 200000000)
+        said += [libc.syscall(115, which, 0, long, None), time.process_time() - begun >= 0.2]
+    stop.append(1)
+    spinner.join()
+    had = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    os.kill(os.getpid(), signal.SIGUSR1)
+    pid = os.fork()
+    if pid == 0:
+        os.kill(os.getppid(), signal.SIGUSR1)
+        os._exit(0)
+    os.waitpid(pid, 0)
+    said.append(signal.sigwaitinfo([signal.SIGUSR1]).si_pid == os.getpid())
+    signal.pthread_sigmask(signal.SIG_SETMASK, had)
+    return said
+
+
+@check
 def what_is_told_of_lo():
     """Netlink's answers for the one interface there is everywhere, and to what cannot be answered."""
     def ask(kind, flags, body, proto=0):

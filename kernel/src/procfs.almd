@@ -357,12 +357,22 @@ fn node(ino: Int) -> nodes.Node = {
   { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then (if e == 11 and pid_of(ino) != 0 and (p.pid != state.pid() or rights.to_files(p).0 == state.us().euid) then 320 else 365) else mode_of(pid_of(ino), e)), nlink: if kind == nodes.directory() then 2 + threads else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
 }
 
+// A name as the caller finds it: from where chroot put it, unless it lies outside.
+fn seen(path: String) -> String = if not aside.any_root() then path else {
+  let own = aside.first(aside.rooted(), state.pid())
+  let top = if own == 0 then "/" else nodes.path_of(own)
+  if top == "/" then path
+  else if path == top then "/"
+  else if string.starts_with(path, top + "/") then string.drop(path, string.len(top))
+  else path
+}
+
 fn named(d: state.Desc) -> String = {
   if d.kind == state.file_kind() or d.kind == state.dir_kind() then {
-    if d.kind == state.dir_kind() and not is(d.ino) then nodes.path_of(d.ino)
+    if d.kind == state.dir_kind() and not is(d.ino) then seen(nodes.path_of(d.ino))
     else if is(d.ino) then path(d.ino)
-    else if nodes.get(d.ino).nlink <= 0 then "${d.name} (deleted)"
-    else d.name
+    else if nodes.get(d.ino).nlink <= 0 then "${seen(d.name)} (deleted)"
+    else seen(d.name)
   }
   else if d.kind == state.text_kind() and space_of(d.ino) == none then path(d.ino)
   else if d.kind == state.pipe_kind() then "pipe:[${1000000 + d.id}]"
@@ -384,8 +394,8 @@ fn link(ino: Int) -> String = {
   else match space_of(ino) {
     some((name, _, id)) => "${name}:[${id}]",
     none => match e {
-      8 => whose(p).exe,
-      9 => nodes.path_of(whose(p).cwd),
+      8 => seen(whose(p).exe),
+      9 => seen(nodes.path_of(whose(p).cwd)),
       _ => "/",
     },
   }
@@ -455,7 +465,8 @@ fn stat_line(t: Int) -> String = {
   let s = state.space(p.space)
   let kin = aside.row(aside.children_spent(), p.pid)
   let tty = pty.terminal_of(p.pid)
-  let ticks = [p.spent, p.served, list.first(kin) ?? 0, list.get(kin, 1) ?? 0] |> list.map((ns) => int.to_string(ns / 10000000)) |> list.join(" ")
+  let (own, kernel) = if t == p.pid then (p.spent, p.served) else state.thread_time(state.thread(t))
+  let ticks = [own, kernel, list.first(kin) ?? 0, list.get(kin, 1) ?? 0] |> list.map((ns) => int.to_string(ns / 10000000)) |> list.join(" ")
   let front = "${t} (${short(t)}) ${letter(t)} ${p.ppid} ${p.pgid} ${p.sid} ${if tty < 0 then "0 -1" else "${136 * 256 + tty} ${pty.get(tty).group}"} ${if letter(t) == "Z" then 4194308 else 4194304} 0 0 0 0 ${ticks} 20 0 ${int.max(list.len(state.threads_of(p.pid)), 1)} 0 ${p.born / 10000000}"
   front + " ${mapped(p) * 1024} ${resident(p) / 4} 18446744073709551615 ${s.floor} ${s.floor} ${s.stack + state.STACK_ROOM} 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 ${s.floor} ${s.brk} ${s.brk} 0 0 0 0 ${p.code}\n"
 }
@@ -470,7 +481,7 @@ fn maps(p: state.Proc) -> String = state.space(p.space).areas |> list.map(mappin
 fn mapping(a: areas.Area) -> String = {
   let file = areas.is(a, areas.FILE)
   let line = "${hex(a.lo, 8)}-${hex(a.hi, 8)} ${areas.letters(a)} ${hex(if file then a.off else 0, 8)} ${if file then "08:01" else "00:00"} ${if file then a.ino else 0} "
-  (if a.name == "" then line else string.pad_end(line, 73, " ") + a.name) + "\n"
+  (if a.name == "" then line else string.pad_end(line, 73, " ") + (if file then seen(a.name) else a.name)) + "\n"
 }
 
 fn forked(p: state.Proc) -> Bool =

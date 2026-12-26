@@ -1540,6 +1540,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   // The time since a process last left its program, while the kernel saw to it.
   var left_at = 0
   var for_whom = 0
+  var by_whom = 0
   var inside = 0
   let tracing = env.get("NAUTRA_KERNEL_TRACE") != none
   state.silence(keep_to != "")
@@ -1646,6 +1647,9 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         clock()!
         let ran = state.us()
         if for_whom != ran.pid and inside > 0 and state.proc(for_whom).pid != 0 then state.put_proc({ ...state.proc(for_whom), served: state.proc(for_whom).served + inside })
+        if inside > 0 then state.worked(by_whom, 0, inside)
+        state.worked(now.tid, state.mono() - begin, 0)
+        by_whom = now.tid
         state.put_proc({ ...ran, spent: ran.spent + state.mono() - begin, served: ran.served + (if for_whom == ran.pid then inside else 0) })
         inside = 0
         for_whom = ran.pid
@@ -1752,6 +1756,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                 if state.space(held).users > 1 and not pool.can(START) then settled(regs, -12, nr)
                 else {
                   let me = state.tid()
+                  state.comes_first(state.me())
+                  state.begins_program()
                   for other in state.threads_of(state.pid()) {
                     if other != me then files.loosened(other)
                     if other != me then rights.thread_gone(other)
