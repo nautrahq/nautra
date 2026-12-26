@@ -493,7 +493,8 @@ fn forked(p: state.Proc) -> Bool =
 // How many spaces show what an area does: those that map its object too, or, for
 // one of the process's own, the others that a fork left the same pages with.
 fn shown_by(p: state.Proc, a: areas.Area, forks: Bool) -> Int =
-  if not areas.is(a, areas.SHARED) then (if forks then 2 else 1)
+  // Pages that are locked were made its own as they were.
+  if not areas.is(a, areas.SHARED) then (if forks and not areas.is(a, areas.LOCKED) then 2 else 1)
   else state.all_spaces() |> list.filter((s) => list.any(state.space(s).areas, (b) => areas.is(b, areas.SHARED) and areas.is(a, areas.FILE) == areas.is(b, areas.FILE) and b.ino == a.ino)) |> list.len
 
 fn smaps(p: state.Proc) -> String = {
