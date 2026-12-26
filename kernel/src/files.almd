@@ -54,6 +54,7 @@ fn let_go(d: Int) -> Unit = {
     state.stir()
     locks.dropped(d, v)
     owners.gone(d)
+    if v.kind == state.text_kind() then told(v, if writes(v) then 8 else 16)
     if v.kind == state.file_kind() then {
       if writes(v) then {
         vfs.saved(v.dir, vfs.base(v.name), v.ino)
@@ -157,13 +158,14 @@ fn share_all(from: Int, to: Int) -> Unit =
 
 // Something happened to an open file, for whoever watches it.
 fn told(v: state.Desc, mask: Int) -> Unit =
-  if nodes.watched() and v.ino != 0 and not procfs.is(v.ino) then nodes.told(v.dir, vfs.base(v.name), v.ino, mask, 0)
+  if nodes.watched() and v.ino != 0 then nodes.told(if procfs.is(v.ino) then -1 else v.dir, vfs.base(v.name), v.ino, mask, 0)
 
 fn moved(d: Int, at: Int) -> Unit = state.put_desc(d, { ...state.desc(d), at: at })
 
 effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = {
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
+  else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
   else if not user.takes(m, buf, count) then -14
   else if v.kind == state.file_kind() then {
     if not reads(v) then -9
@@ -184,6 +186,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
     let from = if at >= 0 then at else v.at
     let n = int.max(int.min(count, bytes.len(v.text) - from), 0)
     user.copy_in(m, buf, v.text, from, n)
+    if n > 0 then told(v, 1)
     if at < 0 then moved(d, from + n)
     n
   }
@@ -224,7 +227,6 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
   }
   else if v.kind == state.event_kind() then event_read(v, m, buf, count)
   else if v.kind == state.timer_kind() then timer_read(v, m, buf, count)
-  else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
   else if v.kind == state.signal_kind() then signal_read(v, m, buf, count)
   else if v.kind == state.master_kind() then pty.read_master(v.id, m, buf, count)
   else if v.kind == state.slave_kind() then pty.read_slave(v.id, m, buf, count, int.band(v.flags, state.nonblock()) == 0)
@@ -341,9 +343,16 @@ fn notice_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
     var at = 0
     var left = waiting
     var full = false
+    var bad = false
     while left != [] and not full {
       let one = list.get(left, 0) ?? bytes.new()
       if at + bytes.len(one) > count then full = true
+      // One that finds no memory is lost, and so are those before it.
+      else if not user.takes(m, buf + at, bytes.len(one)) then {
+        bad = true
+        full = true
+        left = list.drop(left, 1)
+      }
       else {
         user.copy_in(m, buf + at, one, 0, bytes.len(one))
         at = at + bytes.len(one)
@@ -351,7 +360,7 @@ fn notice_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
       }
     }
     state.put_queue(v.id, left)
-    if at == 0 then -22 else at
+    if bad then -14 else if at == 0 then -22 else at
   }
 }
 
@@ -453,6 +462,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   }
   else if v.kind == state.master_kind() then pty.type_in(v.id, bytes.slice(src, from, from + count))
   else if v.kind == state.slave_kind() then pty.print(v.id, bytes.slice(src, from, from + count))
+  else if v.kind == state.notice_kind() then -9
   else -22
 }
 

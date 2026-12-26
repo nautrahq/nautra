@@ -2129,6 +2129,58 @@ def what_a_closed_connection_leaves():
 
 
 @check
+def what_watchers_of_files_are_told():
+    """Which events inotify gives for calls that Linux tells of in ways of its own."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    d = tempfile.mkdtemp()
+    said = []
+    fd = libc.inotify_init1(os.O_NONBLOCK)
+    def watch(path, mask=0xfff):
+        n = libc.inotify_add_watch(fd, os.fsencode(path), ctypes.c_uint32(mask))
+        return n if n >= 0 else errno.errorcode[ctypes.get_errno()]
+    def events():
+        out = []
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            return out
+        while data:
+            number, mask, _, length = struct.unpack_from("iIII", data)
+            out.append((number, hex(mask), data[16:16 + length].rstrip(b"\0").decode()))
+            data = data[16 + length:]
+        return out
+    file = os.path.join(d, "file")
+    with open(file, "w") as f:
+        f.write("#!/bin/true\n")
+    os.chmod(file, 0o755)
+    os.mkdir(os.path.join(d, "inner"))
+    said += [watch(d), watch(file), watch(os.path.join(d, "inner")), watch(d, 0x1001), failure(os.write, fd, b"1234")]
+    for what in (
+        lambda: os.listdir(d), lambda: os.rmdir(os.path.join(d, "inner")), lambda: os.utime(file, (1, 2)),
+        lambda: os.close(os.open(file, os.O_WRONLY | os.O_TRUNC)), lambda: os.truncate(file, 9), lambda: os.chmod(file, 0o700),
+    ):
+        what()
+        said.append(events())
+    with open(file, "w") as f:
+        f.write("#!/bin/true\n")
+    events()
+    subprocess.run([file])
+    said.append(events())
+    kept = os.open(file, os.O_RDWR)
+    os.unlink(file)
+    os.ftruncate(kept, 3)
+    os.fchmod(kept, 0o600)
+    said.append(events())
+    os.close(kept)
+    said.append(events())
+    watch("/proc/self/comm")
+    with open("/proc/self/comm") as f:
+        f.read(1)
+    said.append(events())
+    return said
+
+
+@check
 def what_a_unix_stream_joins():
     """Bytes of two messages are received as one, but not across files that came
     with one of them; files sent with no bytes are gone; an end that reads no more

@@ -325,8 +325,10 @@ fn unlink(dir: Int, name: String, directory: Bool, now: Int) -> Int = {
     nodes.put(ino, { ...nodes.get(ino), ctime: now })
     touched(dir, now)
     if not directory then nodes.told(-1, "", ino, 4, 0)
-    nodes.told(dir, name, ino, 512, 0)
+    if not directory then nodes.told(dir, name, ino, 512, 0)
     nodes.forget(ino)
+    // A directory is told of itself first, if nobody has it open.
+    if directory then nodes.told(dir, name, ino, if nodes.has(ino) then 512 else 512 + 1073741824, 0)
     if host != "" then {
       mirror.put(mirror.Removed(host, directory))
     }
