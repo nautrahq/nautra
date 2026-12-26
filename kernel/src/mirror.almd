@@ -1,9 +1,12 @@
+import self.nodes
 import fs
 
 
 type Work =
   | Folder(String)
   | Written(String, Bytes)
+  // What a file has more than the so many bytes that the host's copy had.
+  | Longer(String, Int, Int)
   | Removed(String, Bool)
   | Moved(String, String)
 
@@ -18,6 +21,14 @@ fn waiting() -> Bool = WORK != []
 effect fn carried(w: Work) -> Result[Unit, String] = match w {
   Folder(at) => fs.mkdir_p(at),
   Written(at, data) => fs.write_bytes(at, data),
+  Longer(at, ino, had) => {
+    // The host's copy may have been taken away or changed meanwhile.
+    let there = match fs.stat(at) {
+      ok(s) => s.size,
+      err(_) => -1,
+    }
+    if there == had then fs.append_bytes(at, nodes.read(ino, had, nodes.get(ino).size - had)) else fs.write_bytes(at, nodes.contents(ino))
+  },
   Removed(at, all) => if all then fs.remove_all(at) else fs.remove(at),
   Moved(from, to) => fs.rename(from, to),
 }

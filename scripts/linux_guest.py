@@ -420,6 +420,29 @@ stage = (re.findall(r"nautra apply ([0-9a-f]{12})", err) or [""])[0]
 expect("a Linux image changes a staged directory's copy", (code, out) == (0, "after\n") and "3 changes waiting" in err and (work / "project/edit.txt").read_text() == "before", (code, out, err))
 applied = subprocess.run([nautra, "apply", stage], env=env, capture_output=True, text=True)
 expect("and the changes are applied", applied.returncode == 0 and sorted(p.name for p in (work / "project").iterdir()) == ["edit.txt", "new.txt"] and (work / "project/edit.txt").read_text() == "after\n", applied.stderr)
+# What a program wrote is this machine's, however it ends and whatever it left open.
+(work / "left").mkdir()
+opened = "import ctypes, mmap, os, signal, time\nf = os.open('/left/' + NAME, os.O_CREAT | os.O_RDWR)\nos.write(f, b'x' * 9000)\n"
+ends = {
+    "exits": "os._exit(0)",
+    "is killed": "os.kill(os.getpid(), signal.SIGABRT)",
+    "leaves it to a child": "os.fork() or time.sleep(60)\nos._exit(0)",
+    "wrote where it was mapped": "m = mmap.mmap(f, 9000)\nm[:9] = b'by a page'\nos._exit(0)",
+    "named it anew": "os.rename('/left/' + NAME, '/left/' + NAME + ' ')\nos.rename('/left/' + NAME + ' ', '/left/' + NAME)\nos.write(f, b'end')\nos._exit(0)",
+    "swapped it for another": "open('/left/other', 'w').write('the other')\nctypes.CDLL(None).renameat2(-100, b'/left/other', -100, ('/left/' + NAME).encode(), 2)\nos._exit(0)",
+}
+wanted = {"wrote where it was mapped": b"by a page" + b"x" * 8991, "named it anew": b"x" * 9000 + b"end", "swapped it for another": b"the other"}
+for how, end in ends.items():
+    code, out, err, _ = run("-v", f"{work / 'left'}:/left", image, "python3", "-c", f"NAME = {how!r}\n" + opened + end)
+    found = (work / "left" / how).read_bytes()
+    expect(f"a file is written back when the program that has it open {how}", found == wanted.get(how, b"x" * 9000), (code, err, len(found), found[:12]))
+going = subprocess.Popen([nautra, "run", "--linux", "-v", f"{work / 'left'}:/left", image, "python3", "-c", "NAME = 'goes on'\n" + opened + "time.sleep(60)"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+until = time.time() + 40
+while time.time() < until and not ((work / "left/goes on").exists() and (work / "left/goes on").stat().st_size == 9000):
+    time.sleep(0.2)
+going.kill()
+going.wait()
+expect("and while it goes on", (work / "left/goes on").read_bytes() == b"x" * 9000, (work / "left/goes on").stat().st_size)
 drawn = [run(image, "sh", "-c", "cat /tmp/left; echo mine > /tmp/left; head -c 16 /dev/urandom | sha256sum; python3 -c 'import random; print(random.random())'")[:2] for _ in range(2)]
 expect("two of them share neither random numbers nor files", all(code == 0 for code, _ in drawn) and "mine" not in drawn[0][1] + drawn[1][1] and not set(drawn[0][1].split()[:1] + drawn[0][1].split()[2:]) & set(drawn[1][1].split()), drawn)
 tool = ["python3", "-c", "import json, random, sys; exec(json.load(sys.stdin)['code'])"]

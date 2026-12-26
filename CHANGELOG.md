@@ -23,6 +23,13 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- **Writes could be lost** in a Linux guest: a file under `-v` that a program
+  still had open was left empty on this machine when the run ended, unless it
+  had asked for it with `fsync`. So was one it wrote through a mapping, or gave
+  another name while it was open. What was written now goes to this machine
+  however the run ends, and about once a second while the file stays open.
+- Two files under `-v` that a Linux guest swapped (`RENAME_EXCHANGE`) were not
+  swapped on this machine.
 - A Linux guest in the browser that closed a port and listened on it again got
   no more connections there.
 - A value in an `--env-file` lost the spaces at its end. It is the rest of its

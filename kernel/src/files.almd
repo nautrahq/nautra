@@ -57,7 +57,7 @@ fn let_go(d: Int) -> Unit = {
     if v.kind == state.text_kind() then told(v, if writes(v) then 8 else 16)
     if v.kind == state.file_kind() then {
       if writes(v) then {
-        vfs.saved(v.dir, vfs.base(v.name), v.ino)
+        let _ = vfs.given_out(v.ino)
       }
       told(v, if writes(v) then 8 else 16)
       nodes.release(v.ino)

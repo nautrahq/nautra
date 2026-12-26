@@ -36,6 +36,7 @@ fn unmounted() -> Unit = {
 
 fn mount(ino: Int, host: String, readonly: Bool) -> Unit = {
   MOUNTS = MOUNTS + [{ ino: ino, host: host, readonly: readonly }]
+  if host != "" and not readonly then nodes.followed()
 }
 
 fn proc_at() -> Int = PROC
@@ -285,6 +286,25 @@ fn saved(dir: Int, name: String, ino: Int) -> Unit = {
   if host != "" and nodes.child(dir, name) == ino then mirror.put(mirror.Written(host, nodes.contents(ino)))
 }
 
+// A file's bytes go to the host, under each name it has there, if they changed
+// since they last did: only what was added, where nothing else changed. How many
+// bytes that is.
+fn given_out(ino: Int) -> Int = match map.get(nodes.UNSAVED, ino) {
+  none => 0,
+  some(from) => {
+    let size = nodes.get(ino).size
+    let hosts = nodes.places(ino) |> list.map(((dir, name)) => host_path(dir, name)) |> list.filter((h) => h != "")
+    let added = map.get(nodes.GIVEN, ino) == some(from) and from < size
+    for h in hosts {
+      mirror.put(if added then mirror.Longer(h, ino, from) else mirror.Written(h, nodes.contents(ino)))
+    }
+    nodes.given(ino, if hosts == [] then -1 else size)
+    list.len(hosts) * (if added then size - from else size)
+  },
+}
+
+fn all_given_out() -> Int = list.fold(nodes.unsaved(), 0, (sum, ino) => sum + given_out(ino))
+
 fn made(dir: Int, name: String, n: nodes.Node, now: Int) -> Int = {
   let p = rights.filer()
   let above = nodes.get(dir)
@@ -317,7 +337,10 @@ fn create(dir: Int, name: String, n: nodes.Node, now: Int) -> Result[Int, Int] =
     let host = host_path(dir, name)
     if host != "" then {
       if n.kind == nodes.directory() then mirror.put(mirror.Folder(host))
-      else if n.kind == nodes.regular() then mirror.put(mirror.Written(host, bytes.new()))
+      else if n.kind == nodes.regular() then {
+        mirror.put(mirror.Written(host, bytes.new()))
+        nodes.given(ino, 0)
+      }
     }
     ok(ino)
   }
@@ -423,6 +446,10 @@ fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
     touched(b.dir, now)
     moved(a, b, now)
     moved(b, a, now)
+    let (one, two) = (host_path(a.dir, a.name), host_path(b.dir, b.name))
+    if one != "" and two != "" then for (from, to) in [(one, one + ".nautra-swapped"), (two, one), (one + ".nautra-swapped", two)] {
+      mirror.put(mirror.Moved(from, to))
+    }
     0
   }
   else if other and nodes.count(b.ino) > 0 then 39
