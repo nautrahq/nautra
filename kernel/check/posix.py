@@ -1581,6 +1581,9 @@ def a_woken_thread_runs_before_it_is_stopped_again():
     word = ctypes.c_int.from_buffer(page)
     # Lets the other go and stops it again at once, over and over: it has to see
     # the word let go some time, as it does where the woken one is run first.
+    # Both are on one processor, as in nautra: with several, Linux wakes the other
+    # on one that slept, and by then the word is taken back.
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     pid = os.fork()
     if pid == 0:
         seen = 0
