@@ -8,19 +8,19 @@ accept_bind_test 248
 access_test 18
 affinity_test 0
 ~ AffinityTest.SetAffinityOtherUidRequiresCapSysNice
-- AffinityTest.ConsistentWithProcCpuInfo   ?
-- AffinityTest.ConsistentWithProcStat   ?
-- AffinityTest.LargeCpuMask   ?
-- AffinityTest.NewThread   ?
-- AffinityTest.Sanity   ?
-- AffinityTest.SchedGetAffinityImplemented   ?
-- AffinityTest.SchedGetAffinityInvalidPID   ?
-- AffinityTest.SchedSetAffinityInvalidPID   ?
-- AffinityTest.SchedSetAffinityInvalidSize   ?
-- AffinityTest.SchedSetAffinityNonexistentCPUDropped   ?
-- AffinityTest.SchedSetAffinityOnlyNonexistentCPUFails   ?
-- AffinityTest.SchedSetAffinityZeroMask   ?
-- AffinityTest.SmallCpuMask   ?
+- AffinityTest.ConsistentWithProcCpuInfo one CPU is shown, and it takes more
+- AffinityTest.ConsistentWithProcStat one CPU is shown, and it takes more
+- AffinityTest.LargeCpuMask one CPU is shown, and it takes more
+- AffinityTest.NewThread one CPU is shown, and it takes more
+- AffinityTest.Sanity one CPU is shown, and it takes more
+- AffinityTest.SchedGetAffinityImplemented one CPU is shown, and it takes more
+- AffinityTest.SchedGetAffinityInvalidPID one CPU is shown, and it takes more
+- AffinityTest.SchedSetAffinityInvalidPID one CPU is shown, and it takes more
+- AffinityTest.SchedSetAffinityInvalidSize one CPU is shown, and it takes more
+- AffinityTest.SchedSetAffinityNonexistentCPUDropped one CPU is shown, and it takes more
+- AffinityTest.SchedSetAffinityOnlyNonexistentCPUFails one CPU is shown, and it takes more
+- AffinityTest.SchedSetAffinityZeroMask one CPU is shown, and it takes more
+- AffinityTest.SmallCpuMask one CPU is shown, and it takes more
 aio_test 18
 alarm_test 5
 bad_test 2
@@ -30,14 +30,10 @@ capabilities_test 13
 chdir_test 4
 chmod_test 19
 chown_test 30
-chroot_test 9
-- ChrootTest.ProcMemSelfFdsNoEscapeProcOpen   ?
-- ChrootTest.ProcMemSelfMapsNoEscapeProcOpen   ?
+chroot_test 11
 clock_getres_test 1
-clock_gettime_test 8
-- ClockGettime.CputimeId   ?
-clock_nanosleep_test 16
-- ClockNanosleepProcessTest.SleepFiveSeconds   ?
+clock_gettime_test 9
+clock_nanosleep_test 17
 close_range_test 14
 concurrency_test 2
 ~ ConcurrencyTest.MultiProcessConcurrency
@@ -51,9 +47,8 @@ dup_test 10
 epoll_test 37
 eventfd_test 9
 exceptions_test 1
-exec_binary_test 43
-- ElfTest.ProcMemFdAcrossExecuteOnlyExec   ?
-exec_test 18
+exec_binary_test 44
+exec_test 19
 ~ ExecStateTest.*
 ~ ExecTest.ACLExecuteOnlyBinary
 ~ ExecTest.Basic
@@ -76,7 +71,6 @@ exec_test 18
 ~ ExecTest.OneArg
 ~ ExecTest.OneArgOneEnv
 ~ ExecTest.OneEnv
-~ ExecTest.ReadProcMemAfterExecFromChild
 ~ ExecTest.RunningBinaryIsNotWritable
 ~ ExecTest.SGIDExecGainsGID
 ~ ExecTest.SUIDExecDoesntGainUIDWithNoNewPrivs
@@ -106,8 +100,7 @@ exec_test 18
 exit_test 6
 fadvise64_test 4
 fallocate_test 11
-fault_test 1
-- TaggedAddressesTest.MemoryFault   ?
+fault_test 2
 fchdir_test 5
 fcntl_test 96
 fifo_test 7
@@ -122,7 +115,7 @@ fork_test 11
 ~ CloneTest.CloneParent
 ~ CloneTest.CloneParentInitProcessFails
 ~ CloneTest.CloneParentOrThreadWithExitSignalFails
-- ForkTest.Affinity   ?
+- ForkTest.Affinity one CPU is shown, and it takes more
 fpsig_fork_test 1
 fsync_test 6
 futex_test 69
@@ -140,20 +133,18 @@ itimer_test 2
 kill_test 12
 link_test 25
 lseek_test 22
-- LseekTest.SeekDataAndSeekHoleMmapFaultTmpfs   ?
+- LseekTest.SeekDataAndSeekHoleMmapFaultTmpfs a page of a hole that was only read is still a hole
 madvise_test 19
 membarrier_test 4
 memfd_test 21
 mincore_test 3
-- MincoreTest.DirtyAnonPagesAreResident   ?
-- MincoreTest.UnalignedLengthSucceedsAndIsRoundedUp   ?
+- MincoreTest.DirtyAnonPagesAreResident memory of a program's own is not told apart by whether it was touched
+- MincoreTest.UnalignedLengthSucceedsAndIsRoundedUp memory of a program's own is not told apart by whether it was touched
 mkdir_test 7
 mknod_test 11
 mlock_test 20
-mmap_eternal_test 0
-- MmapEternalTest.PageTableLeak   ?
-mmap_test 119
-- MMapTest.NoProtExecDeath   ?
+mmap_eternal_test 1
+mmap_test 120
 mount_test 1
 mq_test 13
 mremap_test 36
@@ -174,13 +165,13 @@ packet_mmap_test 0
 ~ PacketMmapTest.SetRingAfterMapAndUnmap
 ~ PacketMmapTest.SetRingTwiceAndResetBeforeMmap
 ~ PacketMmapTest.SetVersion
-- PacketMmapTest.Basic   ?
-- PacketMmapTest.ConcurrentReadWrite   ?
-- PacketMmapTest.FillBlocks   ?
-- PacketMmapTest.RawPacket   ?
-- PacketMmapTest.SetRXRingFailsBadRequests   ?
-- PacketMmapTest.SetRingAfterMmapFails   ?
-- PacketMmapTest.ZeroSizeRing   ?
+- PacketMmapTest.Basic there are no raw or packet sockets
+- PacketMmapTest.ConcurrentReadWrite there are no raw or packet sockets
+- PacketMmapTest.FillBlocks there are no raw or packet sockets
+- PacketMmapTest.RawPacket there are no raw or packet sockets
+- PacketMmapTest.SetRXRingFailsBadRequests there are no raw or packet sockets
+- PacketMmapTest.SetRingAfterMmapFails there are no raw or packet sockets
+- PacketMmapTest.ZeroSizeRing there are no raw or packet sockets
 pause_test 1
 personality_test 2
 ~ PersonalityTest.ChildPersonalityDoesNotAffectParent
@@ -213,10 +204,9 @@ pidfd_test 6
 ~ PidfdTest.WaitMultipleStates
 ~ PidfdTest.WaitNonblock
 ~ PidfdTest.WaitSingleState
-pipe_test 150
-- Pipes/PipeTest.PipeFdCount/*   ?
+pipe_test 156
 poll_test 25
-posix_acl_test 1
+posix_acl_test 3
 ~ All/PosixACLTest.AccessACLUpdatesMode/Tmpfs
 ~ All/PosixACLTest.ChmodUpdate/Tmpfs
 ~ All/PosixACLTest.ClearDefaultACLNonOwner/Tmpfs
@@ -246,17 +236,14 @@ posix_acl_test 1
 ~ All/PosixACLTest.SetGetAccessACL/Tmpfs
 ~ All/PosixACLTest.SetGetDefaultACLOnDir/Tmpfs
 ~ All/PosixACLTest.UserObjLocksSelfOutEnforcement/Tmpfs
-- All/PosixACLTest.SetACLIncompleteHeader/Tmpfs   ?
-- All/PosixACLTest.SetACLNonWholeNumberEntries/Tmpfs   ?
 ppoll_test 9
 prctl_setuid_test 3
 ~ PrctlKeepCapsSetuidTest.SetUidKeepCaps
 ~ PrctlKeepCapsSetuidTest.SetUidNoKeepCaps
-prctl_test 11
+prctl_test 12
 ~ PrctlTest.OrphansReparentedToSubreaper
-- PrctlTest.TaggedAddrCtrl   ?
 pread64_test 11
-- Pread64Test.Overflow   ?
+- Pread64Test.Overflow a file is 16 TiB long at most, as on ext4
 preadv2_test 10
 preadv_test 2
 priority_test 9
@@ -269,9 +256,9 @@ proc_net_unix_test 9
 proc_pid_coredump_test 5
 proc_pid_oomscore_test 4
 proc_pid_smaps_test 4
-- ProcPidSmapsTest.ForkCopyOnWrite   ?
-- ProcPidSmapsTest.ForkCopyOnWriteLocked   ?
-proc_test 140
+- ProcPidSmapsTest.ForkCopyOnWrite who shares a page after a fork is not counted by the page
+- ProcPidSmapsTest.ForkCopyOnWriteLocked who shares a page after a fork is not counted by the page
+proc_test 142
 ~ ProcPidFile.*
 ~ SelfAndNumericPid/ProcSelfMapsMmapFileTest.*
 ~ ProcPidMem.SameUser
@@ -279,9 +266,7 @@ proc_test 140
 ~ ProcSelfMaps.AnonNamePrivateAnon
 ~ ProcSelfMaps.AnonNameSharedAnon
 ~ ProcTask.VerifyTaskChildren
-- ProcSelfAuxv.EntryPresence   ?
-- ProcSelfFd.GetdentsDuplicates   ?
-- ProcSelfFdInfo.GetdentsDuplicates   ?
+- ProcSelfAuxv.EntryPresence there is no vDSO
 process_vm_read_write_test 51
 processes_test 7
 pselect_test 11
@@ -319,7 +304,7 @@ socket_abstract_non_blocking_test 18
 socket_abstract_test 1390
 ~ AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
 ~ AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
-socket_bind_to_device_distribution_test 2
+socket_bind_to_device_distribution_test 4
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/1
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/2
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/3
@@ -332,8 +317,6 @@ socket_bind_to_device_distribution_test 2
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/5
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/6
 ~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/7
-- BindToDeviceTest/BindToDeviceDistributionTest.Udp/0   ?
-- BindToDeviceTest/BindToDeviceDistributionTest.Udp/4   ?
 socket_bind_to_device_sequence_test 14
 ~ BindToDeviceTest/BindToDeviceSequenceTest.BindAndRelease/*
 ~ BindToDeviceTest/BindToDeviceSequenceTest.BindAndReleaseDifferentDevice/*
@@ -366,12 +349,7 @@ socket_inet_loopback_isolated_test 139
 ~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.BindToDeviceReusePort/*
 ~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/*
 ~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyCloseAndBindAgain/UDP
-socket_inet_loopback_test 594
-~ All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Any_ConnectV6Loopback
-~ All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Loopback_ConnectV6Loopback
-- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV4Any_ConnectV4Loopback   ?
-- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV4Loopback_ConnectV4MappedLoopback   ?
-- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Any_ConnectV4Loopback   ?
+socket_inet_loopback_test 599
 socket_ip_tcp_generic_loopback_test 830
 socket_ip_tcp_loopback_non_blocking_test 24
 socket_ip_tcp_loopback_test 294
@@ -400,33 +378,32 @@ socket_ipv4_datagram_based_socket_unbound_loopback_test 0
 ~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastInvalidDrop/[4-5]
 ~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupInvalidIf/[4-5]
 ~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/[4-5]
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefault/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefaultReqn/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddr/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddrGetReqn/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNic/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNicGetReqn/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetShort/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfZero/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastInvalidDrop/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupInvalidIf/[0-3]   ?
-- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefault/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefaultReqn/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddr/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddrGetReqn/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNic/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNicGetReqn/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetShort/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfZero/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastInvalidDrop/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupInvalidIf/[0-3] there are no raw or packet sockets
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/[0-3] there are no raw or packet sockets
 socket_ipv4_udp_unbound_external_networking_test 0
-socket_ipv4_udp_unbound_loopback_nogotsan_test 0
-- IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.*   ?
+socket_ipv4_udp_unbound_loopback_nogotsan_test 4
 socket_ipv4_udp_unbound_loopback_test 72
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropAddr/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropNic/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfAddrSelfConnect/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfNicSelfConnect/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackNoGroup/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToBcastThenReceive/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToMcastThenNoJoinThenNoReceive/*   ?
-- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestMcastReceptionWhenDroppingMemberships/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropAddr/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropNic/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfAddrSelfConnect/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfNicSelfConnect/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackNoGroup/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToBcastThenReceive/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToMcastThenNoJoinThenNoReceive/* there is no interface but lo
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestMcastReceptionWhenDroppingMemberships/* there is no interface but lo
 socket_ipv6_udp_unbound_loopback_test 4
 socket_ipv6_unbound_test 17
 socket_netdevice_test 8
@@ -440,9 +417,7 @@ socket_stream_blocking_local_test 30
 socket_stream_blocking_tcp_test 60
 socket_stream_local_test 84
 socket_stream_nonblock_local_test 6
-socket_stress_test 21
-- AllConnectedSockets/ConnectStressTest.TooManyOpen/*   ?
-- AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/[3-5]   ?
+socket_stress_test 30
 socket_test 10
 socket_unix_dgram_local_test 624
 socket_unix_dgram_non_blocking_test 6
@@ -456,29 +431,25 @@ socket_unix_unbound_filesystem_test 18
 socket_unix_unbound_seqpacket_test 16
 socket_unix_unbound_stream_test 196
 splice_test 29
-stat_test 41
+stat_test 49
 stat_times_test 12
 statfs_test 7
 sticky_test 6
 symlink_test 33
 sync_file_range_test 4
 sysfs_cpu_topology_test 4
-sysinfo_test 9
-- SysinfoTest.UptimeRoundsUp   ?
+sysinfo_test 10
 sysret_test 3
 tcp_socket_test 196
 tgkill_test 3
 timerfd_test 25
-timers_test 9
-- TimerTest.*   ?
-- IntervalTimerTest.AlreadyPendingSignal   ?
-- IntervalTimerTest.RealTimeSignalsAreNotDuplicated   ?
+timers_test 15
 tkill_test 3
 truncate_test 13
 ~ TruncateTest.TruncateNonWriteable
 udp_bind_test 12
 udp_raw_socket_test 0
-- AllInetTests/UdpSocketRawTest.*   ?
+- AllInetTests/UdpSocketRawTest.* there are no raw or packet sockets
 udp_socket_test 164
 uidgid_test 26
 uname_test 2
