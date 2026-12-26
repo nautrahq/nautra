@@ -449,8 +449,9 @@ fn scattered(mut m: Buf, all: List[(Int, Int)], b: Span, n: Int) -> Unit = {
 
 // A socket's messages are each received once, into all of the pieces.
 fn read_socket(mut m: Buf, v: state.Desc, all: List[(Int, Int)]) -> Int = {
-  var b = bytes.buf(int.min(list.fold(all, 0, (acc, (_, len)) => acc + len), 4194304))
-  let got = socks.recv(v.id, b, 0, bytes.len(b), false)
+  let room = int.min(list.fold(all, 0, (acc, (_, len)) => acc + len), 4194304)
+  var b = bytes.buf(room)
+  let got = socks.recv(v.id, b, 0, room, false)
   for d in got.said.fds {
     files.let_go(d)
   }
