@@ -242,6 +242,51 @@ jobs:
       - name: The system calls that pass on Linux and are listed as passing here
         run: python3 scripts/ltp.py target/nautra target/ltp
 
+  gvisor-tests:
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: built
+        with:
+          path: target/gvisor
+          key: gvisor-${{ hashFiles('scripts/build-gvisor.sh', 'scripts/gvisor_plan.py') }}
+      - if: steps.built.outputs.cache-hit != 'true'
+        run: bash scripts/build-gvisor.sh target/gvisor
+
+  gvisor:
+    name: gvisor (${{ matrix.part }})
+    needs: [scope, gvisor-tests]
+    if: needs.scope.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The musl target and its C compiler
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      - name: Built as a release is
+        run: .tools/almide/almide build src/main.almd --release --target-cpu portable --target linux-musl -o target/nautra
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/gvisor
+          key: gvisor-${{ hashFiles('scripts/build-gvisor.sh', 'scripts/gvisor_plan.py') }}
+          fail-on-cache-miss: true
+      - name: gVisor's system call tests, as many as are listed as passing here
+        run: python3 scripts/gvisor.py target/nautra target/gvisor --part ${{ matrix.part }}
+
   cpython:
     name: cpython (${{ matrix.part }})
     needs: scope

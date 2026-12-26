@@ -1,0 +1,492 @@
+# gVisor's system call tests, which scripts/gvisor.py runs: each program with how
+# many of its cases are to pass, and below it the cases that do not. After "~ ": not
+# on Linux in a container either. After "- ": on Linux, but not on nautra, and why.
+# Left out are the programs about what nautra does not have: raw, packet and ping
+# sockets, iptables and landlock.
+accept_bind_stream_test 4
+accept_bind_test 248
+access_test 18
+affinity_test 0
+~ AffinityTest.SetAffinityOtherUidRequiresCapSysNice
+- AffinityTest.ConsistentWithProcCpuInfo   ?
+- AffinityTest.ConsistentWithProcStat   ?
+- AffinityTest.LargeCpuMask   ?
+- AffinityTest.NewThread   ?
+- AffinityTest.Sanity   ?
+- AffinityTest.SchedGetAffinityImplemented   ?
+- AffinityTest.SchedGetAffinityInvalidPID   ?
+- AffinityTest.SchedSetAffinityInvalidPID   ?
+- AffinityTest.SchedSetAffinityInvalidSize   ?
+- AffinityTest.SchedSetAffinityNonexistentCPUDropped   ?
+- AffinityTest.SchedSetAffinityOnlyNonexistentCPUFails   ?
+- AffinityTest.SchedSetAffinityZeroMask   ?
+- AffinityTest.SmallCpuMask   ?
+aio_test 18
+alarm_test 5
+bad_test 2
+bind_test 96
+brk_test 1
+capabilities_test 13
+chdir_test 4
+chmod_test 19
+chown_test 30
+chroot_test 9
+- ChrootTest.ProcMemSelfFdsNoEscapeProcOpen   ?
+- ChrootTest.ProcMemSelfMapsNoEscapeProcOpen   ?
+clock_getres_test 1
+clock_gettime_test 8
+- ClockGettime.CputimeId   ?
+clock_nanosleep_test 16
+- ClockNanosleepProcessTest.SleepFiveSeconds   ?
+close_range_test 14
+concurrency_test 2
+~ ConcurrencyTest.MultiProcessConcurrency
+copy_file_range_test 25
+creat_test 3
+deleted_test 5
+dev_test 15
+~ DevTest.OpenDevFuse
+~ DevTest.ReadDevFuseWithoutMount
+dup_test 10
+epoll_test 37
+eventfd_test 9
+exceptions_test 1
+exec_binary_test 43
+- ElfTest.ProcMemFdAcrossExecuteOnlyExec   ?
+exec_test 18
+~ ExecStateTest.*
+~ ExecTest.ACLExecuteOnlyBinary
+~ ExecTest.Basic
+~ ExecTest.CloexecEventfd
+~ ExecTest.CloexecNormalFile
+~ ExecTest.ExecFn
+~ ExecTest.ExecName
+~ ExecTest.ExecNameScript
+~ ExecTest.ExecuteOnlyBinary
+~ ExecTest.FiveArg
+~ ExecTest.FiveEnv
+~ ExecTest.InterpreterScript
+~ ExecTest.InterpreterScriptArgNUL
+~ ExecTest.InterpreterScriptArgSplit
+~ ExecTest.InterpreterScriptArgWhitespace
+~ ExecTest.InterpreterScriptArgvZero
+~ ExecTest.InterpreterScriptArgvZeroAdded
+~ ExecTest.InterpreterScriptArgvZeroRelative
+~ ExecTest.InterpreterScriptTrailingWhitespace
+~ ExecTest.OneArg
+~ ExecTest.OneArgOneEnv
+~ ExecTest.OneEnv
+~ ExecTest.ReadProcMemAfterExecFromChild
+~ ExecTest.RunningBinaryIsNotWritable
+~ ExecTest.SGIDExecGainsGID
+~ ExecTest.SUIDExecDoesntGainUIDWithNoNewPrivs
+~ ExecTest.SUIDExecDoesntGainUIDWithPtracerAttached
+~ ExecTest.SUIDExecDoesntGainUIDWithSharedFSContext
+~ ExecTest.SUIDExecGainsUID
+~ ExecTest.UnlimitedStackRlimit
+~ ExecveatTest.AbsolutePath
+~ ExecveatTest.AbsolutePathWithEmptyPathFlag
+~ ExecveatTest.AbsolutePathWithFDCWD
+~ ExecveatTest.Basic
+~ ExecveatTest.BasicWithCloexecFD
+~ ExecveatTest.BasicWithFDCWD
+~ ExecveatTest.EmptyPathBasic
+~ ExecveatTest.EmptyPathWithDirFD
+~ ExecveatTest.EmptyPathWithoutEmptyPathFlag
+~ ExecveatTest.FDNotADirectory
+~ ExecveatTest.InterpreterScriptWithCloexecDirFD
+~ ExecveatTest.InterpreterScriptWithCloexecFD
+~ ExecveatTest.RelativePathWithEmptyPathFlag
+~ ExecveatTest.SymlinkNoFollowAndEmptyPath
+~ ExecveatTest.SymlinkNoFollowIgnoreSymlinkAncestor
+~ ExecveatTest.SymlinkNoFollowWithNormalFile
+~ ExecveatTest.UnshareFiles
+~ GetpriorityTest.ExecveMaintainsPriority
+~ ProcSelfExe.ChangesAcrossExecve
+exit_test 6
+fadvise64_test 4
+fallocate_test 11
+fault_test 1
+- TaggedAddressesTest.MemoryFault   ?
+fchdir_test 5
+fcntl_test 96
+fifo_test 7
+flock_test 34
+fork_test 11
+~ CloneTest.Clone3AsClone
+~ CloneTest.Clone3Basic
+~ CloneTest.Clone3ClearSighand
+~ CloneTest.Clone3ClearSighandIncompatible
+~ CloneTest.Clone3NewNamespaceWithoutCapSysAdmin
+~ CloneTest.Clone3UnknownFlag
+~ CloneTest.CloneParent
+~ CloneTest.CloneParentInitProcessFails
+~ CloneTest.CloneParentOrThreadWithExitSignalFails
+- ForkTest.Affinity   ?
+fpsig_fork_test 1
+fsync_test 6
+futex_test 69
+getcpu_host_test 2
+getcpu_test 2
+getdents_test 23
+getrandom_test 3
+getrusage_test 5
+inotify_test 85
+ioctl_test 41
+~ IoctlTest.FIOASYNCHandlesFuseFD
+itimer_test 2
+~ ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyActive
+~ ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyIdle
+kill_test 12
+link_test 25
+lseek_test 22
+- LseekTest.SeekDataAndSeekHoleMmapFaultTmpfs   ?
+madvise_test 19
+membarrier_test 4
+memfd_test 21
+mincore_test 3
+- MincoreTest.DirtyAnonPagesAreResident   ?
+- MincoreTest.UnalignedLengthSucceedsAndIsRoundedUp   ?
+mkdir_test 7
+mknod_test 11
+mlock_test 20
+mmap_eternal_test 0
+- MmapEternalTest.PageTableLeak   ?
+mmap_test 119
+- MMapTest.NoProtExecDeath   ?
+mount_test 1
+mq_test 13
+mremap_test 36
+msgqueue_test 36
+msync_test 110
+munmap_test 3
+open_create_test 17
+open_test 43
+openat2_test 38
+packet_mmap_test 0
+~ PacketMMmapTest.GetPacketHdrLen
+~ PacketMmapTest.BasicV2
+~ PacketMmapTest.ConcurrentSetRing
+~ PacketMmapTest.ConcurrentTeardownAndMmap
+~ PacketMmapTest.MmapCopy
+~ PacketMmapTest.PacketReserve
+~ PacketMmapTest.PacketStatistics
+~ PacketMmapTest.SetRingAfterMapAndUnmap
+~ PacketMmapTest.SetRingTwiceAndResetBeforeMmap
+~ PacketMmapTest.SetVersion
+- PacketMmapTest.Basic   ?
+- PacketMmapTest.ConcurrentReadWrite   ?
+- PacketMmapTest.FillBlocks   ?
+- PacketMmapTest.RawPacket   ?
+- PacketMmapTest.SetRXRingFailsBadRequests   ?
+- PacketMmapTest.SetRingAfterMmapFails   ?
+- PacketMmapTest.ZeroSizeRing   ?
+pause_test 1
+personality_test 2
+~ PersonalityTest.ChildPersonalityDoesNotAffectParent
+~ PersonalityTest.PersonalityIsInheritable
+~ PersonalityTest.SetBSD
+~ PersonalityTest.SetMultiple
+~ PersonalityTest.SetShortInode
+~ PersonalityTest.SetThenUnset
+~ PersonalityTest.SetWholeSeconds
+pidfd_test 6
+~ PidfdTest.Clone3InvalidFdAddrFails
+~ PidfdTest.Epoll
+~ PidfdTest.FasyncIsUnsupported
+~ PidfdTest.GetfdFailsWhenUnprivileged
+~ PidfdTest.GetfdInvalidFlags
+~ PidfdTest.GetfdUnknown
+~ PidfdTest.GetfdWorks
+~ PidfdTest.InvalidPidfd
+~ PidfdTest.Poll
+~ PidfdTest.ProcPidFdinfoIsNotAPidfd
+~ PidfdTest.ProcPidStatusIsNotAPidfd
+~ PidfdTest.SendSignalRejection
+~ PidfdTest.SendSignalToDeadChildFails
+~ PidfdTest.SendSignalToPausedChildFailsWhenUnprivileged
+~ PidfdTest.SendSignalToStartingTaskRace
+~ PidfdTest.SendSignalToStoppedChildSucceeds
+~ PidfdTest.SendSignalToZombieSucceeds
+~ PidfdTest.WaitChildReapedViaPidfdFails
+~ PidfdTest.WaitChildReapedViaWaitpidFails
+~ PidfdTest.WaitMultipleStates
+~ PidfdTest.WaitNonblock
+~ PidfdTest.WaitSingleState
+pipe_test 150
+- Pipes/PipeTest.PipeFdCount/*   ?
+poll_test 25
+posix_acl_test 1
+~ All/PosixACLTest.AccessACLUpdatesMode/Tmpfs
+~ All/PosixACLTest.ChmodUpdate/Tmpfs
+~ All/PosixACLTest.ClearDefaultACLNonOwner/Tmpfs
+~ All/PosixACLTest.DefaultACLInheritance/Tmpfs
+~ All/PosixACLTest.DefaultACLOnFileFails/Tmpfs
+~ All/PosixACLTest.GetAccessACLNoData/Tmpfs
+~ All/PosixACLTest.GetAccessACLSize/Tmpfs
+~ All/PosixACLTest.ListAndRemoveAccessACL/Tmpfs
+~ All/PosixACLTest.MinimalAccessACLFoldsToMode/Tmpfs
+~ All/PosixACLTest.NamedGroupEnforcement/Tmpfs
+~ All/PosixACLTest.NamedUserEnforcement/Tmpfs
+~ All/PosixACLTest.NamedUserLocksSelfOutEnforcement/Tmpfs
+~ All/PosixACLTest.RemoveACLClearsSGID/Tmpfs
+~ All/PosixACLTest.RemoveACLUpdatesCTime/Tmpfs
+~ All/PosixACLTest.SetACLClearsSGID/Tmpfs
+~ All/PosixACLTest.SetACLEmpty/Tmpfs
+~ All/PosixACLTest.SetACLEmptyHeaderOnly/Tmpfs
+~ All/PosixACLTest.SetACLInvalidPermissionBits/Tmpfs
+~ All/PosixACLTest.SetACLMultipleObj/Tmpfs
+~ All/PosixACLTest.SetACLNoMask/Tmpfs
+~ All/PosixACLTest.SetACLNoObj/Tmpfs
+~ All/PosixACLTest.SetACLNonUniqueID/Tmpfs
+~ All/PosixACLTest.SetACLRequiresOwnership/Tmpfs
+~ All/PosixACLTest.SetACLUpdatesCTime/Tmpfs
+~ All/PosixACLTest.SetAccessACLSymlink/Tmpfs
+~ All/PosixACLTest.SetDefaultACLSymlink/Tmpfs
+~ All/PosixACLTest.SetGetAccessACL/Tmpfs
+~ All/PosixACLTest.SetGetDefaultACLOnDir/Tmpfs
+~ All/PosixACLTest.UserObjLocksSelfOutEnforcement/Tmpfs
+- All/PosixACLTest.SetACLIncompleteHeader/Tmpfs   ?
+- All/PosixACLTest.SetACLNonWholeNumberEntries/Tmpfs   ?
+ppoll_test 9
+prctl_setuid_test 3
+~ PrctlKeepCapsSetuidTest.SetUidKeepCaps
+~ PrctlKeepCapsSetuidTest.SetUidNoKeepCaps
+prctl_test 11
+~ PrctlTest.OrphansReparentedToSubreaper
+- PrctlTest.TaggedAddrCtrl   ?
+pread64_test 11
+- Pread64Test.Overflow   ?
+preadv2_test 10
+preadv_test 2
+priority_test 9
+proc_isolated_test 3
+proc_keys_test 1
+proc_net_tcp_test 10
+proc_net_test 23
+proc_net_udp_test 7
+proc_net_unix_test 9
+proc_pid_coredump_test 5
+proc_pid_oomscore_test 4
+proc_pid_smaps_test 4
+- ProcPidSmapsTest.ForkCopyOnWrite   ?
+- ProcPidSmapsTest.ForkCopyOnWriteLocked   ?
+proc_test 140
+~ ProcPidFile.*
+~ SelfAndNumericPid/ProcSelfMapsMmapFileTest.*
+~ ProcPidMem.SameUser
+~ ProcPidSymlink.SubprocessZombied
+~ ProcSelfMaps.AnonNamePrivateAnon
+~ ProcSelfMaps.AnonNameSharedAnon
+~ ProcTask.VerifyTaskChildren
+- ProcSelfAuxv.EntryPresence   ?
+- ProcSelfFd.GetdentsDuplicates   ?
+- ProcSelfFdInfo.GetdentsDuplicates   ?
+process_vm_read_write_test 51
+processes_test 7
+pselect_test 11
+ptrace_test 18
+~ TraceExec/PtraceExecveTest.*
+pty_test 117
+pwrite64_test 11
+pwritev2_test 11
+read_test 8
+readahead_test 6
+readv_socket_test 23
+readv_test 32
+rename_test 54
+~ RenameTest.SysfsDirectoryToSelf
+~ RenameTest.SysfsFileToSelf
+rlimits_test 3
+rtsignal_test 4
+sched_test 14
+sched_yield_test 1
+seccomp_test 23
+select_test 9
+sendfile_socket_test 6
+sendfile_test 20
+setns_test 8
+~ SetnsTest.ChangeUserNamespaceRejectsCurrentUserNamespace
+shm_test 26
+sigaction_test 10
+sigaltstack_test 3
+~ SigaltstackTest.ResetByExecve
+signalfd_test 19
+sigprocmask_test 11
+sigstop_test 5
+sigtimedwait_test 11
+socket_abstract_non_blocking_test 18
+socket_abstract_test 1390
+~ AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
+~ AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
+socket_bind_to_device_distribution_test 2
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/1
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/2
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/3
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/5
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/6
+~ BindToDeviceTest/BindToDeviceDistributionTest.Tcp/7
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/1
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/2
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/3
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/5
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/6
+~ BindToDeviceTest/BindToDeviceDistributionTest.Udp/7
+- BindToDeviceTest/BindToDeviceDistributionTest.Udp/0   ?
+- BindToDeviceTest/BindToDeviceDistributionTest.Udp/4   ?
+socket_bind_to_device_sequence_test 14
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindAndRelease/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindAndReleaseDifferentDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindToDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindToDeviceAndThenWithoutDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindTwiceWithDeviceFails/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindTwiceWithReuseOnce/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindWithDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindWithReuse/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindWithReuseAddr/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindWithoutDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.BindingWithReuseAndDevice/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.CannotBindTo0AfterMixingReuseAddrAndNotReuseAddr/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.CannotBindTo0AfterMixingReuseAndNotReuse/*
+~ BindToDeviceTest/BindToDeviceSequenceTest.MixingReuseAndNotReuseByBindingToDevice/*
+socket_blocking_ip_test 12
+socket_blocking_local_test 18
+socket_capability_test 1
+socket_data_transfer_stress_test 3
+socket_domain_non_blocking_test 18
+socket_domain_test 588
+~ AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
+~ AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
+socket_filesystem_non_blocking_test 18
+socket_filesystem_test 1390
+~ FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
+~ FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
+socket_inet_loopback_isolated_test 139
+~ All/SocketInetLoopbackIsolatedTest.TCPConnectionReuseAddrConflicts/*
+~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.BindToDeviceReusePort/*
+~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyBindAgain/*
+~ AllFamilies/SocketMultiProtocolInetLoopbackIsolatedTest.DualStackV6AnyCloseAndBindAgain/UDP
+socket_inet_loopback_test 594
+~ All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Any_ConnectV6Loopback
+~ All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Loopback_ConnectV6Loopback
+- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV4Any_ConnectV4Loopback   ?
+- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV4Loopback_ConnectV4MappedLoopback   ?
+- All/SocketInetReusePortTest.UdpPortReuseMultiThread/ListenV6Any_ConnectV4Loopback   ?
+socket_ip_tcp_generic_loopback_test 830
+socket_ip_tcp_loopback_non_blocking_test 24
+socket_ip_tcp_loopback_test 294
+~ AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
+~ AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
+socket_ip_tcp_udp_generic_loopback_test 24
+socket_ip_udp_loopback_non_blocking_test 12
+socket_ip_udp_loopback_test 524
+~ AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/*
+~ AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/*
+socket_ip_unbound_test 80
+socket_ipv4_datagram_based_socket_unbound_loopback_test 0
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupNoIf/*
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefault/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefaultReqn/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddr/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddrGetReqn/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNic/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNicGetReqn/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetShort/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfZero/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastInvalidDrop/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupInvalidIf/[4-5]
+~ IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/[4-5]
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefault/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfDefaultReqn/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddr/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetAddrGetReqn/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNic/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetNicGetReqn/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetShort/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfZero/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastInvalidDrop/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestJoinGroupInvalidIf/[0-3]   ?
+- IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.TestMultipleJoinsOnSingleSocket/[0-3]   ?
+socket_ipv4_udp_unbound_external_networking_test 0
+socket_ipv4_udp_unbound_loopback_nogotsan_test 0
+- IPv4UDPSockets/IPv4UDPUnboundSocketNogotsanTest.*   ?
+socket_ipv4_udp_unbound_loopback_test 72
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropAddr/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastDropNic/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfAddrSelfConnect/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackIfNicSelfConnect/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.IpMulticastLoopbackNoGroup/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToBcastThenReceive/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestBindToMcastThenNoJoinThenNoReceive/*   ?
+- IPv4UDPSockets/IPv4UDPUnboundSocketTest.TestMcastReceptionWhenDroppingMemberships/*   ?
+socket_ipv6_udp_unbound_loopback_test 4
+socket_ipv6_unbound_test 17
+socket_netdevice_test 8
+socket_netlink_route_test 44
+~ NetlinkRouteTest.NonGetRequestsRequireCapNetAdmin
+socket_netlink_test 12
+socket_netlink_uevent_test 3
+socket_non_stream_blocking_local_test 25
+socket_non_stream_blocking_udp_test 8
+socket_stream_blocking_local_test 30
+socket_stream_blocking_tcp_test 60
+socket_stream_local_test 84
+socket_stream_nonblock_local_test 6
+socket_stress_test 21
+- AllConnectedSockets/ConnectStressTest.TooManyOpen/*   ?
+- AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/[3-5]   ?
+socket_test 10
+socket_unix_dgram_local_test 624
+socket_unix_dgram_non_blocking_test 6
+socket_unix_pair_test 824
+socket_unix_seqpacket_local_test 324
+socket_unix_stream_listener_close_test 2
+socket_unix_stream_test 216
+socket_unix_unbound_abstract_test 52
+socket_unix_unbound_dgram_test 56
+socket_unix_unbound_filesystem_test 18
+socket_unix_unbound_seqpacket_test 16
+socket_unix_unbound_stream_test 196
+splice_test 29
+stat_test 41
+stat_times_test 12
+statfs_test 7
+sticky_test 6
+symlink_test 33
+sync_file_range_test 4
+sysfs_cpu_topology_test 4
+sysinfo_test 9
+- SysinfoTest.UptimeRoundsUp   ?
+sysret_test 3
+tcp_socket_test 196
+tgkill_test 3
+timerfd_test 25
+timers_test 9
+- TimerTest.*   ?
+- IntervalTimerTest.AlreadyPendingSignal   ?
+- IntervalTimerTest.RealTimeSignalsAreNotDuplicated   ?
+tkill_test 3
+truncate_test 13
+~ TruncateTest.TruncateNonWriteable
+udp_bind_test 12
+udp_raw_socket_test 0
+- AllInetTests/UdpSocketRawTest.*   ?
+udp_socket_test 164
+uidgid_test 26
+uname_test 2
+unlink_test 23
+vdso_clock_gettime_test 2
+vdso_test 0
+vfork_test 4
+wait_test 66
+write_test 36
+xattr_test 45
+~ XattrTest.TrustedNamespaceWithCapSysAdminInNewUserns
