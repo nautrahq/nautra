@@ -216,3 +216,12 @@ application made this way.
 
 - [ADR-0013](../adr/0013-nautra-is-the-kernel.md): how it works, and why this way
 - [Secrets](secrets.md), [Networking](networking.md)
+
+## In a browser
+
+[`nautra web`](../reference/cli/web.md) writes a site of static files that runs
+an image in the browser of whoever opens it, on the same kernel:
+
+```bash
+nautra web -o site docker.io/library/redmine:6-alpine
+```

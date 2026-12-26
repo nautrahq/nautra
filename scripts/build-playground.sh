@@ -12,7 +12,7 @@ out="${1:-site/public/playground}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 "$almide" build src/playground.almd --target wasm --host js -o "$out/policy.wasm"
-cp playground/index.html playground/nautra.mjs playground/proxy.mjs playground/sealed.mjs playground/shelf.mjs playground/og.png playground/nautra-jp.woff2 playground/nautra-font-OFL.txt "$out/"
+cp playground/index.html native/engine/web/nautra.mjs playground/proxy.mjs native/engine/web/sealed.mjs native/engine/web/shelf.mjs playground/og.png playground/nautra-jp.woff2 playground/nautra-font-OFL.txt "$out/"
 (cd kernel && "$almide" build src/main.almd --target wasm --allow-incomplete-verification -o "$out/kernel.wasm")
 # The layers of an image of Docker Hub's library, named by their digests in a
 # file, into a directory as layer0.tar.gz and on.

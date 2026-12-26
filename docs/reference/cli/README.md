@@ -30,6 +30,7 @@ nautra <command> [options]
 | [`nautra info`](info.md) | Say what there is here. |
 | [`nautra pull`](pull.md) | Fetch an image from an OCI registry. |
 | [`nautra push`](push.md) | Publish an image to an OCI registry. |
+| [`nautra web`](web.md) | Write a site that runs a Linux image in the browser. |
 | [`nautra login`](login.md) | Store a login for a registry. |
 | [`nautra logout`](logout.md) | Forget a registry's login. |
 | [`nautra version`](version.md) | Print the version. |

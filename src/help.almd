@@ -87,6 +87,7 @@ fn usage() -> String = """
     info                                    what there is here: runs, images, where they are kept
     pull IMAGE                              fetch an image from an OCI registry
     push IMAGE                              publish an image to an OCI registry
+    web -o DIR IMAGE                        a site that runs a Linux image in the browser
     login [-u USER] REGISTRY                store a login for a registry
     logout REGISTRY                         forget a registry's login
     version                                 print the version
@@ -277,6 +278,26 @@ fn of(command: String) -> String? = match command {
   name it is pushed as: `nautra tag app:v1 ghcr.io/you/app:v1` first.
 
     -q, --quiet         print the name and nothing else
+  """),
+  "web" => some("""
+  Usage: nautra web -o DIR [--port PORT] [-m SIZE] [-e NAME=VALUE]… IMAGE
+
+  Writes a site of static files that runs a Linux image (linux/arm64) in the
+  browser of whoever opens it: no server runs it. The image is started as it
+  says itself, and what listens on its port answers the page. IMAGE is pulled
+  first when it names a registry and is not stored yet.
+
+    -o, --output DIR    where the site goes: a new or empty directory, or a
+                        site made before, which is replaced
+        --port PORT     the port that answers, when the image exposes none or
+                        more than one
+    -m, --memory SIZE   the image's memory, up to 2g (1g unless said)
+    -e, --env NAME=VALUE  a variable, over the image's own
+        --pull WHEN     always, missing (unless said) or never
+    -q, --quiet         print DIR and nothing else
+
+  Serve DIR at the root of a site, over https or on localhost. Everything in
+  the image, and every -e, can be read by anyone who can open the site.
   """),
   "login" => some("""
   Usage: nautra login [-u USER] [--password-stdin] REGISTRY

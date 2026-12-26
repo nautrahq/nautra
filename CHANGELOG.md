@@ -7,8 +7,16 @@ Releases before this file was started are described on the
 
 ## Unreleased
 
+### Added
+
+- [`nautra web -o DIR IMAGE`](docs/reference/cli/web.md) writes a site of static
+  files that runs a Linux image in the browser of whoever opens it, with no
+  server: `nautra web -o site docker.io/library/redmine:6-alpine`.
+
 ### Fixed
 
+- A Linux guest in the browser that closed a port and listened on it again got
+  no more connections there.
 - A value in an `--env-file` lost the spaces at its end. It is the rest of its
   line, as the documentation says.
 

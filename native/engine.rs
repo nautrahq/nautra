@@ -65,6 +65,8 @@ mod resolve;
 mod sealed;
 #[path = "engine/serve.rs"]
 mod serve;
+#[path = "engine/site.rs"]
+mod site;
 #[path = "engine/hints.rs"]
 mod hints;
 #[path = "engine/tools.rs"]
@@ -223,6 +225,14 @@ pub fn nt_kernel_code(out: &str) -> String {
                 Err(error) => error.to_string(),
             }
         }
+        Err(error) => error.to_string(),
+    }
+}
+
+/// What `nautra web` puts in a site beside the image: the page, and the kernel it runs.
+pub fn nt_site(dir: &str) -> String {
+    match site::write(dir, KERNEL) {
+        Ok(()) => String::new(),
         Err(error) => error.to_string(),
     }
 }

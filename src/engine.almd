@@ -36,6 +36,9 @@ fn nt_seed(request: String) -> String
 @extern(rs, "engine", "nt_kernel")
 fn nt_kernel(dir: String) -> String
 
+@extern(rs, "engine", "nt_site")
+fn nt_site(dir: String) -> String
+
 @extern(rs, "engine", "nt_kernel_wide")
 fn nt_kernel_wide(dir: String) -> String
 

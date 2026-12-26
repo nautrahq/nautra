@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+// `nautra web`: a Linux image as a site of static files that runs it in the
+// browser. What is decided about it is here; the page itself is in
+// native/engine/web.
+
+import fs
+import json
+import path
+import self.engine
+import self.image
+import self.linux
+import self.oci
+import self.store
+
+// What the page keeps to itself, beside the application's own paths.
+let OWN = "__nautra"
+
+// Some hosts of static files take none larger than 25 MiB.
+let PIECE = 20971520
+
+let MEMORY = 1073741824
+
+// The kernel a browser runs has the guest's memory in its own.
+let MOST_MEMORY = 2147483648
+
+// The port the image listens on: the one named, or the only one it exposes.
+fn port(doc: Value, said: Option[String]) -> Int! = match said {
+  some(text) => match int.parse(text) {
+    ok(n) if n > 0 and n < 65536 => n,
+    _ => err("--port takes a port the image listens on, from 1 to 65535, not '${text}'")!,
+  },
+  none => {
+    let exposed = (value.as_object(value.get(value.get(doc, "config") ?? value.object([]), "ExposedPorts") ?? value.object([])) ?? []) |> list.map(((name, _)) => name)
+    let ports = exposed
+      |> list.filter_map((name) => match string.split_once(name, "/") {
+        some((n, "tcp")) => int.parse(n)?,
+        some(_) => none,
+        none => int.parse(name)?,
+      })
+      |> list.sort
+      |> list.unique
+    match ports {
+      [one] => one,
+      [] => err("the image does not say which port it listens on: name it with --port")!,
+      _ => err("the image exposes ports ${ports |> list.map(int.to_string) |> list.join(", ")}: name the one that answers a browser with --port")!,
+    }
+  },
+}
+
+// A variable is written into the site as it is said. The name alone, which on
+// a `run` line copies this machine's, would publish that value unseen.
+fn variable(text: String) -> image.EnvVar! = match string.split_once(text, "=") {
+  some((name, said)) if name != "" => image.EnvVar { name: name, value: said },
+  _ => err("web takes -e NAME=VALUE, not '${text}': the value is written into the site, where anyone can read it")!,
+}
+
+fn together(own: List[image.EnvVar], said: List[image.EnvVar]) -> List[image.EnvVar] =
+  (own |> list.filter((e) => not list.any(said, (s) => s.name == e.name))) + said
+
+// Whether a directory may be written to: one that is not there, an empty one,
+// or a site made before, which the new one takes the place of.
+local effect fn clear(out: String) -> Unit = {
+  guard not fs.is_file(out) else err("${out} is a file: -o takes a directory")!
+  let there = if fs.is_dir(out) then fs.list_dir(out)! else []
+  guard list.is_empty(there) or fs.is_file(path.join(path.join(out, OWN), "site.json")) else err("${out} holds something that is not a site of nautra's: name a new directory or an empty one")!
+  if fs.is_dir(path.join(out, OWN)) then fs.remove_all(path.join(out, OWN))! else ()
+}
+
+local effect fn pieces(data: Bytes, dir: String, name: String) -> List[String] = {
+  let size = bytes.len(data)
+  var files: List[String] = []
+  var at = 0
+  while at < size {
+    let file = "${name}-${list.len(files)}.bin"
+    fs.write_bytes(path.join(dir, file), bytes.slice(data, at, int.min(at + PIECE, size)))!
+    files = files + [file]
+    at = at + PIECE
+  }
+  files
+}
+
+local fn words(all: List[String]) -> Value = value.array(all |> list.map(value.string))
+
+// Writes the site, and says how many bytes of the image are in it.
+effect fn write(store_dir: String, m: oci.Manifest, launch: linux.Launch, name: String, listens: Int, memory: Int, out: String) -> Int = {
+  clear(out)!
+  let why = engine.nt_site(out)
+  guard why == "" else err("cannot write ${out}: ${why}")!
+  let own = path.join(out, OWN)
+  var layers: List[Value] = []
+  var total = 0
+  for (k, d) in m.layers |> list.enumerate {
+    let (data, gzip) = linux.for_browser(store_dir, d.digest)!
+    let files = pieces(data, own, "layer${k}")!
+    layers = layers + [value.object([("files", words(files)), ("size", value.int(bytes.len(data))), ("gzip", value.bool(gzip))])]
+    total = total + bytes.len(data)
+  }
+  let site = value.object([
+    ("name", value.string(oci.printable(name))),
+    ("args", words(launch.args)),
+    ("env", words(launch.env |> list.map((e) => "${e.name}=${e.value}"))),
+    ("user", value.string(launch.user)),
+    ("workdir", value.string(launch.workdir)),
+    ("port", value.int(listens)),
+    ("memoryMiB", value.int(memory / 1048576)),
+    ("layers", value.array(layers)),
+  ])
+  // Last: it is what says that the site is whole.
+  fs.write_text(path.join(own, "site.json"), json.stringify(site))!
+  total
+}
+
+local fn exposing(ports: List[String]) -> Value =
+  value.object([("config", value.object([("ExposedPorts", value.object(ports |> list.map((p) => (p, value.object([]))))) ]))])
+
+test "the port is the one named, or the only one the image exposes" {
+  assert_eq(port(exposing(["3000/tcp"]), none), ok(3000))
+  assert_eq(port(exposing(["53/udp", "8080"]), none), ok(8080))
+  assert_eq(port(exposing(["80/tcp", "443/tcp"]), some("80")), ok(80))
+  assert(result.is_err(port(exposing(["80/tcp", "443/tcp"]), none)))
+  assert(result.is_err(port(value.object([]), none)))
+  assert(result.is_err(port(exposing([]), some("0"))))
+  assert(result.is_err(port(exposing([]), some("http"))))
+}
+
+test "a variable of the line takes the place of the image's, and always says its value" {
+  let own = [image.EnvVar { name: "A", value: "1" }, image.EnvVar { name: "B", value: "2" }]
+  assert_eq(together(own, [variable("B=x=y")!]), [image.EnvVar { name: "A", value: "1" }, image.EnvVar { name: "B", value: "x=y" }])
+  assert(result.is_err(variable("HOME")))
+  assert(result.is_err(variable("=1")))
+}
