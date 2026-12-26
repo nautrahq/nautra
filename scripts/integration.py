@@ -3000,7 +3000,7 @@ def web_checks(n, registry, work):
     back = [b"".join((own / name).read_bytes() for name in layer["files"]) for layer in layers]
     expect("its layers are the ones that were published, byte for byte", back == [large, plain] and [layer["gzip"] for layer in layers] == [True, False] and [layer["size"] for layer in layers] == [len(large), len(plain)])
     expect("no file is larger than hosts of static files take", max(path.stat().st_size for path in site.rglob("*") if path.is_file()) <= piece)
-    named = re.findall(r"""(?:from |src="|href="|URL\(|fetchOk\(|register\()['"]?/?(?:__nautra/|\./)?([\w-]+\.(?:mjs|js|css|svg|wasm))""", "".join(path.read_text() for path in [site / "index.html", *own.glob("*.mjs")]))
+    named = re.findall(r"""(?:from |src="|href="|URL\(|fetchOk\(|register\()['"]?/?(?:__nautra/|\./)?([\w-]+\.(?:mjs|json|js|css|svg|wasm))\b""", "".join(path.read_text() for path in [site / "index.html", *own.glob("*.mjs")]))
     expect("every file the page asks for is in the site", {"main.mjs", "worker.mjs", "kernel.wasm", "nautra-sw.js"} <= set(named) and all((own / name).is_file() or (site / name).is_file() for name in named), named)
     check("a site made before is replaced", n("web", "-q", "-o", site, "--port", "80", two), 0, out=f"{site}\n")
     expect("and nothing of it is left", json.loads((own / "site.json").read_text())["port"] == 80 and len(list(own.glob("layer*"))) == 1)
