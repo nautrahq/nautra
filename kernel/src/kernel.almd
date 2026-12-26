@@ -2953,6 +2953,9 @@ fn personal(mut m: Buf, op: Int, a1: Int, a2: Int, a3: Int, a4: Int) -> Int = {
     27 => rights.rest(p.pid).secure,
     28 => rights.secured(a1),
     47 => rights.ambient(a1, a2, a3, a4),
+    // Tags in addresses that are given to calls; there are none the processor checks.
+    55 => if int.band(a1, int.bnot(1)) != 0 or a2 != 0 or a3 != 0 or a4 != 0 then -22 else noted(aside.tagged(), p.pid, a1, 0),
+    56 => if a1 != 0 or a2 != 0 or a3 != 0 or a4 != 0 then -22 else aside.first(aside.tagged(), p.pid),
     21 => seccomp.mode(state.tid()),
     22 => if a1 == 1 then seccomp.asked(m, 0, 0, 0) else if a1 == 2 then seccomp.installed(m, a2, 0) else -22,
     38 => if a1 != 1 or a2 != 0 or a3 != 0 then -22 else {

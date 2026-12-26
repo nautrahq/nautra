@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-import asyncio, ctypes, errno, fcntl, mmap, multiprocessing, os, pathlib, pwd, queue, resource, select, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
+import asyncio, ctypes, errno, fcntl, mmap, multiprocessing, os, pathlib, platform, pwd, queue, resource, select, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time
 
 checks = []
 
@@ -1994,6 +1994,79 @@ def how_a_terminal_ends():
     os.close(master)
     said += [asked(slave), failure(os.read, slave, 9), failure(os.write, slave, b"late"), os.path.exists(name)]
     os.close(slave)
+    return said
+
+
+def memory_calls():
+    """mmap and mprotect with addresses as they are, and any call by its number."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.syscall.argtypes = [ctypes.c_long] + [ctypes.c_uint64] * 5
+    def call(number, *a):
+        ctypes.set_errno(0)
+        done = libc.syscall(number, *a, *[0] * (5 - len(a)))
+        return done if done >= 0 else errno.errorcode[ctypes.get_errno()]
+    return ctypes, libc, call
+
+
+@check
+def only_what_may_be_run_is_run():
+    """Code in memory with and without the right to be run, as that right comes and goes."""
+    if platform.machine() != "aarch64":
+        return "arm64 only"
+    ctypes, libc, _ = memory_calls()
+    code = struct.pack("<II", 0x52800540, 0xd65f03c0)  # mov w0, 42; ret
+    def run(at, times=1):
+        pid = os.fork()
+        if pid == 0:
+            function = ctypes.CFUNCTYPE(ctypes.c_int)(at)
+            for _ in range(times):
+                got = function()
+            os._exit(got)
+        return os.waitpid(pid, 0)[1]
+    at = libc.mmap(None, 65536, 3, 34, -1, 0)
+    ctypes.memmove(at, code, 8)
+    ctypes.memmove(at + 8192, code, 8)
+    said = [run(at)]
+    for rights in (5, 1, 7, 3, 5):
+        said += [libc.mprotect(at, 65536, rights), run(at, 200)]
+    libc.mprotect(at, 65536, 3)
+    libc.mprotect(at + 8192, 4096, 5)
+    said += [run(at), run(at + 8192, 200)]
+    # What was run often enough to be kept in another form is not run from there either.
+    function = ctypes.CFUNCTYPE(ctypes.c_int)(at + 8192)
+    said.append(sum(function() for _ in range(300)))
+    libc.mprotect(at + 8192, 4096, 1)
+    said.append(run(at + 8192))
+    here = ctypes.create_string_buffer(code, 64)
+    said.append(run(ctypes.addressof(here)))
+    return said
+
+
+@check
+def addresses_with_a_tag():
+    """The highest byte of an address, which the processor passes over and system calls only when asked to."""
+    if platform.machine() != "aarch64":
+        return "arm64 only"
+    ctypes, libc, call = memory_calls()
+    at = libc.mmap(None, 1 << 20, 3, 34, -1, 0)
+    said = []
+    for tag in (1, 0x7f, 0x80, 0xff):
+        there = at | tag << 56
+        ctypes.memset(there, tag, 70000)
+        ctypes.memmove(there + 100000, there + 1, 60001)
+        said.append((ctypes.string_at(at + 159999, 3), ctypes.c_uint64.from_address(there + 65532).value))
+    there = at | 5 << 56
+    read, write = os.pipe()
+    calls = lambda: [call(64, write, there, 5), call(113, 1, there), call(233, there, 4096, 0), call(226, there, 4096, 3), call(229, there, 4096)]
+    said += [calls(), [call(167, 56), call(167, 55, 1), call(167, 56), call(167, 55, 2), call(167, 55, 1, 1)], calls()]
+    pid = os.fork()
+    if pid == 0:
+        os._exit(call(167, 56))
+    said += [os.waitpid(pid, 0)[1], call(167, 55, 0), call(215, there, 1 << 20)]
     return said
 
 

@@ -159,6 +159,7 @@ fn start() -> Unit = {
   WORKED = map.new()
   OTHERS = map.new()
   RUNS = map.new()
+  RUNNING = map.new()
   OPENED = map.new()
   SPACES = map.new()
   CODES = map.new()
@@ -342,6 +343,7 @@ fn runs(p: Int) -> Int = map.get(RUNS, p) ?? 0
 fn begins_program() -> Unit = {
   BEGUN = BEGUN + 1
   RUNS[PID] = BEGUN
+  runs_otherwise(us().space)
 }
 
 // How long threads other than their process's first ran, in the program and in
@@ -388,7 +390,24 @@ fn put_space(s: Int, v: Space) -> Unit = {
   SPACES[s] = v
 }
 
+// What of each space may be run, kept until that changes.
+var RUNNING: Map[Int, List[(Int, Int)]] = map.new()
+
+fn may_run(s: Int) -> List[(Int, Int)] = match map.get(RUNNING, s) {
+  some(all) => all,
+  none => {
+    let all = areas.stretches(space(s).areas, 4)
+    RUNNING[s] = all
+    all
+  },
+}
+
+fn runs_otherwise(s: Int) -> Unit = {
+  RUNNING = map.remove(RUNNING, s)
+}
+
 fn drop_space(s: Int) -> Unit = {
+  RUNNING = map.remove(RUNNING, s)
   SPACES = map.remove(SPACES, s)
   let had = map.get(CODES, s) ?? 0
   CODES = map.remove(CODES, s)

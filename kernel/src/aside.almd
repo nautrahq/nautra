@@ -11,6 +11,7 @@ var TO_FILES: Bool = false
 
 // Whether some process may run for only so long (RLIMIT_CPU, the first limit).
 var TIMED: Bool = false
+var TAGGED: Bool = false
 var LIMITED: Bool = false
 
 fn robust() -> Int = 1
@@ -42,6 +43,8 @@ fn core_filter() -> Int = 23
 fn terminal() -> Int = 24
 // The thread that made a process, and the one that waits for a thread it made to end or to run a program.
 fn made_by() -> Int = 25
+// Whether system calls take addresses whose highest byte says something else (PR_TAGGED_ADDR_ENABLE).
+fn tagged() -> Int = 29
 fn lends() -> Int = 26
 // A process that was traced when it ended: any wait finds it, whatever it was made with.
 fn watched() -> Int = 27
@@ -57,6 +60,7 @@ fn start() -> Unit = {
   TO_FILES = false
   TIMED = false
   LIMITED = false
+  TAGGED = false
 }
 
 fn row(what: Int, who: Int) -> List[Int] = map.get(ROWS, key(what, who)) ?? []
@@ -70,7 +74,10 @@ fn put(what: Int, who: Int, v: List[Int]) -> Unit = {
   if what == to_files() and v != [] then TO_FILES = true
   if what == limits() and (list.first(v) ?? -1) >= 0 then TIMED = true
   if what == limits() and v != [] then LIMITED = true
+  if what == tagged() and v != [] then TAGGED = true
 }
+
+fn any_tagged() -> Bool = TAGGED
 
 fn any_filter() -> Bool = FILTERED
 
@@ -92,7 +99,7 @@ fn new_thread(from: Int, to: Int) -> Unit = passed(from, to, [turn(), input_turn
 
 fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
   new_thread(thread, to)
-  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages(), core_filter(), terminal()])
+  passed(from, to, [rooted(), limits(), started_with(), killed_sooner(), rights(), to_files(), undumped(), small_pages(), core_filter(), terminal(), tagged()])
   if not shares then passed(thread, to, [rseq()])
   // A thread's own slack is its child's usual one.
   let slack_now = row(slack(), to)
@@ -101,7 +108,7 @@ fn new_process(from: Int, thread: Int, to: Int, shares: Bool) -> Unit = {
 
 // Another program starts: what named places in the old one's memory goes.
 fn new_program(who: Int) -> Unit = {
-  for what in [robust(), rseq(), barriers(), undumped(), to_files(), locks_later(), ends_with()] {
+  for what in [robust(), rseq(), barriers(), undumped(), to_files(), locks_later(), ends_with(), tagged()] {
     put(what, who, [])
   }
   put(another_program(), who, [1])

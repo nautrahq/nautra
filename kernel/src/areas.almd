@@ -99,6 +99,14 @@ fn holds(all: List[Area], lo: Int, hi: Int) -> Bool = {
 
 fn locked(all: List[Area]) -> Int = list.fold(all, 0, (sum, a) => if is(a, LOCKED) then sum + a.hi - a.lo else sum)
 
+// Where the areas give one of these rights, those that lie side by side as one.
+fn stretches(all: List[Area], rights: Int) -> List[(Int, Int)] = list.fold(all, [], (acc, a) =>
+  if int.band(a.rights, rights) == 0 then acc
+  else match list.last(acc) {
+    some((lo, hi)) if hi == a.lo => list.take(acc, list.len(acc) - 1) + [(lo, a.hi)],
+    _ => acc + [(a.lo, a.hi)],
+  })
+
 fn letters(a: Area) -> String =
   (if abi.has(a.rights, abi.PROT_READ) then "r" else "-") + (if abi.has(a.rights, abi.PROT_WRITE) then "w" else "-") + (if abi.has(a.rights, abi.PROT_EXEC) then "x" else "-") + (if is(a, SHARED) then "s" else "p")
 

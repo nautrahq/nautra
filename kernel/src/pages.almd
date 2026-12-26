@@ -2,7 +2,7 @@
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // four words from 2048 (where the next table goes, how many frames the space
-// holds, how many it held at most, and the first table given up), the pages translated code reached last (4096 to 16384,
+// holds, how many it held at most, and the first table given up), what may be run (from 2080), the pages translated code reached last (4096 to 16384,
 // remembered), the top table at 16384 (one word for each 256 GiB of the 48-bit
 // space), then the others in the order they were first needed, 2048 words each:
 // middle tables (one word for each 128 MiB of 256 GiB) and lower ones (one for
@@ -87,6 +87,42 @@ fn forget_pieces(mut m: Buf, a: Int) -> Unit = {
   }
 }
 
+// What of the space at work may be run, each stretch as (its first address, the
+// first past it), and the one that was run last. The codes do not say: a page
+// that may be run may be read, and one that may be read is not always to be run.
+var RUNNABLE: List[(Int, Int)] = [(0, 281474976710656)]
+let RUNNABLE_AT = 2080
+var RUN_FROM: Int = 0
+var RUN_TO: Int = 281474976710656
+
+// The host is told as well, in the space's own bytes: it knows code translated
+// in runs before this one, and finds it by its address. With more stretches than
+// there is room for it is told of none, and leaves all to the kernel.
+fn may_only_run(mut m: Buf, all: List[(Int, Int)]) -> Unit = {
+  let n = list.len(all)
+  bytes.put_int(m, RUNNABLE_AT, if n > 125 then 1 else n + 1, I64Le)
+  if n <= 125 then for (k, (lo, hi)) in list.enumerate(all) {
+    bytes.put_int(m, RUNNABLE_AT + 8 + k * 16, lo, I64Le)
+    bytes.put_int(m, RUNNABLE_AT + 16 + k * 16, hi, I64Le)
+  }
+  RUNNABLE = all
+  RUN_FROM = 0
+  RUN_TO = 0
+}
+
+fn may_run(a: Int) -> Bool = (a >= RUN_FROM and a < RUN_TO) or in_stretch(a)
+
+fn in_stretch(a: Int) -> Bool = match list.find(RUNNABLE, ((lo, hi)) => lo <= a and a < hi) {
+  some((lo, hi)) => {
+    RUN_FROM = lo
+    RUN_TO = hi
+    true
+  },
+  none => false,
+}
+
+fn run_within(lo: Int, hi: Int) -> Bool = list.any(RUNNABLE, ((a, b)) => a < hi and lo < b)
+
 // A word of a page whose pieces differ.
 fn mixed(w: Int) -> Bool = w < -1
 
@@ -170,9 +206,18 @@ fn at_for(m: Span, a: Int, least: Int) -> Int = {
   }
 }
 
+// An arm64 processor takes no notice of the highest byte of a program's
+// addresses, where some keep a tag. While a program runs, and in the calls of one
+// that asked for it, an address with one is where it is without.
+var TAGS: Bool = false
+
+fn bare(a: Int) -> Int = if int.band(a, 36028797018963968) != 0 then a else int.band(a, 72057594037927935)
+
+fn has_tag(a: Int) -> Bool = TAGS and (a < 0 or a >= limit()) and bare(a) >= 4096 and bare(a) < limit()
+
 // The word of a's page in its lower table.
 fn entry(m: Span, a: Int) -> Int =
-  if a < 4096 or a >= limit() then 0
+  if a < 4096 or a >= limit() then (if has_tag(a) then entry(m, bare(a)) else 0)
   else {
     let middle = word(m, top() + int.bshr(a, 38) * 8)
     let t = if middle == 0 then 0 else word(m, middle + int.band(int.bshr(a, 27), 2047) * 8)
@@ -238,7 +283,8 @@ fn own(mut m: Buf, a: Int) -> Bool = {
   }
 }
 
-fn slot_of(mut m: Buf, a: Int) -> Int = {
+fn slot_of(mut m: Buf, tagged: Int) -> Int = {
+  let a = if tagged >= 0 and tagged < limit() then tagged else bare(tagged)
   let middle = below(m, top() + int.bshr(a, 38) * 8)
   let t = below(m, middle + int.band(int.bshr(a, 27), 2047) * 8)
   t + int.band(int.bshr(a, 16), 2047) * 8
@@ -460,7 +506,7 @@ var SPENT: Bool = false
 // The page of a gets a frame of zeros, if it has none; false past the 48-bit
 // space, and when there is room for no more frames.
 fn place(mut m: Buf, a: Int) -> Bool =
-  if a < 4096 or a >= limit() then false
+  if (a < 4096 or a >= limit()) and not has_tag(a) then false
   else if framed(m, a) then true
   else {
     let slot = slot_of(m, a)

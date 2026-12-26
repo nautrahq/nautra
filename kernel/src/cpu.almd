@@ -87,12 +87,12 @@ fn inside_for(m: Span, a: Int, n: Int, least: Int) -> Bool =
   (n > 0 and pages.entry(m, a) > 0 and one_page(a, n)) or in_pieces(m, a, n, least)
 
 fn in_pieces(m: Span, a: Int, n: Int, least: Int) -> Bool =
-  a >= 4096 and n >= 0 and (n == 0 or (pages.at_for(m, a, least) >= 0 and (int.band(a, 4095) + n <= 4096 or pages.at_for(m, a + n - 1, least) >= 0)))
+  (a >= 4096 or a < 0) and n >= 0 and (n == 0 or (pages.at_for(m, a, least) >= 0 and (int.band(a, 4095) + n <= 4096 or pages.at_for(m, a + n - 1, least) >= 0)))
 
 // n bytes at a have frames, given now to pages that are the guest's; false if any is not.
 // Most accesses find their frame already there, which costs one look in the table.
 fn ready(mut m: Buf, a: Int, n: Int, least: Int) -> Bool =
-  inside_for(m, a, n, least) or (a >= 4096 and n >= 0 and pages.ready_for(m, a, least) and pages.ready_for(m, a + n - 1, least))
+  inside_for(m, a, n, least) or ((a >= 4096 or a < 0) and n >= 0 and pages.ready_for(m, a, least) and pages.ready_for(m, a + n - 1, least))
 
 // Where the byte at a is in m, after giving its page a frame if it is the guest's; -1 if it is not.
 fn placed_at(mut m: Buf, a: Int, least: Int) -> Int = {
@@ -112,7 +112,7 @@ fn touch_to_write(mut m: Buf, a: Int, n: Int) -> Unit = if not inside_for(m, a, 
 // The first address of n bytes at a that the guest may not reach, which the
 // signal names.
 fn refused_at(m: Span, a: Int, n: Int, least: Int) -> Int =
-  if a < 4096 or n <= 0 or pages.code(m, a) < least then a else int.band(a + n - 1, int.bnot(4095))
+  if (a >= 0 and a < 4096) or n <= 0 or pages.code(m, a) < least then a else int.band(a + n - 1, int.bnot(4095))
 
 fn one_page(a: Int, n: Int) -> Bool = int.band(a, 65535) + n <= 65536
 
@@ -226,7 +226,7 @@ fn step(mut m: Buf, mut regs: Buf) -> Unit = {
 fn advance(mut m: Buf) -> Unit = {
   let here = bytes.try_get_int(m, at_pc(), I64Le) ?? 0
   let found = pages.at_for(m, here, 2)
-  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here, 2) else -1
+  let at = if not pages.may_run(here) then -1 else if found >= 0 then found else if one_page(here, 4) then placed_at(m, here, 2) else -1
   if at < 0 then {
     // As if the instruction had been read, so that its address is 4 before.
     set_pc(m, here + 4)
