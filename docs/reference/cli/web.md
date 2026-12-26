@@ -68,7 +68,13 @@ the site, so an image with a secret in it is not for this; neither is a
 **What is not there.** The program has no network: no other host, no database
 in another container. An answer reaches the page once it is whole, so
 WebSockets and streams of events do not work. What it writes is gone when the page is reloaded. One tab
-runs it at a time. It needs the memory of `-m` and the image unpacked besides.
+runs it at a time. It takes the memory the program uses, up to `-m`, and
+the code translated for it.
+
+**What stays in the browser.** The image, unpacked, in the storage browsers keep
+for a site, so that the next visit does not download it. It is replaced when the
+site has another image, and goes with the site's data. A browser that keeps
+nothing, as in a private window, holds it in memory instead.
 
 An image does all it does on its first start each time the page is opened. If
 that takes long, make an image that has done it.

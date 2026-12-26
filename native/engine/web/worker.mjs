@@ -2,6 +2,7 @@
 // Runs the image off the main thread: nautra boots it, and `http` messages are answered by the
 // server that listens inside.
 import { Cookies, exchange } from './http.mjs';
+import { layersOf } from './layers.mjs';
 import { createLinux } from './nautra.mjs';
 
 const part = (name, state, detail = {}) => postMessage({ type: 'part', part: name, state, ...detail });
@@ -18,20 +19,6 @@ async function fetchOk(name) {
   return response;
 }
 
-// A layer is in pieces, so that none is larger than hosts of static files take. They are fetched
-// together and read in their order.
-function joined(files, onBytes) {
-  const pieces = files.map(async name => {
-    const chunks = [];
-    for await (const chunk of (await fetchOk(name)).body) {
-      onBytes(chunk.byteLength);
-      chunks.push(chunk);
-    }
-    return new Blob(chunks);
-  });
-  return Promise.all(pieces).then(blobs => new Blob(blobs).stream());
-}
-
 async function boot({ headers, first }) {
   if (typeof WebAssembly.Suspending !== 'function' || typeof WebAssembly.promising !== 'function') throw failure('noJspi');
   const site = await (await fetchOk('site.json')).json();
@@ -39,13 +26,7 @@ async function boot({ headers, first }) {
   const total = site.layers.reduce((sum, { size }) => sum + size, 0);
   let loaded = 0;
   part('image', 'loading', { loaded, total });
-  const layers = await Promise.all(
-    site.layers.map(async ({ files, gzip }, n) => {
-      const stream = await joined(files, bytes => part('image', 'loading', { loaded: (loaded += bytes), total }));
-      const tar = gzip ? stream.pipeThrough(new DecompressionStream('gzip')) : stream;
-      return { name: `layer${n}.tar`, data: new Uint8Array(await new Response(tar).arrayBuffer()) };
-    })
-  );
+  const layers = await layersOf(site, fetchOk, bytes => part('image', 'loading', { loaded: (loaded += bytes), total }));
   part('image', 'running');
   let count = 0;
   part('nautra', 'running', { count });

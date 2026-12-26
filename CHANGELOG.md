@@ -12,6 +12,8 @@ Releases before this file was started are described on the
 - [`nautra web -o DIR IMAGE`](docs/reference/cli/web.md) writes a site of static
   files that runs a Linux image in the browser of whoever opens it, with no
   server: `nautra web -o site docker.io/library/redmine:6-alpine`.
+  The image is kept in the browser's storage and read from there in parts, so
+  that it is downloaded once and takes no memory of its own.
 
 ### Fixed
 

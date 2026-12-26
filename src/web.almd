@@ -92,7 +92,7 @@ effect fn write(store_dir: String, m: oci.Manifest, launch: linux.Launch, name: 
   for (k, d) in m.layers |> list.enumerate {
     let (data, gzip) = linux.for_browser(store_dir, d.digest)!
     let files = pieces(data, own, "layer${k}")!
-    layers = layers + [value.object([("files", words(files)), ("size", value.int(bytes.len(data))), ("gzip", value.bool(gzip))])]
+    layers = layers + [value.object([("digest", value.string(string.replace(d.digest, ":", "-"))), ("files", words(files)), ("size", value.int(bytes.len(data))), ("gzip", value.bool(gzip))])]
     total = total + bytes.len(data)
   }
   let site = value.object([

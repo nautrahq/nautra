@@ -13,6 +13,7 @@ static FILES: &[(&str, &[u8])] = &[
     ("__nautra/worker.mjs", include_bytes!("web/worker.mjs")),
     ("__nautra/words.mjs", include_bytes!("web/words.mjs")),
     ("__nautra/http.mjs", include_bytes!("web/http.mjs")),
+    ("__nautra/layers.mjs", include_bytes!("web/layers.mjs")),
     ("__nautra/nautra.mjs", include_bytes!("web/nautra.mjs")),
     ("__nautra/sealed.mjs", include_bytes!("web/sealed.mjs")),
     ("__nautra/shelf.mjs", include_bytes!("web/shelf.mjs")),
