@@ -1,4 +1,5 @@
 import self.cpu
+import self.pages
 import self.translate
 
 @extern(rs, "host", "nk_load")
@@ -110,7 +111,7 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
   while cpu.stop(m) == cpu.running() {
     let here = cpu.pc(m)
     let fresh_head = here != expect
-    let asks = on and fresh_head and (map.contains(done, here) or not map.contains(heat, here))
+    let asks = on and fresh_head and pages.may_run(here) and (map.contains(done, here) or not map.contains(heat, here))
     let ran = if asks then enter(j.space, m, m, j.cache, left) else 0
     if ran < 0 then on = false
     else if ran > 0 then {
@@ -147,7 +148,8 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
         MISSED[word] = (map.get(MISSED, word) ?? 0) + 1
       }
       exited = false
-      cpu.advance(m)
+      // The next instruction of a page that may be run may be run too.
+      if (fresh_head or int.band(here, 4095) == 0) and not pages.may_run(here) then cpu.barred(m, here) else cpu.advance(m)
       stepped = stepped + 1
       left = left - 1
       expect = here + 4

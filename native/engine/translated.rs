@@ -392,6 +392,8 @@ const AT_CACHE: usize = 400;
 const CACHE_SLOTS: usize = 65536;
 const AT_PC: usize = 256;
 const AT_STOP: usize = 280;
+const AT_RUNNABLE: usize = 2080;
+const MOST_RUNNABLE: usize = 125;
 
 #[cfg(unix)]
 fn private_dir(dir: &Path) {
@@ -1195,7 +1197,7 @@ async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path,
             let data = memory.data(&caller);
             let (base, len) = guest;
             let held = frames.bytes(&*caller);
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &region.spans())) == Some(region.guest)
+            data.get(base..base + len).filter(|bytes| may_run(bytes, &region.spans())).and_then(|bytes| guest_digest(bytes, held, &region.spans())) == Some(region.guest)
         };
         if matches {
             probe(5);
@@ -1208,6 +1210,19 @@ async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path,
         }
     }
     Ok(())
+}
+
+/// Whether the guest may run all of these addresses. What it may run is kept by the
+/// kernel in the space's own bytes (kernel/src/pages.almd, may_only_run): one more than
+/// how many stretches there are, then each. A kernel that says nothing leaves 0.
+fn may_run(space: &[u8], spans: &[(i64, i64)]) -> bool {
+    match long(space, AT_RUNNABLE) {
+        Some(said) if said > 0 => {
+            let all = longs(space, AT_RUNNABLE + 8, ((said - 1) as usize).min(MOST_RUNNABLE) * 16);
+            spans.iter().all(|&(lo, hi)| all.chunks_exact(2).any(|s| s[0] <= lo && hi <= s[1]))
+        }
+        _ => true,
+    }
 }
 
 async fn recall(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, pc: i64, guest: (usize, usize)) -> Result<bool, Error> {
@@ -1237,7 +1252,7 @@ async fn recall(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, pc: i64, gue
             let data = memory.data(&caller);
             let (base, len) = guest;
             let held = frames.bytes(&*caller);
-            data.get(base..base + len).and_then(|bytes| guest_digest(bytes, held, &known.spans())) == Some(known.guest)
+            data.get(base..base + len).filter(|bytes| may_run(bytes, &known.spans())).and_then(|bytes| guest_digest(bytes, held, &known.spans())) == Some(known.guest)
         };
         if !matches {
             probe(2);

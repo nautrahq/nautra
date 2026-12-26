@@ -1974,7 +1974,7 @@ fn successors(i: Int, here: Int) -> List[Int] = {
   else []
 }
 
-fn readable(m: Span, pc: Int) -> Bool = int.band(pc, 3) == 0 and pages.at(m, pc) >= 0
+fn readable(m: Span, pc: Int) -> Bool = int.band(pc, 3) == 0 and pages.may_run(pc) and pages.at(m, pc) >= 0
 
 fn code_at(m: Span, pc: Int) -> Int = if readable(m, pc) then cpu.fetch(m, pc) else 0
 

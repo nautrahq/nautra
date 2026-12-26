@@ -1125,6 +1125,10 @@ fn filtered(mut regs: Buf, nr: Int) -> Int = {
   }
 }
 
+// The calls on ranges of memory that take no notice of a tag: munmap, mremap,
+// mprotect, msync, mlock, munlock, mincore, madvise and mlock2.
+fn untags(nr: Int) -> Bool = nr >= 215 and list.contains([215, 216, 226, 227, 228, 229, 232, 233, 284], nr)
+
 fn quiet_by_default(sig: Int) -> Bool = sig == 17 or sig == 18 or sig == 23 or sig == 28
 
 fn stops_by_default(sig: Int) -> Bool = sig >= 19 and sig <= 22
@@ -1635,13 +1639,16 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       else if trace.held(now.tid) or state.us().state == state.stopped() or (now.state == state.waiting() and not due(now) and (now.futex != 0 or now.seen == state.clock())) then ()
       else {
         if now.state == state.waiting() then state.put_thread({ ...now, state: state.running() })
+        pages.may_only_run(m, state.may_run(held))
         let code = state.take_code(held)
         let before = code.ran + code.stepped
         let begin = datetime.monotonic_ns()
         // One instruction at a time is run as it stands, not translated.
         let single = trace.is(now.tid) and trace.of(now.tid).how == 2
         if single then trace.put({ ...trace.of(now.tid), stepped: true })
+        pages.TAGS = true
         let after = jit.burst(m, regs, if single then 1 else left, if single then { ...code, on: false } else code)
+        pages.TAGS = false
         left = left - (after.ran + after.stepped - before) - 1
         state.put_code(held, if single then { ...after, on: code.on } else after)
         clock()!
@@ -1689,7 +1696,9 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if mapping and list.contains([46, 64, 66, 68, 70, 71, 285], nr) then maps.flushed_all(m)
             if mapping and list.contains([63, 65, 67, 69, 71, 222, 285, 286], nr) then told_by_others(state.file(if nr == 222 then a4 else if nr == 71 then a1 else a0).ino)
             let was = if rights.changes(nr, a0) then some(rights.own()) else none
-            let r = kernel.answer(m, regs, nr, a0, a1, a2, a3, a4, a5)!
+            if aside.any_tagged() then pages.TAGS = aside.first(aside.tagged(), state.pid()) != 0
+            let r = kernel.answer(m, regs, nr, if untags(nr) then pages.bare(a0) else a0, a1, a2, a3, a4, a5)!
+            pages.TAGS = false
             match was {
               some(o) => rights.apart(o),
               none => (),
@@ -1871,11 +1880,14 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           left = 0
         }
         else {
-          let what = cpu.detail(regs)
+          let what = if why == cpu.bad_address() then pages.bare(cpu.detail(regs)) else cpu.detail(regs)
           if why == cpu.bad_address() then cpu.before(regs, m)
           cpu.resume(regs)
           cpu.set_pc(regs, cpu.pc(regs) - 4)
-          let bad = if why == 1 then maps.mended(m, what) else 0
+          // An address that may not be run, unless that has changed unnoticed.
+          let barred = why == 1 and what == cpu.pc(regs) and not pages.may_run(what)
+          if barred then state.runs_otherwise(held)
+          let bad = if barred then (if list.any(state.may_run(held), ((lo, hi)) => lo <= what and what < hi) then 0 else 11) else if why == 1 then maps.mended(m, what) else 0
           let fault = match why {
             // SEGV_ACCERR where something is, SEGV_MAPERR where nothing is; BUS_ADRERR past a file's end.
             1 => (bad, { err: 0, code: if bad == 7 or maps.there(m, what, what + 1) then 2 else 1, pid: 0, uid: 0, value: what }),
