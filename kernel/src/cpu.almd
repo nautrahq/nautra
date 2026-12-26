@@ -223,15 +223,18 @@ fn step(mut m: Buf, mut regs: Buf) -> Unit = {
   bytes.copy_from(regs, m, 0, 0, size())
 }
 
+// There is nothing to run at here, or it may not be run. As if the instruction
+// had been read, so that its address is 4 before.
+fn barred(mut m: Buf, here: Int) -> Unit = {
+  set_pc(m, here + 4)
+  refused(m, here)
+}
+
 fn advance(mut m: Buf) -> Unit = {
   let here = bytes.try_get_int(m, at_pc(), I64Le) ?? 0
   let found = pages.at_for(m, here, 2)
-  let at = if not pages.may_run(here) then -1 else if found >= 0 then found else if one_page(here, 4) then placed_at(m, here, 2) else -1
-  if at < 0 then {
-    // As if the instruction had been read, so that its address is 4 before.
-    set_pc(m, here + 4)
-    refused(m, here)
-  }
+  let at = if found >= 0 then found else if one_page(here, 4) then placed_at(m, here, 2) else -1
+  if at < 0 then barred(m, here)
   else if (bytes.try_get_int(m, at_stop(), I64Le) ?? 0) == running() then {
     let i = frames.u32(at)
     bytes.put_int(m, at_pc(), here + 4, I64Le)
