@@ -244,7 +244,7 @@ fn put_state() -> Unit = {
   put(list.len(state.all_threads()))
   for t in state.all_threads() {
     let q = state.thread(t)
-    row([q.tid, q.pid, q.mask, q.pending, q.restore, q.state, q.deadline, q.done, q.futex, q.bits, q.clear, q.alt, q.alt_size, q.inside])
+    row([q.tid, q.pid, q.mask, q.pending, q.restore, q.state, q.deadline, q.done, q.futex, q.bits, q.clear, q.alt, q.alt_size, q.inside, state.thread_time(q).0, state.thread_time(q).1])
     put_data(q.regs)
     put_text(q.name)
   }
@@ -301,6 +301,7 @@ fn take_state() -> Unit = {
     let v = take_row()
     let regs = take_data()
     state.put_thread({ tid: nth(v, 0), pid: nth(v, 1), regs: regs, mask: nth(v, 2), pending: nth(v, 3), restore: nth(v, 4), state: nth(v, 5), deadline: nth(v, 6), seen: 0, done: nth(v, 7), futex: nth(v, 8), bits: nth(v, 9), clear: nth(v, 10), alt: nth(v, 11), alt_size: nth(v, 12), inside: nth(v, 13), name: take_text(), reads: 0, got: 0, writes: 0, gave: 0 })
+    state.worked(nth(v, 0), nth(v, 14), nth(v, 15))
   }
   for _ in 0..<take() {
     let v = take_row()

@@ -24,6 +24,9 @@ let LAZY = 64
 // A child does not have it (MADV_DONTFORK).
 let KEPT = 128
 
+// It is left out of what a program that is killed leaves behind (MADV_DONTDUMP).
+let UNDUMPED = 256
+
 fn is(a: Area, bit: Int) -> Bool = int.band(a.kind, bit) != 0
 
 fn follows(a: Area, b: Area) -> Bool =

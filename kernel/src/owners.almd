@@ -72,7 +72,7 @@ fn send(d: Int, fd: Int, why: Int) -> Unit = {
   let o = of(d)
   let band = if why == 1 then 65 else if why == 2 then 772 else 1089
   let sig = if o.sig == 0 then 29 else o.sig
-  let what = if o.sig == 0 then { code: 128, pid: 0, uid: 0, value: 0 } else { code: if has_own_codes(o.sig) then -5 else why, pid: band, uid: 0, value: fd }
+  let what = if o.sig == 0 then { err: 0, code: 128, pid: 0, uid: 0, value: 0 } else { err: 0, code: if has_own_codes(o.sig) then -5 else why, pid: band, uid: 0, value: fd }
   if o.who == 0 then ()
   else if o.kind == 0 then {
     let t = state.thread(o.who)

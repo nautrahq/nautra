@@ -1982,6 +1982,8 @@ def how_a_terminal_ends():
     said += [asked(master), failure(os.read, master, 9), failure(os.write, master, b"early"), failure(os.open, name, os.O_RDWR | os.O_NOCTTY)]
     os.unlockpt(master)
     slave = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    # The echo of what was typed is not there at once.
+    time.sleep(0.05)
     os.write(slave, b"last")
     os.close(slave)
     time.sleep(0.05)
@@ -1992,6 +1994,154 @@ def how_a_terminal_ends():
     os.close(master)
     said += [asked(slave), failure(os.read, slave, 9), failure(os.write, slave, b"late"), os.path.exists(name)]
     os.close(slave)
+    return said
+
+
+@check
+def sockets_shut_without_another_end():
+    """What shutdown does to a socket that is not connected: what it says, and what one finds after it."""
+    import select
+    def finds(s):
+        p = select.poll()
+        p.register(s, 0x3fff)
+        return [event for _, event in p.poll(0)]
+    said = []
+    there = socket.socket()
+    there.bind(("127.0.0.1", 0))
+    there.listen()
+    for family, kind in ((socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_DGRAM), (socket.AF_UNIX, socket.SOCK_STREAM)):
+        for how in (0, 1, 2):
+            with socket.socket(family, kind) as s:
+                s.setblocking(False)
+                if family == socket.AF_INET:
+                    s.bind(("127.0.0.1", 0))
+                row = [finds(s), failure(s.shutdown, how), finds(s), failure(s.recv, 5)]
+                if family == socket.AF_INET and kind == socket.SOCK_DGRAM:
+                    row += [failure(s.sendto, b"x", s.getsockname()), failure(s.recv, 5)]
+                elif family == socket.AF_INET:
+                    row += [failure(s.send, b"x"), failure(s.connect, there.getsockname())]
+                    time.sleep(0.02)
+                    row += [finds(s), failure(s.send, b"q"), failure(s.recv, 5)]
+                said.append(row)
+    # Who waits is woken by it.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        got = []
+        waits = threading.Thread(target=lambda: got.append(s.recv(5)))
+        waits.start()
+        time.sleep(0.05)
+        failure(s.shutdown, socket.SHUT_RD)
+        waits.join(5)
+        said.append(got)
+    return said
+
+
+@check
+def whose_time_a_clock_counts():
+    """The clocks of work done: of a thread, of another process, also when it has ended; sleeping by one; and which of two like signals is kept."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    def call(number, *a):
+        room = (ctypes.c_long * 2)()
+        ctypes.set_errno(0)
+        done = libc.syscall(number, *[room if x is room_here else x for x in a])
+        return errno.errorcode[ctypes.get_errno()] if done else room[0] + room[1] / 1e9
+    room_here = object()
+    read = lambda clock: call(113, clock, room_here)
+    clock = lambda who, kind: (~who << 3) | kind
+    said = []
+    ready, go = threading.Event(), threading.Event()
+    def works():
+        while time.thread_time() < 0.3:
+            pass
+        said.append(0.3 <= time.thread_time() < 0.6)
+        ready.set()
+        go.wait()
+    worker = threading.Thread(target=works)
+    before = time.thread_time()
+    worker.start()
+    ready.wait()
+    said += [time.thread_time() - before < 0.2, 0.3 <= read(clock(worker.native_id, 6)) < 0.6, read(clock(os.getpid(), 2)) >= 0.3, read(clock(worker.native_id, 2)), read(clock(os.getpid(), 3)), read(clock(1 << 20, 2))]
+    go.set()
+    worker.join()
+    pid = os.fork()
+    if pid == 0:
+        while time.process_time() < 0.5:
+            pass
+        os._exit(0)
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    said += [0.5 <= read(clock(pid, 2)) < 1, read(clock(pid, 6))]
+    os.wait()
+    said.append(read(clock(pid, 2)))
+    stop = []
+    def spins():
+        while not stop:
+            pass
+    spinner = threading.Thread(target=spins)
+    spinner.start()
+    for which in (2, clock(os.getpid(), 2)):
+        begun = time.process_time()
+        long = (ctypes.c_long * 2)(0, 200000000)
+        said += [libc.syscall(115, which, 0, long, None), time.process_time() - begun >= 0.2]
+    stop.append(1)
+    spinner.join()
+    had = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    os.kill(os.getpid(), signal.SIGUSR1)
+    pid = os.fork()
+    if pid == 0:
+        os.kill(os.getppid(), signal.SIGUSR1)
+        os._exit(0)
+    os.waitpid(pid, 0)
+    said.append(signal.sigwaitinfo([signal.SIGUSR1]).si_pid == os.getpid())
+    signal.pthread_sigmask(signal.SIG_SETMASK, had)
+    return said
+
+
+@check
+def what_is_told_of_lo():
+    """Netlink's answers for the one interface there is everywhere, and to what cannot be answered."""
+    def ask(kind, flags, body, proto=0):
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, proto) as s:
+            s.settimeout(2)
+            s.send(struct.pack("IHHII", 16 + len(body), kind, flags, 7, 0) + body)
+            said = []
+            while True:
+                got = s.recv(65536)
+                while got:
+                    size, kind, flags, number, port = struct.unpack_from("IHHII", got)
+                    said.append((kind, flags & 2, number, port == s.getsockname()[0], got[16:size]))
+                    got = got[(size + 3) & ~3:]
+                if said[-1][0] in (2, 3) or not said[-1][1]:
+                    return said
+    def attributes(body):
+        there = {}
+        while len(body) >= 4:
+            size, kind = struct.unpack_from("HH", body)
+            there[kind] = body[4:size]
+            body = body[(size + 3) & ~3:]
+        return there
+    def told(answers, head, kinds, index=None):
+        """The heads and a few of the attributes, of the interface asked for."""
+        return [(a[:4], a[4][:head], [attributes(a[4][head:]).get(k) for k in kinds]) for a in answers
+                if a[0] > 3 and (index is None or struct.unpack_from("i", a[4], 4)[0] == index)]
+    def attribute(kind, value):
+        return struct.pack("HH", 4 + len(value), kind) + value + bytes(-len(value) % 4)
+    def link(index):
+        return struct.pack("BxHiII", 0, 0, index, 0, 0)
+    def route(to, flags=0):
+        return struct.pack("BBBBBBBBI", 2, 32, 0, 0, 0, 0, 0, 0, flags) + attribute(1, bytes(to))
+    refused = lambda answers: [(a[0], struct.unpack_from("i", a[4])[0]) for a in answers]
+    here = (127, 0, 0, 1)
+    said = [told(ask(18, 1, link(1)), 16, (3, 1, 2, 4)), told(ask(18, 1, link(0) + attribute(3, b"lo\0")), 16, (3,)),
+            told(ask(22, 0x301, struct.pack("BBBBi", 2, 0, 0, 0, 0)), 8, (1, 2, 3), 1),
+            told(ask(26, 1, route(here)), 12, (15, 1, 7, 4)), told(ask(26, 1, route(here, 0x2000)), 12, (15, 1, 7, 4))]
+    said += [refused(ask(*a)) for a in ((18, 1, link(0)), (18, 1, link(0) + attribute(3, b"nope\0")), (18, 1, bytes(4)), (1000, 1, bytes(16)), (1002, 0x301, bytes(16)), (1, 5, b""))]
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 0) as s, socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as other:
+        s.bind((0, 0))
+        other.bind((0, 5))
+        ours = [line.split()[1:4] for line in open("/proc/net/netlink").read().splitlines()[1:] if line.split()[2] == str(os.getpid())]
+        said += [s.getsockopt(1, 3), s.getsockopt(1, 38), s.getsockname()[0] == os.getpid(), other.getsockname()[0] != os.getpid(), other.getsockname()[1],
+                 [line[0] for line in ours], failure(s.bind, (1, 0)), failure(s.connect, (0, 0))]
     return said
 
 
@@ -2378,6 +2528,92 @@ def a_lock_and_other_waits_on_one_word():
     said += [futex(lock, 7), lock.value == me, futex(lock, 1, 1)]
     two.join()
     return sorted(map(str, said + [futex(lock, 7), lock.value]))
+
+
+@check
+def signals_and_what_they_leave():
+    """Masks with the highest signal in them, a child's SIGCHLD, ignored signals, payloads and orphaned groups."""
+    said, some = [], {signal.SIGUSR1, signal.SIGRTMAX}
+    was = signal.pthread_sigmask(signal.SIG_BLOCK, some)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    none, soon = (ctypes.c_long * 1)(0), (ctypes.c_long * 2)(0, 1000)
+    number = 73 if os.uname().machine == "aarch64" else 271
+    libc.syscall(ctypes.c_long(number), ctypes.c_long(0), ctypes.c_long(0), soon, none, ctypes.c_long(8))
+    said.append(signal.pthread_sigmask(signal.SIG_BLOCK, []) >= some)
+    fd = libc.signalfd(-1, (ctypes.c_ulong * 1)((1 << 63) | (1 << 9)), 0o4000)
+    info = ctypes.create_string_buffer(struct.pack("<iiiiiiq", signal.SIGRTMAX, 77, -1, 0, os.getpid(), os.getuid(), 101), 128)
+    queue = 138 if number == 73 else 129
+    said.append(libc.syscall(ctypes.c_long(queue), ctypes.c_long(os.getpid()), ctypes.c_long(int(signal.SIGRTMAX)), info))
+    got = os.read(fd, 128)
+    said.append((struct.unpack_from("<Iii", got), struct.unpack_from("<iQ", got, 44)))
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCHLD])
+    pid = os.fork()
+    if pid == 0:
+        os._exit(3)
+    os.waitpid(pid, 0)
+    said += [signal.SIGCHLD in signal.sigpending(), (signal.sigtimedwait([signal.SIGCHLD], 1) or signal).si_status]
+    old = signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+    late = threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGUSR2))
+    late.start()
+    said.append(signal.sigtimedwait([signal.SIGUSR2], 0.4))
+    late.join()
+    signal.signal(signal.SIGUSR2, old)
+    signal.pthread_sigmask(signal.SIG_SETMASK, was)
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        lead = os.fork()
+        if lead == 0:
+            os.setpgid(0, 0)
+            member = os.fork()
+            if member == 0:
+                signal.signal(signal.SIGCONT, lambda *a: os.write(w, b"goes on "))
+                signal.signal(signal.SIGHUP, lambda *a: os.write(w, b"hung up "))
+                os.kill(os.getpid(), signal.SIGSTOP)
+                time.sleep(0.2)
+                os._exit(0)
+            os.waitpid(member, os.WUNTRACED)
+            os._exit(0)
+        os.waitpid(lead, 0)
+        os._exit(0)
+    os.close(w)
+    os.waitpid(pid, 0)
+    told = b""
+    while select.select([r], [], [], 5)[0]:
+        more = os.read(r, 99)
+        if not more:
+            break
+        told += more
+    return said + [sorted(told.split())]
+
+
+@check
+def names_that_change_places():
+    """renameat2: what it refuses, in what order, and what two directories that changed places are."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def rename(a, b, how=0):
+        r = libc.renameat2(-100, a.encode(), -100, b.encode(), how)
+        return errno.errorcode[ctypes.get_errno()] if r else "done"
+
+    said = []
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        os.makedirs("a/b/c")
+        os.mkdir("other")
+        open("f", "w").close()
+        os.link("f", "same")
+        said += [rename("a", "a/b", 2), rename("a/b", "a", 2), rename("a/b", "a"), rename("a", "a/b/c/d"), rename("a/b", "other/", 2), rename("f", "same", 2), rename("f", "same")]
+        said += [rename("a", "other/.", 1), rename("a", "other/."), rename("a", "other", 1), rename("a", "missing", 2), rename("a", "other", 3), rename("a", "other", 6), rename("f", "other"), rename("other", "f"), rename("f", "a/", 2)]
+        os.chdir("other")
+        said += [rename("../a", "../other", 2), os.getcwd() == d + "/a", os.path.isdir("../a/c"), os.stat("../a").st_nlink, os.stat("../other").st_nlink]
+        os.chdir(d)
+        for path in ("a/.", "a/..", "/"):
+            said.append(failure(os.rmdir, path))
+        os.chdir("/")
+    return said
 
 
 @check

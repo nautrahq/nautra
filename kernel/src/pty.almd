@@ -164,7 +164,7 @@ fn terminal_of(who: Int) -> Int = aside.first(aside.terminal(), who) - 1
 
 fn tell(group: Int, sig: Int) -> Unit =
   if group > 0 then for q in state.all_procs() {
-    if state.proc(q).pgid == group then state.raise_at(q, sig, { code: 128, pid: 0, uid: 0, value: 0 })
+    if state.proc(q).pgid == group then state.raise_at(q, sig, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
   }
 
 fn marked(n: Int, p: Pty, more: Int, less: Int) -> Pty =
@@ -621,8 +621,8 @@ fn closed(n: Int, is_master: Bool) -> Bool = {
   if is_master and p.masters <= 0 then {
     // The line is gone, and the one who leads the session is told.
     if p.session != 0 and terminal_of(p.session) == n then {
-      state.raise_at(p.session, SIGHUP, { code: 128, pid: 0, uid: 0, value: 0 })
-      state.raise_at(p.session, SIGCONT, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p.session, SIGHUP, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p.session, SIGCONT, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     }
   }
   if (is_master and p.masters <= 0) or (not is_master and p.slaves <= 0) then nobodys(n, p.session)

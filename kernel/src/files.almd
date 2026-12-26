@@ -181,11 +181,20 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
       user.copy_in(m, buf, got, 0, n)
       if at < 0 and n > 0 then moved(d, from + n)
       if n > 0 then told(v, 1)
+      if int.band(v.flags, 262144) == 0 then nodes.looked_at(v.ino, state.now())
       n
     }
   }
   else if v.kind == state.dir_kind() then -21
   else if v.kind == state.text_kind() and procfs.space_of(v.ino) != none then -22
+  else if v.kind == state.mail_kind() then {
+    let text = bytes.from_string(mq.told_of(v.id))
+    let from = if at >= 0 then at else v.at
+    let n = int.max(int.min(count, bytes.len(text) - from), 0)
+    user.copy_in(m, buf, text, from, n)
+    if at < 0 then moved(d, from + n)
+    n
+  }
   else if v.kind == state.text_kind() then {
     let from = if at >= 0 then at else v.at
     let n = int.max(int.min(count, bytes.len(v.text) - from), 0)
@@ -384,9 +393,26 @@ fn signal_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
     user.copy_in(m, buf, bytes.zeros(128), 0, 128)
     user.set_u32(m, buf, sig)
     user.set_u32(m, buf + 8, int.band(what.code, 4294967295))
-    user.set_u32(m, buf + 12, what.pid)
-    user.set_u32(m, buf + 16, what.uid)
-    user.set_u32(m, buf + 40, int.band(what.value, 4294967295))
+    user.set_u32(m, buf + 4, int.band(what.err, 4294967295))
+    // Each kind of news has places of its own for what it says.
+    let low = int.band(what.value, 4294967295)
+    if what.code == -2 then {
+      user.set_u32(m, buf + 24, what.pid)
+      user.set_u32(m, buf + 32, what.uid)
+    }
+    else if sig == 29 and what.code > 0 then {
+      user.set_u32(m, buf + 28, what.pid)
+      user.set_u32(m, buf + 20, low)
+    }
+    else {
+      user.set_u32(m, buf + 12, what.pid)
+      user.set_u32(m, buf + 16, what.uid)
+    }
+    if sig == 17 then user.set_u32(m, buf + 40, low)
+    else if what.code < 0 then {
+      user.set_u32(m, buf + 44, low)
+      user.set_i64(m, buf + 48, what.value)
+    }
     128
   }
 }
@@ -409,7 +435,7 @@ fn longest() -> Int =
   else list.get(aside.row(aside.limits(), state.pid()), 2) ?? -1
 
 fn too_long() -> Int = {
-  state.raise_on(state.tid(), 25, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+  state.raise_on(state.tid(), 25, { err: 0, code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
   -27
 }
 

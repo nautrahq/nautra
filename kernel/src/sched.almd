@@ -132,7 +132,7 @@ fn alarm_due() -> Unit =
     if t.next <= state.mono() then {
       let more = if t.every > 0 then 1 + (state.mono() - t.next) / t.every else 1
       state.put_alarm(p, { ...t, next: if t.every > 0 then t.next + more * t.every else 0 })
-      state.raise_at(p, 14, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p, 14, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     }
   }
 
@@ -218,7 +218,7 @@ fn told_parent(p: state.Proc, code: Int, value: Int) -> Unit = {
   let own = aside.row(aside.ends_with(), p.pid)
   // Only its end is told by the signal it was made to end with (clone).
   let sig = if own == [] or code > 3 then 17 else list.first(own) ?? 0
-  if state.proc(p.ppid).pid != 0 and sig != 0 then state.raise_at(p.ppid, sig, { code: code, pid: p.pid, uid: p.uid, value: value })
+  if state.proc(p.ppid).pid != 0 and sig != 0 then state.raise_at(p.ppid, sig, { err: 0, code: code, pid: p.pid, uid: p.uid, value: value })
   state.stir()
 }
 
@@ -226,7 +226,10 @@ fn let_parent_go() -> Unit = {
   let p = state.us()
   if p.lender != 0 then {
     let t = state.thread(p.lender)
-    if t.tid != 0 then state.put_thread({ ...t, state: state.running() })
+    if t.tid != 0 then {
+      state.put_thread({ ...t, state: state.running() })
+      if trace.asks(t.tid, 32) and not trace.held(t.tid) then trace.meets(t.tid, 5, trace.event(), p.pid)
+    }
     state.put_proc({ ...p, lender: 0 })
   }
 }
@@ -312,6 +315,7 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   trace.alone(me)
   nodes.release(p.cwd)
   let heir = taken_in_by(p.ppid)
+  LEFT = state.all_procs() |> list.filter((k) => state.proc(k).ppid == me and k != me)
   for k in state.all_procs() {
     let q = state.proc(k)
     if q.ppid == me and k != me then {
@@ -320,10 +324,11 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
       if q.state == state.zombie() then told_parent({ ...q, ppid: heir }, 1, 0)
       else {
         let last = aside.first(aside.told_of_end(), k)
-        if last != 0 then state.raise_at(k, last, { code: 0, pid: me, uid: p.uid, value: 0 })
+        if last != 0 then state.raise_at(k, last, { err: 0, code: 0, pid: me, uid: p.uid, value: 0 })
       }
     }
   }
+  orphaned(p)
   let a = map.get(state.proc(p.ppid).handlers, 17) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }
   state.put_proc({ ...p, state: state.zombie(), code: status, told: false, space: 0, cwd: 0, pending: 0 })
   let sig = int.band(status, 127)
@@ -331,6 +336,28 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   if own == [] and (a.handler == 1 or int.band(a.flags, 2) != 0) then buried(me)
   gone
 }
+
+// The groups that lose with p the last who could tell them to go on: where one of
+// theirs is stopped, they are told that all is over, and to go on.
+fn orphaned(p: state.Proc) -> Unit = {
+  let all = state.all_procs() |> list.map(state.proc) |> list.filter((q) => q.pid != p.pid and q.state != state.zombie())
+  let stopped = all |> list.filter((q) => q.state == state.stopped() and q.sid == p.sid) |> list.map((q) => q.pgid)
+  for group in list.unique(stopped) {
+    let theirs = all |> list.filter((q) => q.pgid == group)
+    let above = (q: state.Proc) => state.proc(q.ppid)
+    let kept = theirs |> list.any((q) => q.ppid > 1 and q.ppid != p.pid and above(q).pgid != group and above(q).sid == q.sid)
+    // Its own group is held by its parent; another by p, whose child was in it.
+    let was = if group == p.pgid then p.ppid != 0 and state.proc(p.ppid).pgid != group and state.proc(p.ppid).sid == p.sid
+      else theirs |> list.any((q) => list.contains(LEFT, q.pid))
+    if was and not kept then for q in theirs {
+      state.raise_at(q.pid, 1, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(q.pid, 18, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
+    }
+  }
+}
+
+// The children of the one that ends.
+var LEFT: List[Int] = []
 
 // Whom the children of one that ends go to: the nearest of those above it that
 // asked for them (PR_SET_CHILD_SUBREAPER), or the first process.
@@ -623,7 +650,7 @@ fn kill(target: Int, sig: Int) -> Int = {
     if able == [] then -1
     else {
       if sig != 0 then for k in able {
-        state.raise_at(k, sig, { code: 0, pid: p.pid, uid: p.uid, value: 0 })
+        state.raise_at(k, sig, { err: 0, code: 0, pid: p.pid, uid: p.uid, value: 0 })
       }
       0
     }
@@ -654,7 +681,7 @@ fn queued(m: Span, id: Int, sig: Int, at: Int) -> Int = {
   else if sig < 0 or sig > 64 then -22
   else if not may_signal(to) then -1
   else {
-    if sig != 0 then state.raise_at(to.pid, sig, { code: code, pid: user.word(m, at + 16), uid: user.word(m, at + 20), value: user.long(m, at + 24) })
+    if sig != 0 then state.raise_at(to.pid, sig, { err: user.int32(m, at + 4), code: code, pid: user.word(m, at + 16), uid: user.word(m, at + 20), value: user.long(m, at + 24) })
     0
   }
 }
@@ -816,7 +843,7 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, opt
   let mine = if news.tid != 0 then [] else list.sort(state.all_procs()) |> list.filter((k) => gone_child(k, want) and asked_for(k, options))
   let found = mine |> list.find((k) => {
     let q = state.proc(k)
-    (exited and q.state == state.zombie()) or (stops and q.state == state.stopped() and not q.told) or (continues and q.state == state.running() and q.code == 65535 and not q.told)
+    (exited and q.state == state.zombie() and not trace.unseen(k)) or (stops and q.state == state.stopped() and not q.told) or (continues and q.state == state.running() and q.code == 65535 and not q.told)
   })
   match found {
     // One that has ended is not waited for where its end is not asked about.
@@ -831,8 +858,6 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, opt
           let (own, kin) = (kernel.kin_spent(p.pid), kernel.kin_spent(k))
           aside.put(aside.children_spent(), p.pid, [own.0 + kin.0 + q.spent, own.1 + kin.1 + q.served, int.max(kernel.kin_most(p.pid), most)])
           buried(k)
-          // One that is watched is still to be seen getting the signal.
-          if not trace.is(p.pid) and not list.any(state.all_procs(), (j) => state.proc(j).ppid == p.pid and state.proc(j).state == state.zombie()) then state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(17))) })
         }
         else state.put_proc({ ...q, told: true })
       }
@@ -902,9 +927,10 @@ fn timed_signal(mut m: Buf, set: Int, info_at: Int, timeout: Int) -> Int =
   if not user.fits(m, set, 8) or (timeout != 0 and not user.fits(m, timeout, 16)) then -14
   else if timeout != 0 and user.time_at(m, timeout) == none then -22
   else {
-    let wanted = int.band(user.long(m, set), kernel.unmaskable())
+    let asked = int.band(user.long(m, set), kernel.unmaskable())
     let t = state.me()
     let p = state.us()
+    let wanted = int.band(asked, int.bnot(unheard(t)))
     let own = int.band(t.pending, wanted)
     let all = int.band(p.pending, wanted)
     if own != 0 or all != 0 then {
@@ -921,13 +947,24 @@ fn timed_signal(mut m: Buf, set: Int, info_at: Int, timeout: Int) -> Int =
     }
   }
 
+// The signals that come to nothing: ignored, and not held back.
+fn unheard(t: state.Thread) -> Int = {
+  let all = state.proc(t.pid).handlers
+  let deaf = list.range(1, 65) |> list.filter((sig) => match map.get(all, sig) {
+    some(a) => a.handler == 1 or (a.handler == 0 and quiet_by_default(sig)),
+    none => quiet_by_default(sig),
+  }) |> list.fold(0, (sum, sig) => int.bor(sum, state.sig_bit(sig)))
+  int.band(deaf, int.bnot(t.mask))
+}
+
 // Whether a thread waits for signals, and one of them has come.
 fn takes_it(t: state.Thread) -> Bool =
-  t.inside == 137 and t.state == state.waiting() and int.band(t.bits, int.bor(t.pending, state.proc(t.pid).pending)) != 0 and int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(9)) == 0
+  t.inside == 137 and t.state == state.waiting() and int.band(int.band(t.bits, int.bnot(unheard(t))), int.bor(t.pending, state.proc(t.pid).pending)) != 0 and int.band(int.bor(t.pending, state.proc(t.pid).pending), state.sig_bit(9)) == 0
 
 fn signal_info(sig: Int, what: state.Info) -> Bytes = {
   var b = bytes.buf(128)
   bytes.put_int(b, 0, sig, U32Le)
+  bytes.put_int(b, 4, int.band(what.err, 4294967295), U32Le)
   bytes.put_int(b, 8, int.band(what.code, 4294967295), U32Le)
   if list.contains([4, 5, 7, 8, 11], sig) and what.code > 0 and what.code < 128 then bytes.put_int(b, 16, what.value, I64Le)
   // A filter's: where the call was, its number, and for what machine.
@@ -1053,7 +1090,7 @@ fn broken_off(mut m: Buf, mut regs: Buf) -> Unit = {
     let over = user.long(m, stretch + 24)
     let _ = user.give_long(m, at + 8, 0)
     if inside and user.word(m, over - 4) == (list.get(had, 2) ?? 0) then cpu.set_pc(regs, over)
-    else if inside then state.raise_on(state.tid(), 11, { code: 128, pid: 0, uid: 0, value: 0 })
+    else if inside then state.raise_on(state.tid(), 11, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
   }
 }
 
@@ -1062,7 +1099,16 @@ fn broken_off(mut m: Buf, mut regs: Buf) -> Unit = {
 fn filtered(mut regs: Buf, nr: Int) -> Int = {
   let said = seccomp.verdict(state.tid(), seccomp.told(nr, cpu.pc(regs), [cpu.x(regs, 0), cpu.x(regs, 1), cpu.x(regs, 2), cpu.x(regs, 3), cpu.x(regs, 4), cpu.x(regs, 5)]), nr)
   let what = int.band(said, 4294901760)
+  let seen = trace.of(state.tid())
+  if seen.passed then trace.put({ ...seen, passed: false })
   if what == 2147418112 or what == 2147221504 then 0
+  // Its tracer sees the call first, and may change it. It is looked at once more then, but not shown again.
+  else if what == 2146435072 and seen.passed then 0
+  else if what == 2146435072 and trace.asks(state.tid(), 128) then {
+    state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
+    trace.meets(state.tid(), 7, trace.filters(), int.band(said, 65535))
+    1
+  }
   else if what == 327680 or what == 2146435072 or what == 2143289344 then {
     settled(regs, if what == 327680 then 0 - int.min(int.band(said, 65535), 4095) else -38, nr)
     1
@@ -1074,7 +1120,7 @@ fn filtered(mut regs: Buf, nr: Int) -> Int = {
     let deaf = what != 196608 or int.band(t.mask, state.sig_bit(31)) != 0 or (map.get(p.handlers, 31) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }).handler == 1
     if deaf then state.put_proc({ ...p, handlers: map.remove(p.handlers, 31) })
     state.put_thread({ ...t, mask: int.band(t.mask, int.bnot(state.sig_bit(31))) })
-    state.raise_on(t.tid, 31, { code: 1, pid: nr, uid: 3221225655, value: cpu.pc(regs) })
+    state.raise_on(t.tid, 31, { err: if what == 196608 then int.band(said, 65535) else 0, code: 1, pid: nr, uid: 3221225655, value: cpu.pc(regs) })
     1
   }
 }
@@ -1105,6 +1151,15 @@ effect fn signalled(mut m: Buf, mut regs: Buf, sig: Int) -> Int = {
   else reached(m, regs, sig, what)!
 }
 
+// What a filter says of restart_syscall, which a sleep that was stopped goes on by.
+fn barred_from_going_on(p: state.Proc) -> Int = {
+  let asleep = state.threads_of(p.pid) |> list.filter((id) => state.thread(id).state == state.waiting() and state.thread(id).deadline > 0 and list.contains([98, 101, 115], state.thread(id).inside))
+  match list.first(asleep) {
+    some(id) => seccomp.verdict(id, seccomp.told(128, cpu.pc(state.thread(id).regs), [0, 0, 0, 0, 0, 0]), 128),
+    none => 2147418112,
+  }
+}
+
 // A signal that nothing holds back any more does what it does.
 effect fn reached(mut m: Buf, mut regs: Buf, sig: Int, what: state.Info) -> Int = {
   let p = state.us()
@@ -1115,12 +1170,13 @@ effect fn reached(mut m: Buf, mut regs: Buf, sig: Int, what: state.Info) -> Int 
   if p.state == state.stopped() and (sig == 18 or sig == 9) then {
     state.put_proc({ ...p, state: state.running(), code: 65535, told: false })
     told_parent(p, 6, 18)
+    if sig == 18 and aside.any_filter() and list.contains([0, 2147483648], int.band(barred_from_going_on(p), 4294901760)) then state.raise_at(p.pid, 31, { err: 0, code: 1, pid: 128, uid: 3221225655, value: 0 })
   }
   if sig != 9 and sig != 19 and a.handler > 1 and not (fault and blocked) then {
     interrupted(m, regs, int.band(a.flags, 268435456) != 0)
     broken_off(m, regs)
     let now = state.me()
-    let saved = if now.restore >= 0 then now.restore else now.mask
+    let saved = if now.restore != -1 then now.restore else now.mask
     if not framed(m, regs, sig, a, what, saved) then 11
     else {
       let extra = if int.band(a.flags, 1073741824) != 0 then a.mask else int.bor(a.mask, state.sig_bit(sig))
@@ -1191,7 +1247,7 @@ fn stands(t: state.Thread) -> Bool = {
     trace.put({ ...v, stepped: false })
     // Where the instruction itself brought a signal, that is what it stops for.
     let quiet = deliverable(t) == 0
-    if quiet then trace.stop(t.tid, trace.signal(), 5, 0, 5, { code: 2, pid: 0, uid: 0, value: cpu.pc(t.regs) })
+    if quiet then trace.stop(t.tid, trace.signal(), 5, 0, 5, { err: 0, code: 2, pid: 0, uid: 0, value: cpu.pc(t.regs) })
     quiet
   }
   else if v.asked then {
@@ -1248,7 +1304,12 @@ fn watched_by_us(t: Int, seized: Bool, options: Int) -> Int = {
   else if int.band(options, int.bnot(3145983)) != 0 then -22
   else {
     trace.began(t, state.pid(), seized, options)
-    if not seized then state.raise_on(t, 19, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+    // One that is stopped already stands still for its tracer from now on.
+    if p.state == state.stopped() then {
+      state.put_proc({ ...p, state: state.running() })
+      trace.grouped(t, int.band(int.bshr(p.code, 8), 127))
+    }
+    if not seized then state.raise_on(t, 19, { err: 0, code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
     0
   }
 }
@@ -1290,7 +1351,7 @@ fn ptrace(mut m: Buf, op: Int, t: Int, at: Int, data: Int) -> Int = {
     trace.put({ ...trace.of(t), told: true })
     ptrace(m, op, t, at, data)
   }
-  else if v.phase == trace.runs() then -3
+  else if v.phase == trace.runs() or v.listens then -3
   else match op {
     1 => match far_word(m, q, at) {
       some(w) => if user.give_long(m, data, w) then 0 else -14,
@@ -1306,7 +1367,9 @@ fn ptrace(mut m: Buf, op: Int, t: Int, at: Int, data: Int) -> Int = {
     9 => trace.goes_on(t, 2, data),
     24 => trace.goes_on(t, 1, data),
     17 => {
+      let with_group = trace.with_group(t)
       let r = trace.goes_on(t, 0, data)
+      if r == 0 and with_group != 0 then state.put_proc({ ...state.proc(q.pid), state: state.stopped(), code: int.bshl(with_group, 8) + 127, told: true })
       if r == 0 then {
         let given = trace.of(t).given
         let what = trace.of(t).what
@@ -1322,7 +1385,7 @@ fn ptrace(mut m: Buf, op: Int, t: Int, at: Int, data: Int) -> Int = {
     16897 => if user.give_long(m, data, v.message) then 0 else -14,
     16898 => if v.sig == 0 then -22 else if user.give(m, data, signal_info(v.sig, v.what)) then 0 else -14,
     16899 => if not user.fits(m, data, 128) then -14 else {
-      trace.put({ ...v, sig: user.int32(m, data), what: { code: user.int32(m, data + 8), pid: user.word(m, data + 16), uid: user.word(m, data + 20), value: user.long(m, data + 24) } })
+      trace.put({ ...v, sig: user.int32(m, data), what: { err: user.int32(m, data + 4), code: user.int32(m, data + 8), pid: user.word(m, data + 16), uid: user.word(m, data + 20), value: user.long(m, data + 24) } })
       0
     },
     16900 => trace.registers(m, t, at, data),
@@ -1357,7 +1420,7 @@ fn settled(mut regs: Buf, r: Int, nr: Int) -> Unit = {
       let took = nr == 63 or nr == 65 or nr == 67 or nr == 69 or nr == 286
       let sent = nr == 64 or nr == 66 or nr == 68 or nr == 70 or nr == 287
       let q = if took then { ...t, reads: t.reads + 1, got: t.got + int.max(r, 0) } else if sent then { ...t, writes: t.writes + 1, gave: t.gave + int.max(r, 0) } else t
-      state.put_thread({ ...state.holding(q, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore >= 0 then t.restore else t.mask, restore: -1 })
+      state.put_thread({ ...state.holding(q, bytes.to_bytes(regs)), done: 0, deadline: 0, mask: if t.restore != -1 then t.restore else t.mask, restore: -1 })
     }
   }
 }
@@ -1419,6 +1482,7 @@ fn restored(data: Bytes) -> Result[Unit, String] = match keep.restored(data) {
     for (s, m) in memories {
       elsewhere.store(s, m)
     }
+    vfs.own_mounts()
     ok(())
   },
 }
@@ -1433,7 +1497,7 @@ effect fn resumed() -> Int = {
   }
   for p in state.all_procs() {
     locks.runs(p, vfs.at(state.proc(p).exe))
-    if map.contains(state.proc(p).handlers, 63) then state.raise_at(p, 63, { code: 128, pid: 0, uid: 0, value: 0 })
+    if map.contains(state.proc(p).handlers, 63) then state.raise_at(p, 63, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
   }
   going(state.me().regs, "")!
 }
@@ -1476,6 +1540,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
   // The time since a process last left its program, while the kernel saw to it.
   var left_at = 0
   var for_whom = 0
+  var by_whom = 0
   var inside = 0
   let tracing = env.get("NAUTRA_KERNEL_TRACE") != none
   state.silence(keep_to != "")
@@ -1503,13 +1568,13 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       if asked > 0 then {
         let what = (map.get(state.proc(1).handlers, asked) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }).handler
         if what == 0 then result = some(128 + asked)
-        else if what > 1 then state.raise_at(1, asked, { code: 0, pid: 0, uid: 0, value: 0 })
+        else if what > 1 then state.raise_at(1, asked, { err: 0, code: 0, pid: 0, uid: 0, value: 0 })
       }
     }
     if pages.SPENT then {
       pages.SPENT = false
       say("pid ${state.pid()}: ended, as there was no more memory for it (-m)")!
-      state.raise_at(state.pid(), 9, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(state.pid(), 9, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     }
     if WOKEN then {
       WOKEN = false
@@ -1582,6 +1647,9 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
         clock()!
         let ran = state.us()
         if for_whom != ran.pid and inside > 0 and state.proc(for_whom).pid != 0 then state.put_proc({ ...state.proc(for_whom), served: state.proc(for_whom).served + inside })
+        if inside > 0 then state.worked(by_whom, 0, inside)
+        state.worked(now.tid, state.mono() - begin, 0)
+        by_whom = now.tid
         state.put_proc({ ...ran, spent: ran.spent + state.mono() - begin, served: ran.served + (if for_whom == ran.pid then inside else 0) })
         inside = 0
         for_whom = ran.pid
@@ -1643,7 +1711,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             // Who asked to be told of its parent's end (PR_SET_PDEATHSIG) is told of the end of the thread that made it.
             for k in state.all_procs() {
               let last = aside.first(aside.told_of_end(), k)
-              if last != 0 and aside.first(aside.made_by(), k) == t1.tid and state.proc(k).ppid == state.pid() then state.raise_at(k, last, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+              if last != 0 and aside.first(aside.made_by(), k) == t1.tid and state.proc(k).ppid == state.pid() then state.raise_at(k, last, { err: 0, code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
             }
             let lender = aside.first(aside.lends(), t1.tid)
             aside.gone(t1.tid)
@@ -1675,7 +1743,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if one then result = some(int.band(a0, 255))
           }
           else if nr == 139 then {
-            if not unframed(m, regs) then state.raise_on(who, 11, { code: 1, pid: 0, uid: 0, value: cpu.xs(regs, 31) })
+            if not unframed(m, regs) then state.raise_on(who, 11, { err: 0, code: 1, pid: 0, uid: 0, value: cpu.xs(regs, 31) })
             state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
           }
           else if nr == 221 or nr == 281 then {
@@ -1688,6 +1756,8 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                 if state.space(held).users > 1 and not pool.can(START) then settled(regs, -12, nr)
                 else {
                   let me = state.tid()
+                  state.comes_first(state.me())
+                  state.begins_program()
                   for other in state.threads_of(state.pid()) {
                     if other != me then files.loosened(other)
                     if other != me then rights.thread_gone(other)
@@ -1736,11 +1806,11 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     let left = state.us()
                     state.put_proc({ ...left, handlers: map.filter(left.handlers, (k, _) => k != 11) })
                     state.put_thread({ ...state.me(), mask: int.band(state.me().mask, int.bnot(1024)) })
-                    state.raise_at(state.pid(), 11, { code: 128, pid: 0, uid: 0, value: 0 })
+                    state.raise_at(state.pid(), 11, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
                   }
                   state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
                   if trace.asks(state.pid(), 16) then trace.meets(state.pid(), 4, trace.event(), me)
-                  else if trace.is(state.pid()) and not trace.of(state.pid()).seized then state.raise_on(state.pid(), 5, { code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
+                  else if trace.is(state.pid()) and not trace.of(state.pid()).seized then state.raise_on(state.pid(), 5, { err: 0, code: 0, pid: state.pid(), uid: state.us().uid, value: 0 })
                 }
               },
             }
@@ -1765,15 +1835,15 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
               455 => wait_two(m, regs, a0, a1, a2, a3, a4, a5),
               456 => requeue_two(m, a0, a1, a2, a3),
               129 => kill(user.signed(a0), user.signed(a1)),
-              130 => kill_thread(0, user.signed(a0), user.signed(a1), { code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
-              131 => if user.signed(a0) <= 0 then -22 else kill_thread(user.signed(a0), user.signed(a1), user.signed(a2), { code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
+              130 => kill_thread(0, user.signed(a0), user.signed(a1), { err: 0, code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
+              131 => if user.signed(a0) <= 0 then -22 else kill_thread(user.signed(a0), user.signed(a1), user.signed(a2), { err: 0, code: -6, pid: state.pid(), uid: state.us().uid, value: 0 }),
               133 => if a1 != 8 then -22 else if not user.fits(m, a0, 8) then -14 else {
                 kernel.swapped_mask(m, a0)
                 state.blocked()
               },
               137 => if a3 != 8 then -22 else timed_signal(m, a0, a1, a2),
               138 => queued(m, a0, a1, a2),
-              240 => if not user.fits(m, a3, 128) then -14 else kill_thread(a0, a1, a2, { code: user.int32(m, a3 + 8), pid: user.word(m, a3 + 16), uid: user.word(m, a3 + 20), value: user.long(m, a3 + 24) }),
+              240 => if not user.fits(m, a3, 128) then -14 else kill_thread(a0, a1, a2, { err: user.int32(m, a3 + 4), code: user.int32(m, a3 + 8), pid: user.word(m, a3 + 16), uid: user.word(m, a3 + 20), value: user.long(m, a3 + 24) }),
               270 => across(m, a0, a1, a2, a3, a4, a5, false),
               271 => across(m, a0, a1, a2, a3, a4, a5, true),
               220 => clone(m, regs, a0, a1, a2, a3, a4),
@@ -1808,9 +1878,9 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
           let bad = if why == 1 then maps.mended(m, what) else 0
           let fault = match why {
             // SEGV_ACCERR where something is, SEGV_MAPERR where nothing is; BUS_ADRERR past a file's end.
-            1 => (bad, { code: if bad == 7 or maps.there(m, what, what + 1) then 2 else 1, pid: 0, uid: 0, value: what }),
-            2 => (4, { code: 1, pid: what, uid: 0, value: cpu.pc(regs) }),
-            _ => (5, { code: 1, pid: 0, uid: 0, value: cpu.pc(regs) }),
+            1 => (bad, { err: 0, code: if bad == 7 or maps.there(m, what, what + 1) then 2 else 1, pid: 0, uid: 0, value: what }),
+            2 => (4, { err: 0, code: 1, pid: what, uid: 0, value: cpu.pc(regs) }),
+            _ => (5, { err: 0, code: 1, pid: 0, uid: 0, value: cpu.pc(regs) }),
           }
           let (number, told) = fault
           if pages.SPENT then state.put_thread(state.holding(state.me(), bytes.to_bytes(regs)))
