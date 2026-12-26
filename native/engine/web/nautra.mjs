@@ -152,9 +152,17 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
   const doors = publish.map((port) => ({ port, id: 0, queue: [], bell: pipe() }));
   let memory = null;
   let framesAt = 0;
-  const u8 = () => new Uint8Array(memory.buffer);
-  const dv = () => new DataView(memory.buffer);
-  const unsigned = (f) => (...given) => f(...given.map((x) => (typeof x === "number" ? x >>> 0 : x)));
+  // One view of each kind, made again when the memory has grown: they are asked for at every call.
+  let bytesOf = null;
+  let numbersOf = null;
+  const u8 = () => (bytesOf?.buffer === memory.buffer ? bytesOf : (bytesOf = new Uint8Array(memory.buffer)));
+  const dv = () => (numbersOf?.buffer === memory.buffer ? numbersOf : (numbersOf = new DataView(memory.buffer)));
+  const unsigned = (f) => (...given) => {
+    for (let k = 0; k < given.length; k++) if (typeof given[k] === "number") given[k] >>>= 0;
+    return f(...given);
+  };
+  // An address of the guest's, which has 48 bits at most, as a number: a BigInt is made anew each time.
+  const address = (at) => dv().getUint32(at, true) + dv().getUint32(at + 4, true) * 4294967296;
   const suspending = (f) => new WebAssembly.Suspending(unsigned(f));
   const all = (group) => Object.fromEntries(Object.entries(group).map(([name, f]) => [name, typeof f === "function" ? unsigned(f) : f]));
   const block = (handle) => ({ base: handle + PAYLOAD, len: dv().getUint32(handle + 4, true) });
@@ -319,7 +327,9 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       if (!jit.runs[slot]) return;
       jit.table.set(slot, null);
       jit.runs[slot] = null;
-      for (const key of jit.heads.get(slot) ?? []) if (jit.entries.get(key) === slot) jit.entries.delete(key);
+      const { space, starts } = jit.heads.get(slot);
+      const own = jit.entries.get(space);
+      for (const pc of starts) if (own?.get(pc) === slot) own.delete(pc);
       jit.heads.delete(slot);
       jit.spans.delete(slot);
       const first = jit.of.get(slot);
@@ -332,8 +342,10 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
     wipe() {
       if (jit.cache) u8().fill(0, jit.cache, jit.cache + CACHE_SLOTS * 16);
     },
+    // The slot of what starts at pc in a space.
+    at: (space, pc) => jit.entries.get(space)?.get(pc),
     find: (pc) => {
-      const slot = jit.entries.get(`${jit.space}:${pc}`);
+      const slot = jit.at(jit.space, Number(pc));
       if (slot === undefined) return -1;
       const module = jit.modules.get(jit.of.get(slot));
       if (module) module.turn = jit.turn;
@@ -373,13 +385,15 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
           for (let t = 0; t + 2 < triples.length; t += 3) if (Number(triples[t]) === k) own.push([triples[t + 1], triples[t + 2]]);
           jit.spans.set(first + k, own);
           for (const [lo, hi] of own) for (let page = lo >> 12n; page <= (hi - 1n) >> 12n; page++) jit.pages.add(page);
-          jit.heads.set(first + k, []);
+          jit.heads.set(first + k, { space, starts: [] });
         }
         for (let p = 0; p + 1 < pairs.length; p += 2) {
           const slot = first + Number(pairs[p + 1]);
           if (!jit.runs[slot]) continue;
-          jit.entries.set(`${space}:${pairs[p]}`, slot);
-          jit.heads.get(slot).push(`${space}:${pairs[p]}`);
+          const pc = Number(pairs[p]);
+          if (!jit.entries.has(space)) jit.entries.set(space, new Map());
+          jit.entries.get(space).set(pc, slot);
+          jit.heads.get(slot).starts.push(pc);
         }
         jit.make(first, count, wasm.length);
         translated(count, wasm.length);
@@ -410,8 +424,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       let done = 0n;
       while (done < budget) {
         if (dv().getBigInt64(r.base + AT_STOP, true) !== 0n) break;
-        const pc = dv().getBigInt64(r.base + AT_PC, true);
-        const slot = jit.entries.get(`${space}:${pc}`);
+        const slot = jit.at(space, address(r.base + AT_PC));
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
         jit.modules.get(jit.of.get(slot)).turn = jit.turn;
@@ -433,13 +446,14 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       let gone = 0;
       for (const [slot, spans] of jit.spans) {
         if (!spans.some(([a, b]) => a < hi && lo < b)) continue;
-        const heads = jit.heads.get(slot) ?? [];
-        const own = heads.filter((key) => key.startsWith(`${space}:`));
-        if (!own.length) continue;
-        for (const key of own) if (jit.entries.get(key) === slot) jit.entries.delete(key);
-        jit.heads.set(slot, heads.filter((key) => !own.includes(key)));
+        const heads = jit.heads.get(slot);
+        if (heads.space !== space || !heads.starts.length) continue;
+        const own = jit.entries.get(space);
+        for (const pc of heads.starts) if (own?.get(pc) === slot) own.delete(pc);
+        heads.starts = [];
         gone++;
       }
+      if (!jit.entries.get(space)?.size) jit.entries.delete(space);
       if (gone) jit.wipe();
       return BigInt(gone);
     },

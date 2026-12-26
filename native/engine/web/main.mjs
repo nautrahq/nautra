@@ -68,7 +68,8 @@ function draw() {
   // The program's own words: how long it takes to come up is up to it.
   $('wrote').textContent = wrote;
 }
-const redraw = () => (frame ||= requestAnimationFrame(draw));
+// Ten times a second is enough to follow: every drawing leaves tens of kilobytes of layout behind.
+const redraw = () => (frame ||= setTimeout(draw, 100));
 
 function speak() {
   document.documentElement.lang = { zh: 'zh-Hans' }[current()] ?? current();
