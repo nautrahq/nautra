@@ -78,6 +78,13 @@ fn touched(j: Jit, lo: Int, hi: Int) -> Jit = if not j.on then j else {
   }
 }
 
+// What the host has given up to make room is counted from nothing again, and translated when it is hot.
+fn given_up(done: Map[Int, Int]) -> List[Int] =
+  map.keys(done) |> list.filter((pc) => {
+    let id = map.get(done, pc) ?? -1
+    id >= 0 and ready(id) < 0
+  })
+
 fn burst(mut m: Buf, mut regs: Buf, budget: Int, j: Jit) -> Jit = {
   bytes.copy_from(m, regs, 0, 0, cpu.size())
   cpu.release(m)
@@ -114,6 +121,14 @@ fn run(mut m: Buf, budget: Int, j: Jit) -> Jit = {
       exited = true
       expect = -1
     } else {
+      let had = if asks then map.get(done, here) ?? -1 else -1
+      if on and had >= 0 and ready(had) < 0 then {
+        for pc in given_up(done) {
+          done = map.remove(done, pc)
+          heat[pc] = 0
+        }
+        regions = list.filter(regions, (r) => ready(r.id) >= 0)
+      }
       if on and fresh_head then {
         let h = (map.get(heat, here) ?? 0) + 1
         heat[here] = h
