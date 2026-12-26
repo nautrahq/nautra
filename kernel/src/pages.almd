@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
-// three words from 2048 (where the next table goes, how many frames the space
-// holds and how many it held at most), the pages translated code reached last (4096 to 16384,
+// four words from 2048 (where the next table goes, how many frames the space
+// holds, how many it held at most, and the first table given up), the pages translated code reached last (4096 to 16384,
 // remembered), the top table at 16384 (one word for each 256 GiB of the 48-bit
 // space), then the others in the order they were first needed, 2048 words each:
 // middle tables (one word for each 128 MiB of 256 GiB) and lower ones (one for
@@ -247,7 +247,12 @@ fn slot_of(mut m: Buf, a: Int) -> Int = {
 // Where the table the word at at names starts, made now if there is none.
 fn below(mut m: Buf, at: Int) -> Int = {
   if word(m, at) == 0 then {
-    let t = taken(m, table())
+    let left = word(m, spare_at())
+    let t = if left == 0 then taken(m, table()) else left
+    if left != 0 then {
+      bytes.put_int(m, spare_at(), word(m, left), I64Le)
+      bytes.put_int(m, left, 0, I64Le)
+    }
     bytes.put_int(m, at, t, I64Le)
   }
   word(m, at)
@@ -260,11 +265,55 @@ fn mark(mut m: Buf, lo: Int, hi: Int) -> Unit = coded(m, lo, hi, 3)
 // The pieces from lo up to hi stop being the guest's. A page with none left
 // gives its frame back; what the others held is zeroed, unless the frame is an
 // object's: others may show it still.
-fn unmark(mut m: Buf, lo: Int, hi: Int) -> Unit = {
-  for (a, end) in spans(int.max(lo, 4096), int.min(hi, limit())) {
-    if not is_object(entry(m, a)) then zero(m, a, end)
+fn unmark(mut m: Buf, lo: Int, hi: Int) -> Unit =
+  for (from, to) in tabled(m, int.max(lo, 4096), int.min(hi, limit())) {
+    for (a, end) in spans(from, to) {
+      if not is_object(entry(m, a)) then zero(m, a, end)
+    }
+    coded(m, from, to, 0)
+    emptied(m, from)
   }
-  coded(m, lo, hi, 0)
+
+// The parts of a range that have a lower table, one for each: what was only set
+// aside has none, however wide it is.
+fn tabled(m: Span, lo: Int, hi: Int) -> List[(Int, Int)] = {
+  var out: List[(Int, Int)] = []
+  var a = lo
+  while a < hi {
+    let middle = word(m, top() + int.bshr(a, 38) * 8)
+    let end = int.min(hi, int.bshl(int.bshr(a, if middle == 0 then 38 else 27) + 1, if middle == 0 then 38 else 27))
+    if middle != 0 and word(m, middle + int.band(int.bshr(a, 27), 2047) * 8) != 0 then out = out + [(a, end)]
+    a = end
+  }
+  out
+}
+
+// Where the first of the lower tables that are used no more starts, or 0: each
+// has where the next one starts as its first word, and is zeros otherwise.
+fn spare_at() -> Int = 2072
+
+// The lower table for a is given up if nothing is left in it, so that who maps
+// here and there, a little at a time, does not leave tables behind.
+fn emptied(mut m: Buf, a: Int) -> Unit =
+  if a >= 4096 and a < limit() then {
+    let middle = word(m, top() + int.bshr(a, 38) * 8)
+    let at = middle + int.band(int.bshr(a, 27), 2047) * 8
+    let t = if middle == 0 then 0 else word(m, at)
+    if t != 0 and all_zeros(m, t, int.band(int.bshr(a, 16), 2047)) then {
+      bytes.put_int(m, at, 0, I64Le)
+      bytes.put_int(m, t, word(m, spare_at()), I64Le)
+      bytes.put_int(m, spare_at(), t, I64Le)
+    }
+  }
+
+// The words of the table at t, looked at from the first on: what lies beside
+// what was unmapped is likeliest to be there still.
+fn all_zeros(m: Span, t: Int, first: Int) -> Bool = {
+  var k = 0
+  while k < wide() and word(m, t + int.band(first + k, wide() - 1) * 8) == 0 {
+    k = k + 1
+  }
+  k == wide()
 }
 
 // The page of a shows the frame f of an object from now on, which it holds.
@@ -502,6 +551,25 @@ fn spans(lo: Int, hi: Int) -> List[(Int, Int)] = {
     a = end
   }
   out
+}
+
+test "a table that nothing is left in is used again, and a wide range without any is passed over" {
+  var m = bytes.thaw(fresh(0))
+  mark(m, 4294967296, 4294967296 + 65536)
+  let used = word(m, next_at())
+  unmark(m, 65536, limit())
+  assert_eq(tabled(m, 4096, limit()), [])
+  for k in 1..<20 {
+    let a = 4294967296 + k * 134217728
+    mark(m, a, a + 4096)
+    assert_eq(code(m, a), 3)
+    unmark(m, a, a + 4096)
+    assert_eq(code(m, a), 0)
+  }
+  assert_eq(word(m, next_at()), used)
+  mark(m, 4294967296, 4294967296 + 8192)
+  unmark(m, 4294967296, 4294967296 + 4096)
+  assert_eq((code(m, 4294967296), code(m, 4294967296 + 4096)), (0, 3))
 }
 
 test "a page has no frame until it is placed, and reads as zeros after" {

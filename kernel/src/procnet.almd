@@ -5,7 +5,7 @@ import self.bits
 import self.names
 import self.socks
 
-let FILES: List[String] = ["dev", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6", "unix", "igmp", "igmp6", "if_inet6", "snmp", "netstat", "sockstat", "sockstat6", "route", "arp", "packet", "dev_mcast"]
+let FILES: List[String] = ["dev", "tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "raw", "raw6", "unix", "igmp", "igmp6", "if_inet6", "snmp", "netstat", "sockstat", "sockstat6", "route", "arp", "packet", "dev_mcast", "netlink", "ipv6_route", "mcfilter", "mcfilter6", "anycast6", "ptype", "psched"]
 
 fn hex(n: Int, width: Int) -> String = string.pad_start(string.to_upper(int.to_hex(n)), width, "0")
 
@@ -105,6 +105,24 @@ fn igmp_six() -> String =
   [("ff020000000000000000000000000001", 1), ("ff010000000000000000000000000001", 1)] + groups_six()
     |> list.map(((g, users)) => "1    lo              ${g} ${right(users, 5)} 0000000C 0\n") |> list.join("")
 
+fn left(n: Int, width: Int) -> String = string.pad_end(int.to_string(n), width, " ")
+
+// The kernel's own end of what tells of the network, and those that ask it.
+fn netlink() -> String = {
+  let line = (proto: Int, port: Int, groups: Int, node: Int) =>
+    "0000000000000000 ${left(proto, 3)} ${left(port, 10)} ${string.pad_start(int.to_hex(groups), 8, "0")} 0        0        0     2        0        ${left(node, 8)}\n"
+  let lines = socks.all() |> list.sort |> list.filter((id) => socks.get(id).family == 16) |> list.map((id) => {
+    let s = socks.get(id)
+    line(s.proto, socks.ported_as(s), int.band(socks.groups_of(s), 4294967295), inode(id))
+  })
+  "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n" + line(0, 0, 0, 1) + list.join(lines, "")
+}
+
+fn way_six(long: String, to: String, rest: String) -> String = {
+  let zero = string.repeat("0", 32)
+  "${to} ${long} ${zero} 00 ${zero} ${rest}       lo\n"
+}
+
 fn n(name: String) -> Int = socks.counted(name)
 
 // How many TCP connections stand, which SNMP counts at both of their ends.
@@ -153,6 +171,12 @@ fn text(name: String) -> String = match name {
   "route" => string.pad_end("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT", 127, " ") + "\n",
   "arp" => "IP address       HW type     Flags       HW address            Mask     Device\n",
   "packet" => "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n",
+  "netlink" => netlink(),
+  "ipv6_route" => way_six("00", string.repeat("0", 32), "ffffffff 00000001 00000000 00200200") + way_six("80", string.repeat("0", 31) + "1", "00000000 00000002 00000000 80200001") + way_six("00", string.repeat("0", 32), "ffffffff 00000001 00000000 00200200"),
+  "mcfilter" => "Idx Device        MCA        SRC    INC    EXC\n",
+  "mcfilter6" => "Idx Device                Multicast Address                   Source Address    INC    EXC\n",
+  "ptype" => "Type Device      Function\n0800          ip_rcv\n0806          arp_rcv\n86dd          ipv6_rcv\n",
+  "psched" => "000003e8 00000040 000f4240 3b9aca00\n",
   _ => "",
 }
 

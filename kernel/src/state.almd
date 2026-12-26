@@ -24,7 +24,7 @@ type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restor
 // between them is given below 0.
 type Pipe = { data: Bytes, readers: Int, writers: Int, room: Int, packets: List[Int] }
 
-type Info = { code: Int, pid: Int, uid: Int, value: Int }
+type Info = { err: Int, code: Int, pid: Int, uid: Int, value: Int }
 
 type Timer = { next: Int, every: Int, late: Int }
 
@@ -156,6 +156,9 @@ fn start() -> Unit = {
   THREADS = map.new()
   GRIPS = map.new()
   THREADED = false
+  WORKED = map.new()
+  OTHERS = map.new()
+  RUNS = map.new()
   OPENED = map.new()
   SPACES = map.new()
   CODES = map.new()
@@ -305,6 +308,8 @@ fn put_proc(p: Proc) -> Unit = {
 
 fn drop_proc(p: Int) -> Unit = {
   PROCS = map.remove(PROCS, p)
+  RUNS = map.remove(RUNS, p)
+  if map.len(OTHERS) > 0 then OTHERS = map.remove(OTHERS, p)
 }
 
 fn all_procs() -> List[Int] = map.keys(PROCS)
@@ -324,6 +329,51 @@ fn put_thread(t: Thread) -> Unit = {
 
 fn drop_thread(t: Int) -> Unit = {
   THREADS = map.remove(THREADS, t)
+  if map.len(WORKED) > 0 then WORKED = map.remove(WORKED, t)
+}
+
+// How many programs were begun so far, and which of them each process runs that
+// began one: a file of its memory that was open before shows none of it.
+var BEGUN: Int = 0
+var RUNS: Map[Int, Int] = map.new()
+
+fn runs(p: Int) -> Int = map.get(RUNS, p) ?? 0
+
+fn begins_program() -> Unit = {
+  BEGUN = BEGUN + 1
+  RUNS[PID] = BEGUN
+}
+
+// How long threads other than their process's first ran, in the program and in
+// the kernel, and what they come to in each process. What is left of the
+// process's own time is its first thread's.
+var WORKED: Map[Int, (Int, Int)] = map.new()
+var OTHERS: Map[Int, (Int, Int)] = map.new()
+
+fn worked(tid: Int, spent: Int, served: Int) -> Unit =
+  if THREADED then {
+    let t = thread(tid)
+    if t.tid != t.pid then {
+      let (a, b) = map.get(WORKED, tid) ?? (0, 0)
+      WORKED[tid] = (a + spent, b + served)
+      let (c, d) = map.get(OTHERS, t.pid) ?? (0, 0)
+      OTHERS[t.pid] = (c + spent, d + served)
+    }
+  }
+
+fn thread_time(t: Thread) -> (Int, Int) =
+  if t.tid != t.pid then map.get(WORKED, t.tid) ?? (0, 0)
+  else {
+    let p = proc(t.pid)
+    let (a, b) = map.get(OTHERS, t.pid) ?? (0, 0)
+    (p.spent - a, p.served - b)
+  }
+
+// A thread that is to be its process's first and only one takes its time along.
+fn comes_first(t: Thread) -> Unit = {
+  let (a, b) = thread_time(t)
+  let p = proc(t.pid)
+  OTHERS[t.pid] = (p.spent - a, p.served - b)
 }
 
 fn all_threads() -> List[Int] = map.keys(THREADS)
@@ -588,13 +638,25 @@ fn unstir(o: Int) -> Unit = {
 
 fn sig_bit(sig: Int) -> Int = int.bshl(1, sig - 1)
 
-fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { code: 0, pid: 0, uid: 0, value: 0 }
+fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { err: 0, code: 0, pid: 0, uid: 0, value: 0 }
 
-// A signal of the later kind (32 and on) that came while one like it was waiting
-// waits behind it, with what it says; the earlier kind are one, however many came.
+fn retold(who: Int, sig: Int, what: Info) -> Unit = {
+  INFOS[who * 64 + sig] = what
+}
+
+// A signal of the later kind (32 and on) or a timer's that came while one like it
+// was waiting waits behind it, with what it says; of the earlier kind only the
+// first is kept, however many came.
 var LINE: List[(Int, Int, Info)] = []
 
 fn is_waiting(who: Int, sig: Int) -> Bool = int.band(if who < 0 then thread(0 - who).pending else proc(who).pending, sig_bit(sig)) != 0
+
+// Whether a timer's signal is on its way, first or behind others.
+fn in_line(who: Int, sig: Int, id: Int) -> Bool = list.any(LINE, ((w, s, what)) => w == who and s == sig and what.code == -2 and what.pid == id)
+
+fn told_behind(who: Int, sig: Int, what: Info) -> Unit = {
+  LINE = LINE |> list.map(((w, s, had)) => if w == who and s == sig and had.code == -2 and had.pid == what.pid then (w, s, what) else (w, s, had))
+}
 
 fn next_in_line() -> Unit =
   if LINE != [] then {
@@ -605,11 +667,22 @@ fn next_in_line() -> Unit =
     }
   }
 
+// One that goes on (SIGCONT) is no longer to stop.
+fn stops_undone(p: Int) -> Unit =
+  for t in threads_of(p) {
+    let q = thread(t)
+    if int.band(q.pending, STOPS) != 0 then THREADS[t] = { ...q, pending: int.band(q.pending, int.bnot(STOPS)) }
+  }
+
+// 19 to 22, as bits.
+let STOPS = 3932160
+
 fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
   let q = proc(p)
-  if q.pid != 0 and q.state != zombie() and sig >= 32 and is_waiting(p, sig) then LINE = LINE + [(p, sig, what)]
-  else if q.pid != 0 and q.state != zombie() then {
-    let cleared = if sig == 18 then int.band(q.pending, int.bnot(int.bor(sig_bit(19), int.bor(sig_bit(20), int.bor(sig_bit(21), sig_bit(22)))))) else q.pending
+  if sig == 18 then stops_undone(p)
+  if q.pid != 0 and q.state != zombie() and (sig >= 32 or what.code == -2) and is_waiting(p, sig) then LINE = LINE + [(p, sig, what)]
+  else if q.pid != 0 and q.state != zombie() and (sig == 18 or not is_waiting(p, sig)) then {
+    let cleared = if sig == 18 then int.band(q.pending, int.bnot(STOPS)) else q.pending
     PROCS[p] = { ...q, pending: int.bor(cleared, sig_bit(sig)) }
     INFOS[p * 64 + sig] = what
     stir()
@@ -618,8 +691,8 @@ fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
 
 fn raise_on(t: Int, sig: Int, what: Info) -> Unit = {
   let q = thread(t)
-  if q.tid != 0 and sig >= 32 and is_waiting(0 - t, sig) then LINE = LINE + [(0 - t, sig, what)]
-  else if q.tid != 0 then {
+  if q.tid != 0 and (sig >= 32 or what.code == -2) and is_waiting(0 - t, sig) then LINE = LINE + [(0 - t, sig, what)]
+  else if q.tid != 0 and not is_waiting(0 - t, sig) then {
     THREADS[t] = { ...q, pending: int.bor(q.pending, sig_bit(sig)) }
     INFOS[t * 64 + sig] = what
     stir()

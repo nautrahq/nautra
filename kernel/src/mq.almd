@@ -105,6 +105,16 @@ fn until(m: Span, at: Int) -> Result[Int, Int] =
     none => err(if user.fits(m, at, 16) then 22 else 14),
   }
 
+// What reading a queue as a file gives.
+fn told_of(id: Int) -> String = match map.get(QUEUES, id) {
+  some(q) => {
+    let held = list.fold(q.all, 0, (sum, x) => sum + bytes.len(x.data))
+    let wide = (n: Int, width: Int) => string.pad_end("${n}", width, " ")
+    "QSIZE:${wide(held, 10)} NOTIFY:${wide(if q.tell.pid == 0 then 0 else q.tell.how, 5)} SIGNO:${wide(if q.tell.pid != 0 and q.tell.how == 0 then q.tell.sig else 0, 5)} NOTIFY_PID:${wide(q.tell.pid, 6)}\n"
+  },
+  none => "",
+}
+
 fn waits(v: state.Desc, ns: Int) -> Int =
   if int.band(v.flags, state.nonblock()) != 0 then -11
   else {
@@ -127,7 +137,7 @@ fn sent(m: Span, v: state.Desc, at: Int, n: Int, priority: Int, timeout: Int) ->
         let first = q.all == []
         let tells = first and q.tell.pid != 0
         QUEUES[v.id] = { ...q, all: before + [{ priority: priority, data: user.span(m, at, at + n) }] + list.drop(q.all, list.len(before)), tell: if tells then no_one() else q.tell }
-        if tells and q.tell.how == 0 then state.raise_at(q.tell.pid, q.tell.sig, { code: -3, pid: state.pid(), uid: state.us().uid, value: q.tell.value })
+        if tells and q.tell.how == 0 then state.raise_at(q.tell.pid, q.tell.sig, { err: 0, code: -3, pid: state.pid(), uid: state.us().uid, value: q.tell.value })
         if tells then told(q.tell, 1)
         state.came(state.object(v))
         0
