@@ -83,7 +83,8 @@ def ran(name):
     # A test that ends the process early leaves neither word on a line of its own.
     whole = re.search(r"^(PASS|FAIL)$", text, re.M) is not None and re.search(r"^ended [01]$", text, re.M) is not None
     said = [line for line in text.splitlines() if not re.match(r"\s*(=== |--- (PASS|SKIP))", line)]
-    return {"cases": cases, "whole": whole, "seconds": round(time.monotonic() - begun, 1), "out": "\n".join(said)[-8000:]}
+    begun_tests = re.findall(r"^=== RUN\s+(\S+)", text, re.M)
+    return {"cases": cases, "whole": whole, "begun": begun_tests, "seconds": round(time.monotonic() - begun, 1), "out": "\n".join(said)[-8000:]}
 
 
 def lost_in(name, said):
@@ -100,7 +101,14 @@ def good(name, said):
 def judged(name):
     first = ran(name)
     # Some of the tests measure time, and this machine runs several at once.
-    said = first if good(name, first) else ran(name)
+    # What the first run said is told now: a second that hangs as well can
+    # outlast the job, and then nothing after this is printed.
+    if good(name, first):
+        said = first
+    else:
+        begun = first["begun"][-1] if first["begun"] else "nothing"
+        print(f"again {name}  ({first['seconds']:.0f}s): {' '.join(lost_in(name, first)) or 'it did not come to its end'}; the last test begun was {begun}\n{first['out'][-1500:]}", flush=True)
+        said = ran(name)
     print(f"{'ok  ' if good(name, said) else 'FAIL'} {name}  ({said['seconds']:.0f}s)", flush=True)
     return name, said
 
