@@ -56,6 +56,16 @@ fn read(m: Span, at: Int, len: Int, family: Int) -> Result[socks.With, Int] = {
   if wrong != 0 then err(wrong) else ok(with)
 }
 
+fn of_four(asked: (Int, Int) -> Bool, got: socks.Got) -> List[(Int, Int, Bytes)] = {
+  let to = bytes.slice(socks.seen(2, got.said.to, 0), 4, 8)
+  // What came to many came to this address of the link's.
+  let own = if socks.to_many(socks.ip_of(got.said.to)) then bytes.from_list([127, 0, 0, 1]) else to
+  (if asked(0, 8) then [(0, 8, user.words([1]) + own + to)] else [])
+    + (if asked(0, 12) then [(0, 2, user.words([got.said.hops]))] else [])
+    + (if asked(0, 13) then [(0, 1, bytes.from_list([got.said.class]))] else [])
+    + (if asked(0, 20) then [(0, 20, socks.seen(2, got.said.to, socks.port_of(got.said.to)))] else [])
+}
+
 // What a socket's options say its messages are to come with, as (level, type, data).
 fn told(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] = {
   let s = socks.get(id)
@@ -69,18 +79,17 @@ fn told(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] = {
   else if s.family == 1 then (if s.kind == 2 then time else []) + (if asked(1, 16) then [(1, 2, user.words([pid, uid, gid]))] else [])
   // How much is left to receive comes after the time; 1 says that nothing more will.
   else if socks.tcp(s) then (if got.count > 0 then time else []) + (if asked(6, 36) then [(6, 36, user.words([if socks.queued(id) == 0 and s.ended then 1 else socks.queued(id)]))] else [])
+  // The kernel is the first process's user, and no process.
+  else if s.family == 16 then (if asked(1, 16) then [(1, 2, user.words([pid, uid, gid]))] else [])
   else if s.kind != 2 or got.said.hops < 0 then []
-  else if s.family == 2 then {
-    let to = bytes.slice(socks.seen(2, got.said.to, 0), 4, 8)
-    time
-      + (if asked(0, 8) then [(0, 8, user.words([1]) + to + to)] else [])
-      + (if asked(0, 12) then [(0, 2, user.words([got.said.hops]))] else [])
-      + (if asked(0, 13) then [(0, 1, bytes.from_list([got.said.class]))] else [])
-  }
+  else if s.family == 2 then time + of_four(asked, got)
+  // One of IPv4 to a socket of IPv6 comes with what either asks for.
+  else if not socks.six(got.said.to) then time + (if asked(41, 49) then [(41, 50, bytes.slice(socks.seen(10, got.said.to, 0), 8, 24) + user.words([1]))] else []) + of_four(asked, got)
   else time
     + (if asked(41, 49) then [(41, 50, bytes.slice(socks.seen(10, got.said.to, 0), 8, 24) + user.words([1]))] else [])
     + (if asked(41, 51) then [(41, 52, user.words([got.said.hops]))] else [])
     + (if asked(41, 66) then [(41, 67, user.words([got.said.class]))] else [])
+    + (if asked(41, 74) then [(41, 74, socks.seen(10, got.said.to, socks.port_of(got.said.to)))] else [])
 }
 
 // What comes with a message that was sent in vain: why, and who said so
@@ -89,7 +98,9 @@ fn in_vain(id: Int, got: socks.Got) -> List[(Int, Int, Bytes)] =
   if got.count < 0 then []
   else {
     let six = socks.get(id).family == 10
-    let why = user.words([111]) + bytes.from_list(if six then [3, 1, 4, 0] else [2, 3, 3, 0]) + bytes.zeros(8)
+    // The first says that it was not sent at all, for how long it was.
+    let why = if got.said.hops == -90 then user.words([90]) + bytes.from_list([1, 0, 0, 0]) + user.words([got.said.class, 0])
+      else user.words([111]) + bytes.from_list(if six then [3, 1, 4, 0] else [2, 3, 3, 0]) + bytes.zeros(8)
     [(if six then 41 else 0, if six then 25 else 11, why + socks.seen(if six then 10 else 2, got.from, 0))]
   }
 

@@ -39,6 +39,9 @@ fn gone(ino: Int) -> Bool = pid_of(ino) != 0 and whose(pid_of(ino)).pid == 0
 // What shows a process from within (maps, environ, smaps, auxv and mem), which not everyone may.
 fn guarded(ino: Int) -> Bool = pid_of(ino) != 0 and list.contains([4, 6, 20, 21, 27], entry_of(ino))
 
+// What a process has open: who may not look into it may not see that.
+fn lists_open(ino: Int) -> Bool = pid_of(ino) != 0 and (entry_of(ino) == 22 or entry_of(ino) >= first_info())
+
 fn is_memory(ino: Int) -> Bool = is(ino) and pid_of(ino) != 0 and entry_of(ino) == 27
 
 // What still says something of a process that is no more.
@@ -351,7 +354,7 @@ fn node(ino: Int) -> nodes.Node = {
   let p = whose(pid_of(ino))
   let e = entry_of(ino)
   let threads = if pid_of(ino) != 0 and e == 12 then list.len(state.threads_of(p.pid)) else 0
-  { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then 365 else mode_of(pid_of(ino), e)), nlink: if kind == nodes.directory() then 2 + threads else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
+  { ...nodes.blank(kind, if kind == nodes.symlink() then 511 else if kind == nodes.directory() then (if e == 11 and pid_of(ino) != 0 and (p.pid != state.pid() or rights.to_files(p).0 == state.us().euid) then 320 else 365) else mode_of(pid_of(ino), e)), nlink: if kind == nodes.directory() then 2 + threads else 1, uid: p.euid, gid: p.egid, link: if kind == nodes.symlink() then link(ino) else "" }
 }
 
 fn named(d: state.Desc) -> String = {
@@ -476,16 +479,32 @@ fn forked(p: state.Proc) -> Bool =
     q.space != p.space and q.state != state.zombie() and (q.ppid == p.pid or p.ppid == k)
   })
 
+// How many spaces show what an area does: those that map its object too, or, for
+// one of the process's own, the others that a fork left the same pages with.
+fn shown_by(p: state.Proc, a: areas.Area, forks: Bool) -> Int =
+  if not areas.is(a, areas.SHARED) then (if forks then 2 else 1)
+  else state.all_spaces() |> list.filter((s) => list.any(state.space(s).areas, (b) => areas.is(b, areas.SHARED) and areas.is(a, areas.FILE) == areas.is(b, areas.FILE) and b.ino == a.ino)) |> list.len
+
 fn smaps(p: state.Proc) -> String = {
-  let shared = forked(p)
+  let forks = forked(p)
   state.space(p.space).areas |> list.map((a) => {
     let size = (a.hi - a.lo) / 1024
     let there = if a.rights == 0 then 0 else size
+    let by = shown_by(p, a, forks)
+    let part = there / int.max(by, 1)
+    let is = (bit: Int) => areas.is(a, bit)
+    let anonymous = not is(areas.FILE) and not is(areas.SHARED)
     let row = (name: String, n: Int) => "${string.pad_end(name + ":", 16, " ")}${string.pad_start(int.to_string(n), 8, " ")} kB\n"
-    let flags = [(1, "rd"), (2, "wr"), (4, "ex")] |> list.filter(((bit, _)) => int.band(a.rights, bit) != 0) |> list.map(((_, name)) => name)
-    mapping(a) + row("Size", size) + row("KernelPageSize", 4) + row("MMUPageSize", 4) + row("Rss", there) + row("Pss", there) + row("Shared_Clean", 0) + row("Shared_Dirty", if shared then there else 0)
-      + row("Private_Clean", 0) + row("Private_Dirty", if shared then 0 else there) + row("Referenced", there) + row("Anonymous", if areas.is(a, areas.FILE) then 0 else there) + row("LazyFree", 0) + row("AnonHugePages", 0) + row("Swap", 0) + row("SwapPss", 0) + row("Locked", if areas.is(a, areas.LOCKED) then there else 0)
-      + "VmFlags: " + list.join(flags + (if areas.is(a, areas.SHARED) then ["sh"] else []) + ["mr", "mw", "me"] + (if areas.is(a, areas.GROWS) then ["gd"] else []) + (if areas.is(a, areas.LOCKED) then ["lo"] else []) + (if areas.is(a, areas.WIPED) then ["wf"] else []), " ") + "\n"
+    let flags = [
+      (int.band(a.rights, 1) != 0, "rd"), (int.band(a.rights, 2) != 0, "wr"), (int.band(a.rights, 4) != 0, "ex"),
+      (is(areas.SHARED) and not is(areas.READ_ONLY), "sh"), (true, "mr"), (not is(areas.READ_ONLY), "mw"), (true, "me"), (is(areas.SHARED), "ms"),
+      (is(areas.GROWS), "gd"), (is(areas.LOCKED), "lo"), (is(areas.LAZY), "lf"), (is(areas.KEPT), "dc"), (a.name == "/[aio] (deleted)", "de"),
+      (is(areas.UNDUMPED), "dd"), (is(areas.WIPED), "wf"),
+    ] |> list.filter(((yes, _)) => yes) |> list.map(((_, name)) => name)
+    mapping(a) + row("Size", size) + row("KernelPageSize", 4) + row("MMUPageSize", 4) + row("Rss", there) + row("Pss", part) + row("Shared_Clean", 0) + row("Shared_Dirty", if by > 1 then there else 0)
+      + row("Private_Clean", 0) + row("Private_Dirty", if by > 1 then 0 else there) + row("Referenced", there) + row("Anonymous", if anonymous then there else 0) + row("LazyFree", 0) + row("AnonHugePages", 0)
+      + row("ShmemPmdMapped", 0) + row("FilePmdMapped", 0) + row("Shared_Hugetlb", 0) + row("Private_Hugetlb", 0) + row("Swap", 0) + row("SwapPss", 0) + row("Locked", if is(areas.LOCKED) then part else 0)
+      + "THPeligible:           0\nVmFlags: " + list.join(flags, " ") + " \n"
   }) |> list.join("")
 }
 
@@ -601,7 +620,7 @@ effect fn text(ino: Int) -> Bytes = {
 fn written(ino: Int, said: Bytes) -> Int = {
   let who = whose(pid_of(ino)).pid
   let text = string.trim(string.replace(bytes.to_string_lossy(said), "\u{0}", ""))
-  if who == 0 then (if pid_of(ino) != 0 then -3 else bytes.len(said))
+  if who == 0 then (if pid_of(ino) != 0 then -3 else if int.band(mode_of(0, entry_of(ino)), 146) == 0 then -5 else bytes.len(said))
   // The name of a thread, for one of its own process to set.
   else if entry_of(ino) == 7 then {
     let t = state.thread(if state.thread(pid_of(ino)).tid != 0 then pid_of(ino) else who)
@@ -620,6 +639,7 @@ fn written(ino: Int, said: Bytes) -> Int = {
     err(_) => -22,
   }
   else if entry_of(ino) == 28 or entry_of(ino) == 29 or entry_of(ino) == 30 then -1
+  else if int.band(mode_of(pid_of(ino), entry_of(ino)), 146) == 0 then -22
   else if entry_of(ino) != 17 then bytes.len(said)
   else match int.parse(text) {
     ok(v) => if v < -1000 or v > 1000 then -22 else if v < 0 then -13 else {

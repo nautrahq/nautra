@@ -561,8 +561,17 @@ fn map_memory(mut m: Buf, want: Int, len: Int, rights: Int, flags: Int, fd: Int,
       if not private_none and code_for(rights) != 3 then pages.coded(m, addr, addr + size, code_for(rights))
       if of_file then bounded(m, at, addr, addr + size)
       if abi.has(rights, abi.PROT_EXEC) then runs(addr, addr + size) else touched(addr, addr + size)
+      if anonymous and not shared and abi.has(flags, abi.MAP_POPULATE) and abi.has(rights, abi.PROT_WRITE) then populated(m, addr, addr + size)
       addr
     },
+  }
+}
+
+// The pages from from up to to have their memory now, as far as there is any.
+fn populated(mut m: Buf, from: Int, to: Int) -> Unit = {
+  var at = from
+  while at < to {
+    at = if pages.ready_to_write(m, at) then base_page(at) + 65536 else to
   }
 }
 
@@ -770,6 +779,11 @@ fn advised(mut m: Buf, at: Int, len: Int, advice: Int) -> Int = {
     }
     else if advice == abi.MADV_WIPEONFORK then noted(at, to, (a) => { ...a, kind: int.bor(a.kind, areas.WIPED) })
     else if advice == abi.MADV_DONTFORK then noted(at, to, (a) => { ...a, kind: int.bor(a.kind, areas.KEPT) })
+    else if advice == abi.MADV_DONTDUMP then noted(at, to, (a) => { ...a, kind: int.bor(a.kind, areas.UNDUMPED) })
+    else if advice == abi.MADV_DODUMP then noted(at, to, (a) => { ...a, kind: int.band(a.kind, int.bnot(areas.UNDUMPED)) })
+    else if advice == abi.MADV_POPULATE_WRITE then for a in all {
+      if abi.has(a.rights, abi.PROT_WRITE) then populated(m, a.lo, a.hi)
+    }
     else if advice == abi.MADV_DOFORK then noted(at, to, (a) => { ...a, kind: int.band(a.kind, int.bnot(areas.KEPT)) })
     else if advice == abi.MADV_KEEPONFORK then noted(at, to, (a) => { ...a, kind: int.band(a.kind, int.bnot(areas.WIPED)) })
     end

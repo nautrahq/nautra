@@ -112,7 +112,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if names.too_long(name) then wrong = if procfs.is(cur) then 2 else 36
+    else if names.too_long(name) then wrong = if procfs.is(real(cur)) then 2 else 36
     else if name == "." then ahead = rest
     else if name == ".." then {
       cur = if cur == home() then cur else up(cur)
@@ -129,6 +129,7 @@ fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, 
         else if left <= 0 then wrong = 40
         else {
           let link = node(next).link
+          if nodes.has(next) then nodes.looked_at(next, state.now())
           left = left - 1
           if string.starts_with(link, "/") then cur = home()
           ahead = steps_of(link) + rest
@@ -184,7 +185,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
     let n = node(cur)
     if n.kind != nodes.directory() then wrong = 20
     else if not may(n, 1) then wrong = 13
-    else if names.too_long(name) then wrong = if procfs.is(cur) then 2 else 36
+    else if names.too_long(name) then wrong = if procfs.is(real(cur)) then 2 else 36
     else if name == "." then ahead = rest
     else if name == ".." then {
       if inside and cur == base then wrong = if asks(8) then 18 else 0
@@ -209,6 +210,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
         else if left <= 0 then wrong = 40
         else {
           let link = node(next).link
+          if nodes.has(next) then nodes.looked_at(next, state.now())
           left = left - 1
           if string.starts_with(link, "/") then {
             if asks(8) then wrong = 18

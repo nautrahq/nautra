@@ -1982,6 +1982,8 @@ def how_a_terminal_ends():
     said += [asked(master), failure(os.read, master, 9), failure(os.write, master, b"early"), failure(os.open, name, os.O_RDWR | os.O_NOCTTY)]
     os.unlockpt(master)
     slave = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    # The echo of what was typed is not there at once.
+    time.sleep(0.05)
     os.write(slave, b"last")
     os.close(slave)
     time.sleep(0.05)
@@ -1992,6 +1994,54 @@ def how_a_terminal_ends():
     os.close(master)
     said += [asked(slave), failure(os.read, slave, 9), failure(os.write, slave, b"late"), os.path.exists(name)]
     os.close(slave)
+    return said
+
+
+@check
+def what_is_told_of_lo():
+    """Netlink's answers for the one interface there is everywhere, and to what cannot be answered."""
+    def ask(kind, flags, body, proto=0):
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, proto) as s:
+            s.settimeout(2)
+            s.send(struct.pack("IHHII", 16 + len(body), kind, flags, 7, 0) + body)
+            said = []
+            while True:
+                got = s.recv(65536)
+                while got:
+                    size, kind, flags, number, port = struct.unpack_from("IHHII", got)
+                    said.append((kind, flags & 2, number, port == s.getsockname()[0], got[16:size]))
+                    got = got[(size + 3) & ~3:]
+                if said[-1][0] in (2, 3) or not said[-1][1]:
+                    return said
+    def attributes(body):
+        there = {}
+        while len(body) >= 4:
+            size, kind = struct.unpack_from("HH", body)
+            there[kind] = body[4:size]
+            body = body[(size + 3) & ~3:]
+        return there
+    def told(answers, head, kinds, index=None):
+        """The heads and a few of the attributes, of the interface asked for."""
+        return [(a[:4], a[4][:head], [attributes(a[4][head:]).get(k) for k in kinds]) for a in answers
+                if a[0] > 3 and (index is None or struct.unpack_from("i", a[4], 4)[0] == index)]
+    def attribute(kind, value):
+        return struct.pack("HH", 4 + len(value), kind) + value + bytes(-len(value) % 4)
+    def link(index):
+        return struct.pack("BxHiII", 0, 0, index, 0, 0)
+    def route(to, flags=0):
+        return struct.pack("BBBBBBBBI", 2, 32, 0, 0, 0, 0, 0, 0, flags) + attribute(1, bytes(to))
+    refused = lambda answers: [(a[0], struct.unpack_from("i", a[4])[0]) for a in answers]
+    here = (127, 0, 0, 1)
+    said = [told(ask(18, 1, link(1)), 16, (3, 1, 2, 4)), told(ask(18, 1, link(0) + attribute(3, b"lo\0")), 16, (3,)),
+            told(ask(22, 0x301, struct.pack("BBBBi", 2, 0, 0, 0, 0)), 8, (1, 2, 3), 1),
+            told(ask(26, 1, route(here)), 12, (15, 1, 7, 4)), told(ask(26, 1, route(here, 0x2000)), 12, (15, 1, 7, 4))]
+    said += [refused(ask(*a)) for a in ((18, 1, link(0)), (18, 1, link(0) + attribute(3, b"nope\0")), (18, 1, bytes(4)), (1000, 1, bytes(16)), (1002, 0x301, bytes(16)), (1, 5, b""))]
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 0) as s, socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as other:
+        s.bind((0, 0))
+        other.bind((0, 5))
+        ours = [line.split()[1:4] for line in open("/proc/net/netlink").read().splitlines()[1:] if line.split()[2] == str(os.getpid())]
+        said += [s.getsockopt(1, 3), s.getsockopt(1, 38), s.getsockname()[0] == os.getpid(), other.getsockname()[0] != os.getpid(), other.getsockname()[1],
+                 [line[0] for line in ours], failure(s.bind, (1, 0)), failure(s.connect, (0, 0))]
     return said
 
 

@@ -100,6 +100,15 @@ fn paired(family: Int, kind: Int) -> (Int, Int) = {
   (a, b)
 }
 
+// Said of a socket that was asked for as SOCK_RAW.
+let RAW = -7
+
+fn as_raw(id: Int) -> Int = {
+  let s = get(id)
+  SOCKS[id] = { ...s, options: map.set(s.options, RAW, 1) }
+  id
+}
+
 fn blank_name(family: Int) -> Bytes = match family {
   2 => inet(0, 0),
   10 => inet6(0, 0),
@@ -376,10 +385,54 @@ fn closed_last(id: Int, s: Sock, breaks: Bool) -> Unit = {
   }
 }
 
+// The number a netlink socket is known by, 0 for one that has none yet.
+fn ported_as(s: Sock) -> Int = bytes.try_get_int(s.name, 4, U32Le) ?? 0
+
+fn has_port(port: Int, proto: Int) -> Bool = map.values(SOCKS) |> list.any((s) => s.family == 16 and s.proto == proto and ported_as(s) == port)
+
+// The first of a process is known by the process's number, and more by high ones.
+fn own_port(proto: Int) -> Int = {
+  var port = state.pid()
+  var next = 4294963200
+  while has_port(port, proto) {
+    port = next
+    next = next - 1
+  }
+  port
+}
+
+fn netlink_at(port: Int, groups: Int) -> Bytes = {
+  var b = bytes.buf(12)
+  bytes.put_int(b, 0, 16, U16Le)
+  bytes.put_int(b, 4, port, U32Le)
+  bytes.put_int(b, 8, int.band(groups, 4294967295), U32Le)
+  bytes.freeze(b)
+}
+
+fn called(id: Int, port: Int, groups: Int, peer: Bytes) -> Int = {
+  let s = get(id)
+  SOCKS[id] = { ...s, name: netlink_at(port, groups), peer: peer, options: map.set(s.options, GROUPS, groups) }
+  0
+}
+
+// Where the groups a netlink socket hears are kept among its options.
+let GROUPS = -8
+
+fn groups_of(s: Sock) -> Int = map.get(s.options, GROUPS) ?? 0
+
+// Whether a message may be sent to other than the kernel.
+fn unasked(address: Bytes) -> Bool =
+  ((bytes.try_get_int(address, 4, U32Le) ?? 0) != 0 or (bytes.try_get_int(address, 8, U32Le) ?? 0) != 0) and not state.able(state.us(), 12)
+
 fn bind(id: Int, address: Bytes, path_key: String) -> Int = {
   let s = get(id)
   let family = bytes.try_get_int(address, 0, U16Le) ?? 0
-  if s.family == 16 then 0
+  if s.family == 16 then {
+    let want = bytes.try_get_int(address, 4, U32Le) ?? 0
+    if bytes.len(address) < 12 or family != 16 or (ported_as(s) != 0 and want != ported_as(s)) then -22
+    else if ported_as(s) == 0 and want != 0 and has_port(want, s.proto) then -98
+    else called(id, if want == 0 then own_port(s.proto) else want, bytes.try_get_int(address, 8, U32Le) ?? 0, s.peer)
+  }
   else if s.family == 1 and bytes.len(address) > 110 then -22
   else if s.key != "" or (s.family != 1 and s.kind == 1 and s.stage == connected()) then -22
   else if s.family == 1 then {
@@ -493,7 +546,11 @@ fn connect(id: Int, address: Bytes, path_key: String) -> Int = {
   let s = get(id)
   let family = bytes.try_get_int(address, 0, U16Le) ?? 0
   var wrong = 0
-  if s.family == 16 then 0
+  if s.family == 16 then {
+    if family != 16 or bytes.len(address) < 12 then (if family == 0 then called(id, ported_as(s), groups_of(s), bytes.new()) else -22)
+    else if unasked(address) then -1
+    else called(id, if ported_as(s) == 0 then own_port(s.proto) else ported_as(s), groups_of(s), bytes.slice(address, 0, 12))
+  }
   else if bytes.len(address) < (if family == 0 or s.family == 1 then 2 else if s.family == 10 and family == 10 then 24 else 16) then -22
   else if s.kind == 2 then {
     if family == 0 and s.family != 1 and s.key != "" and not map.contains(s.options, -2) then {
@@ -738,9 +795,28 @@ fn waiting(s: Sock) -> Int = bytes.len(s.buf) - s.head
 fn send(id: Int, m: Span, at: Int, count: Int, dest: Bytes, path_key: String, said: With) -> Int = {
   let s = get(id)
   if s.family == 16 then {
-    let answered = netlink.answer(bytes.slice(m, at, at + count))
-    if bytes.len(answered) > 0 then arrived(id, { from: netlink_name(), data: answered, said: alone() })
-    count
+    let to = if bytes.len(dest) >= 12 then dest else s.peer
+    if unasked(to) then -1
+    else {
+      if ported_as(s) == 0 then {
+        let _ = called(id, own_port(s.proto), groups_of(s), s.peer)
+      }
+      let sent = bytes.slice(m, at, at + count)
+      let who = bytes.try_get_int(to, 4, U32Le) ?? 0
+      if who == 0 then {
+        for one in netlink.answers(sent, ported_as(get(id)), s.proto == 0, state.able(state.us(), 12)) {
+          arrived(id, { from: netlink_name(), data: one, said: alone() })
+        }
+        count
+      }
+      else match map.keys(SOCKS) |> list.find((k) => get(k).family == 16 and get(k).proto == s.proto and ported_as(get(k)) == who) {
+        some(k) => {
+          arrived(k, { from: get(id).name, data: sent, said: { ...said, cred: cred() } })
+          count
+        },
+        none => -111,
+      }
+    }
   }
   else if s.trouble != 0 then {
     SOCKS[id] = { ...s, trouble: 0 }
@@ -902,6 +978,15 @@ fn datagram(id: Int, s: Sock, data: Bytes, dest: Bytes, path_key: String, said: 
 
 // Whether a socket keeps what was sent in vain (IP_RECVERR), to be received with MSG_ERRQUEUE.
 fn keeps_wrongs(s: Sock) -> Bool = (map.get(s.options, if s.family == 10 then 2686976 + 25 else 11) ?? 0) != 0
+
+// A datagram longer than any can be: one of IPv6 that keeps what was sent in vain keeps this too.
+fn too_long(id: Int, dest: Bytes, count: Int) -> Int = {
+  let s = get(id)
+  let to = if bytes.len(dest) > 0 then dest else s.peer
+  let wrong = -90
+  if s.family == 10 and keeps_wrongs(s) and six(to) then WRONGS[id] = (map.get(WRONGS, id) ?? []) + [{ from: to, data: bytes.new(), said: { ...alone(), hops: -90, class: count } }]
+  wrong
+}
 
 var WRONGS: Map[Int, List[Packet]] = map.new()
 
@@ -1353,6 +1438,12 @@ fn optionless(id: Int, level: Int, name: Int, setting: Bool) -> Int = {
 
 fn set_option(id: Int, level: Int, name: Int, value: Int) -> Int =
   if level == 41 and name == 1 then turned_four(id, value)
+  // NETLINK_ADD_MEMBERSHIP and NETLINK_DROP_MEMBERSHIP.
+  else if level == 270 and (name == 1 or name == 2) then {
+    let bit = int.bshl(1, value - 1)
+    if value < 1 or value > 40 then -22
+    else called(id, ported_as(get(id)), if name == 1 then int.bor(groups_of(get(id)), bit) else int.band(groups_of(get(id)), int.bnot(bit)), get(id).peer)
+  }
   // SO_SNDBUF and SO_RCVBUF: twice what is asked for, half of it for the kernel.
   else if level == 1 and (name == 7 or name == 8) then {
     let s = get(id)
@@ -1478,7 +1569,7 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
   let s = get(id)
   let kept = map.get(s.options, level * 65536 + name)
   if level == 1 then match name {
-    3 => [s.kind],
+    3 => [if map.contains(s.options, RAW) then 3 else s.kind],
     4 => {
       SOCKS[id] = { ...s, trouble: 0 }
       [s.trouble]
@@ -1494,7 +1585,7 @@ fn option(id: Int, level: Int, name: Int) -> List[Int] = {
     20 => as_time(kept ?? 0),
     21 => as_time(kept ?? 0),
     30 => [if s.stage == listening() then 1 else 0],
-    38 => [if s.family == 1 then 0 else if s.proto == 132 or s.proto == 136 then s.proto else if s.kind == 1 then 6 else 17],
+    38 => [if s.family == 1 then 0 else if s.family == 16 then s.proto else if s.proto == 132 or s.proto == 136 then s.proto else if s.kind == 1 then 6 else 17],
     39 => [s.family],
     42 => [kept ?? -1],
     _ => [kept ?? 0],
