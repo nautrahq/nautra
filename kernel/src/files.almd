@@ -166,7 +166,11 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
   else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
-  else if not user.takes(m, buf, count) then -14
+  else if not user.takes(m, buf, count) then {
+    // Of a file, as much as there is a place for.
+    let n = if v.kind == state.file_kind() then user.reach(m, buf, count, 3) else 0
+    if n == 0 then -14 else read_some(d, m, buf, n, at)!
+  }
   else if v.kind == state.file_kind() then {
     if not reads(v) then -9
     else {

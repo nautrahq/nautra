@@ -2181,6 +2181,61 @@ def what_watchers_of_files_are_told():
 
 
 @check
+def mappings_at_their_bounds():
+    """mmap, mremap, mlock and madvise where they refuse, and what a child has of its parent's memory."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = libc.mremap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+    for call in (libc.mlock, libc.munmap):
+        call.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    page, bad = 4096, ctypes.c_void_p(-1).value
+    why = lambda got: errno.errorcode[ctypes.get_errno()] if got in (bad, -1) else "done"
+    new = lambda n, rights=3, flags=0x22, fd=-1, off=0: libc.mmap(None, n * page, rights, flags, fd, off)
+    there = lambda at: any(int(line.split("-")[0], 16) <= at < int(line.split("-")[1].split()[0], 16) for line in open("/proc/self/maps"))
+    said = []
+    with tempfile.TemporaryFile() as f:
+        f.write(b"a" * page + b"b" * page + b"c" * page)
+        f.flush()
+        for off in (-page, -(1 << 63), (1 << 63) - page):
+            said.append(why(new(1, 1, 1, f.fileno(), off)))
+        at = new(2, 3, 2, f.fileno())
+        ctypes.memset(at + page, 100, page)
+        at = libc.mremap(at, 2 * page, 3 * page, 1, None)
+        said.append([ctypes.string_at(at + k * page, 1) for k in range(3)])
+    r, w = os.pipe()
+    said += [why(new(1, 1, 2, w)), why(new(1, 1, 2, r))]
+    one, shared = new(1), new(1, 3, 0x21)
+    said += [why(libc.mremap(one, 0, page, 1, None)), why(libc.mremap(shared, 0, page, 1, None)), why(libc.mremap(shared, 0, page, 3, shared)), there(shared)]
+    said += [why(libc.mlock(new(1, 0), page))]
+    three = new(3)
+    ctypes.memset(three, 7, 3 * page)
+    said.append(why(libc.madvise(three + page, page, 10)))
+    pid = os.fork()
+    if pid == 0:
+        os._exit(there(three) + 2 * there(three + page) + 4 * there(three + 2 * page))
+    said += [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), ctypes.string_at(three + page, 1)]
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    said.append(os.wait4(pid, 0)[2].ru_maxrss > 0)
+    pid = os.fork()
+    if pid == 0:
+        now = sum(int(b, 16) - int(a, 16) for a, b in (line.split()[0].split("-") for line in open("/proc/self/maps")))
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (page, page))
+        locked = why(new(2, 3, 0x2022))
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
+        locked += why(new(1, 3, 0x2022))
+        resource.setrlimit(resource.RLIMIT_AS, (now + (64 << 20), -1))
+        out = [locked, why(new(16 << 8)), why(new(64 << 8))]
+        os.write(w, repr(out).encode())
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return said + [os.read(r, 999)]
+
+
+@check
 def what_a_unix_stream_joins():
     """Bytes of two messages are received as one, but not across files that came
     with one of them; files sent with no bytes are gone; an end that reads no more

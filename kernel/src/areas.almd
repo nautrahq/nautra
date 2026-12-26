@@ -21,6 +21,8 @@ let GROWS = 16
 let READ_ONLY = 32
 // Locked as each page is first touched, not at once (MLOCK_ONFAULT).
 let LAZY = 64
+// A child does not have it (MADV_DONTFORK).
+let KEPT = 128
 
 fn is(a: Area, bit: Int) -> Bool = int.band(a.kind, bit) != 0
 

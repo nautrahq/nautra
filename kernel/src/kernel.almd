@@ -358,14 +358,21 @@ effect fn open_magic(ino: Int, flags: Int) -> Int = {
   else files.added({ ...v, flags: kept, holders: 0, at: 0 }, closing)
 }
 
+// The most one call moves, as Linux has it.
+let MOST = 2147479552
+
+// No place in a file is that far on.
+fn past_all(at: Int, n: Int) -> Bool = at > 0 and at + n < 0
+
 effect fn read_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int = {
   let d = state.desc_of(fd)
   let v = state.desc(d)
   if v.kind == state.file_kind() and state.ours().regions != [] then maps.flushed(m, state.us().space, v.ino)
-  if v.kind == state.text_kind() and procfs.is_memory(v.ino) then memory_moved(m, d, buf, count, at, false)
+  if past_all(at, count) then -22
+  else if v.kind == state.text_kind() and procfs.is_memory(v.ino) then memory_moved(m, d, buf, count, at, false)
   else if v.kind == state.text_kind() and procfs.is(v.ino) and procfs.gone(v.ino) and not procfs.outlives(v.ino) then -3
   else {
-  let n = files.read_some(d, m, buf, int.min(count, 2147479552), at)!
+  let n = files.read_some(d, m, buf, int.min(count, MOST), at)!
   if n == -11 and int.band(v.flags, state.nonblock()) == 0 then (if v.kind == state.socket_kind() then socket_waits(v.id, 20) else if v.kind == state.slave_kind() and pty.patience(v.id) > 0 then typed_in_time(m, v.id, buf, count) else blocked())
   else {
     if n > 0 then maps.touched(buf, buf + n)
@@ -388,7 +395,7 @@ fn typed_in_time(mut m: Buf, n: Int, buf: Int, count: Int) -> Int = {
 fn memory_moved(mut m: Buf, d: Int, buf: Int, count: Int, at: Int, writes: Bool) -> Int = {
   let v = state.desc(d)
   let n = if not (if writes then files.writes(v) else files.reads(v)) then -9
-    else elsewhere.moved(m, procfs.whose(procfs.pid_of(v.ino)).pid, if at >= 0 then at else v.at, buf, int.min(count, 2147479552), writes)
+    else elsewhere.moved(m, procfs.whose(procfs.pid_of(v.ino)).pid, if at >= 0 then at else v.at, buf, int.min(count, MOST), writes)
   if n > 0 and at < 0 then files.moved(d, v.at + n)
   n
 }
@@ -407,7 +414,8 @@ effect fn write_all(d: Int, src: Bytes, at: Int, count: Int, to: Int) -> Int = i
     }
     else {
       done = done + n
-      if done >= count or n == 0 then answer = done
+      // A file takes all it can at once.
+      if done >= count or n == 0 or v.kind == state.file_kind() then answer = done
     }
   }
   if answer == blocked() then state.put_thread({ ...state.me(), done: done })
@@ -459,7 +467,41 @@ fn read_socket(mut m: Buf, v: state.Desc, all: List[(Int, Int)]) -> Int = {
   if got.count == -11 and int.band(v.flags, state.nonblock()) == 0 then socket_waits(v.id, 20) else got.count
 }
 
-effect fn read_vector(mut m: Buf, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
+// Of a file, as much as there is a place for.
+effect fn write_call(mut m: Buf, fd: Int, buf: Int, count: Int, at: Int) -> Int = {
+  let v = state.file(fd)
+  let most = int.min(count, MOST)
+  let n = if user.fits(m, buf, most) then most else if v.kind == state.file_kind() then user.reach(m, buf, most, 2) else -1
+  if n < 0 or (n == 0 and count != 0) then -14
+  else if past_all(at, n) then -22
+  else if v.kind == state.text_kind() and procfs.is_memory(v.ino) then memory_moved(m, state.desc_of(fd), buf, n, at, true)
+  else write_all(state.desc_of(fd), user.span(m, buf, buf + n), 0, n, at)!
+}
+
+// The stretches of a vector up to the most one call moves, and for a file up to
+// the first byte that is not the guest's.
+fn stretches(m: Span, v: state.Desc, iov: Int, n: Int) -> Option[List[(Int, Int)]] =
+  if n < 0 or n > 1024 or not user.fits(m, iov, n * 16) then none
+  else {
+    let all = list.range(0, n) |> list.map((k) => (user.long(m, iov + k * 16), user.long(m, iov + k * 16 + 8)))
+    if list.any(all, ((a, len)) => len < 0 or a < 0 or a + len > abi.TASK_SIZE) then none
+    else {
+      var there: List[(Int, Int)] = []
+      var left = MOST
+      var ends = false
+      for (a, len) in all {
+        let want = int.min(len, left)
+        let got = if ends or want == 0 then 0 else if user.fits(m, a, want) then want else if v.kind == state.file_kind() then user.reach(m, a, want, 2) else -1
+        if got > 0 then there = there + [(a, got)]
+        ends = ends or got < want
+        // Of anything else all of it is to be there.
+        left = if got < 0 then -1 else left - got
+      }
+      if left < 0 or (ends and there == []) then none else some(there)
+    }
+  }
+
+effect fn read_vector(mut m: Buf, fd: Int, iov: Int, n: Int, at: Int) -> Int = match stretches(m, state.file(fd), iov, n) {
   none => vector_error(m, iov, n),
   some(all) if at < 0 and list.len(all) > 1 and state.file(fd).kind == state.socket_kind() => read_socket(m, state.file(fd), all),
   some(all) => {
@@ -479,7 +521,7 @@ effect fn read_vector(mut m: Buf, fd: Int, iov: Int, n: Int, at: Int) -> Int = m
   },
 }
 
-effect fn write_vector(m: Span, fd: Int, iov: Int, n: Int, at: Int) -> Int = match vector(m, iov, n) {
+effect fn write_vector(m: Span, fd: Int, iov: Int, n: Int, at: Int) -> Int = match stretches(m, state.file(fd), iov, n) {
   none => vector_error(m, iov, n),
   some(all) => match all {
     [(a, len)] => write_all(state.desc_of(fd), user.span(m, a, a + len), 0, len, at)!,
@@ -491,7 +533,7 @@ effect fn write_vector(m: Span, fd: Int, iov: Int, n: Int, at: Int) -> Int = mat
 }
 
 fn dents(mut m: Buf, fd: Int, buf: Int, asked: Int) -> Int = {
-  let room = if user.takes(m, buf, int.min(int.band(asked, 4294967295), 1048576)) then int.band(asked, 4294967295) else reach(m, buf, int.band(asked, 4294967295))
+  let room = if user.takes(m, buf, int.min(int.band(asked, 4294967295), 1048576)) then int.band(asked, 4294967295) else user.reach(m, buf, int.band(asked, 4294967295), 3)
   let d = state.desc_of(fd)
   let v0 = state.desc(d)
   if v0.kind < 0 or v0.kind == state.path_kind() then -9
@@ -592,7 +634,7 @@ fn copy_files(a: Int, b: Int, from_at: Int, to_at: Int, count: Int) -> Int = {
   let start = if from_at >= 0 then from_at else v.at
   let to = if to_at >= 0 then to_at else w.at
   let most = files.longest()
-  let there = int.min(int.min(count, 2147479552), nodes.get(v.ino).size - start)
+  let there = int.min(int.min(count, MOST), nodes.get(v.ino).size - start)
   let n = if most >= 0 then int.min(there, most - to) else there
   if there <= 0 then 0
   else if most >= 0 and to >= most then files.too_long()
@@ -1010,15 +1052,6 @@ fn polled(mut m: Buf, at: Int, n: Int, timeout: Int, mask: Int, size: Int) -> In
       some(ns) => pause(ns),
     }
   }
-
-// How many of the n bytes at a can be written to before the first that cannot.
-fn reach(m: Span, a: Int, n: Int) -> Int = {
-  var got = 0
-  while got < n and user.takes(m, a + got, int.min(4096 - (a + got) % 4096, n - got)) {
-    got = got + int.min(4096 - (a + got) % 4096, n - got)
-  }
-  got
-}
 
 fn moved_on(mut m: Buf, at: Int, by: Int) -> Unit = {
   let was = user.long(m, at)
@@ -1982,6 +2015,8 @@ fn kin_spent(p: Int) -> (Int, Int) = {
   (list.first(v) ?? 0, list.get(v, 1) ?? 0)
 }
 
+fn kin_most(p: Int) -> Int = list.get(aside.row(aside.children_spent(), p), 2) ?? 0
+
 // A struct rusage: the time in the program, in the kernel, and the most memory
 // held, in kilobytes.
 fn usage(user_ns: Int, kernel_ns: Int, kilobytes: Int) -> Bytes = {
@@ -2206,11 +2241,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   61 => dents(m, a0, a1, a2),
   62 => seek(a0, a1, a2),
   63 => if state.is_open(a0) then read_call(m, a0, a1, a2, -1)! else -9,
-  64 => if not state.is_open(a0) then -9 else if not user.fits(m, a1, a2) then -14 else if state.file(a0).kind == state.text_kind() and procfs.is_memory(state.file(a0).ino) then memory_moved(m, state.desc_of(a0), a1, a2, -1, true) else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, -1)!,
+  64 => if not state.is_open(a0) then -9 else write_call(m, a0, a1, a2, -1)!,
   65 => if state.is_open(a0) then read_vector(m, a0, a1, a2, -1)! else -9,
   66 => if state.is_open(a0) then write_vector(m, a0, a1, a2, -1)! else -9,
   67 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_call(m, a0, a1, a2, a3)!,
-  68 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else if not user.fits(m, a1, a2) then -14 else if state.file(a0).kind == state.text_kind() and procfs.is_memory(state.file(a0).ino) then memory_moved(m, state.desc_of(a0), a1, a2, a3, true) else write_all(state.desc_of(a0), user.span(m, a1, a1 + a2), 0, a2, a3)!,
+  68 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else write_call(m, a0, a1, a2, a3)!,
   69 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
   70 => if a3 < 0 then -22 else if not usable(a0) then -9 else if not seekable(a0) then -29 else write_vector(m, a0, a1, a2, a3)!,
   286 => if not usable(a0) then -9 else if int.band(a5, int.bnot(31)) != 0 then -95 else if a3 < -1 then -22 else if a3 >= 0 and not seekable(a0) then -29 else read_vector(m, a0, a1, a2, a3)!,
@@ -2417,7 +2452,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   165 => if a0 < -1 or a0 > 1 then -22 else {
     let p = state.us()
     let (user_ns, kernel_ns) = if a0 == -1 then kin_spent(p.pid) else (p.spent, p.served)
-    if user.give(m, a1, usage(user_ns, kernel_ns, procfs.resident(p))) then 0 else -14
+    if user.give(m, a1, usage(user_ns, kernel_ns, if a0 == -1 then kin_most(p.pid) else procfs.resident(p))) then 0 else -14
   },
   166 => {
     let had = state.us().umask
@@ -2507,7 +2542,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   243 => if socket_of(a0) < 0 then socket_of(a0) else if a4 != 0 and user.time_at(m, a4) == none then (if user.fits(m, a4, 16) then -22 else -14) else many_messages(m, a0, a1, a2, a3, false)!,
   214 => maps.grow(m, a0),
   215 => maps.unmap(m, a0, a1),
-  216 => maps.remap(m, a0, a1, a2, a3, a4),
+  216 => {
+    let to = maps.remap(m, a0, a1, a2, a3, a4)
+    if to >= 0 and to != a0 then aio.moved(a0, to)
+    to
+  },
   222 => maps.map_memory(m, a0, a1, a2, a3, a4, a5),
   288 => if int.band(a2, int.bnot(50331663)) != 0 or a3 < -1 or a3 > 0 then -22 else maps.protected(m, a0, a1, int.band(a2, 7)),
   226 => if int.band(a2, int.bnot(50331711)) != 0 then -22 else maps.protected(m, a0, a1, int.band(a2, 7)),
