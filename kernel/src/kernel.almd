@@ -2395,11 +2395,11 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
     let (ino, n) = files.node_of(state.desc_of(a0))
     if user.give(m, a1, files.stat_bytes(ino, n)) then 0 else -14
   },
-  81 => 0,
-  82 => synced_file(a0)!,
-  83 => synced_file(a0)!,
-  84 => if not state.is_open(a0) or state.file(a0).kind == state.path_kind() then -9 else if int.band(a3, int.bnot(7)) != 0 or a1 < 0 or a2 < 0 or a1 + a2 < 0 then -22 else if not control.is_file(state.file(a0)) then -29 else synced_file(a0)!,
-  267 => if state.is_open(a0) then 0 else -9,
+  81 => synced_all(m),
+  82 => synced_file(m, a0)!,
+  83 => synced_file(m, a0)!,
+  84 => if not state.is_open(a0) or state.file(a0).kind == state.path_kind() then -9 else if int.band(a3, int.bnot(7)) != 0 or a1 < 0 or a2 < 0 or a1 + a2 < 0 then -22 else if not control.is_file(state.file(a0)) then -29 else synced_file(m, a0)!,
+  267 => if state.is_open(a0) then synced_all(m) else -9,
   85 => if not list.contains([0, 1, 7, 8, 9], a0) or int.band(a1, int.bnot(526336)) != 0 then -22 else if a0 > 7 then -1 else files.added({ ...state.no_desc(), kind: state.timer_kind(), id: state.new_id(), flags: int.bor(int.band(a1, 2048), if a0 == 0 then 16777216 else 0), name: "anon_inode:[timerfd]" }, int.band(a1, state.cloexec()) != 0),
   86 => if not user.fits(m, a2, 32) then -14 else if int.band(a1, int.bnot(3)) != 0 then -22 else timer_set(m, a0, a1, a2, a3),
   87 => {
@@ -2651,7 +2651,7 @@ effect fn answer(mut m: Buf, regs: Span, nr: Int, a0: Int, a1: Int, a2: Int, a3:
   222 => maps.map_memory(m, a0, a1, a2, a3, a4, a5),
   288 => if int.band(a2, int.bnot(50331663)) != 0 or a3 < -1 or a3 > 0 then -22 else maps.protected(m, a0, a1, int.band(a2, 7)),
   226 => if int.band(a2, int.bnot(50331711)) != 0 then -22 else maps.protected(m, a0, a1, int.band(a2, 7)),
-  227 => if int.band(a2, int.bnot(7)) != 0 or int.band(a2, 5) == 5 or int.band(a0, 4095) != 0 then -22 else maps.synced(m, a0, a1, a2),
+  227 => if int.band(a2, int.bnot(7)) != 0 or int.band(a2, 5) == 5 or int.band(a0, 4095) != 0 then -22 else shown_synced(m, a0, a1, a2),
   228 => maps.locked(a0, a1, true, false, lockable()),
   229 => maps.locked(a0, a1, false, false, -1),
   230 => if a0 <= 0 or a0 > 7 or a0 == 4 then -22 else maps.locked_all(a0, lockable()),
@@ -2819,16 +2819,33 @@ fn cut_to(mut m: Buf, way: Way, ino: Int, size: Int) -> Int =
     0
   }
 
-effect fn synced_file(fd: Int) -> Int = {
+effect fn synced_file(mut m: Buf, fd: Int) -> Int = {
   let v = state.file(fd)
   if v.kind < 0 then -9
   else if v.kind != state.file_kind() and v.kind != state.dir_kind() then -22
   else {
     if v.kind == state.file_kind() and files.writes(v) then {
-        vfs.saved(v.dir, vfs.base(v.name), v.ino)
+        maps.shown_goes(m, state.us().space, v.ino)
+        let _ = vfs.given_out(v.ino)
       }
     0
   }
+}
+
+fn given_all() -> Int = {
+  let _ = vfs.all_given_out()
+  0
+}
+
+fn synced_all(mut m: Buf) -> Int = {
+  maps.shown_goes(m, state.us().space, 0)
+  given_all()
+}
+
+// MSYNC: the files are the host's when it is to be waited for (MS_SYNC).
+fn shown_synced(mut m: Buf, at: Int, len: Int, flags: Int) -> Int = {
+  let r = maps.synced(m, at, len, flags)
+  if r == 0 and int.band(flags, 4) != 0 then given_all() else r
 }
 
 fn gone_to(ino: Int) -> Int =

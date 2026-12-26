@@ -55,7 +55,9 @@ nautra run --linux \
   the program that listens on port 80 in the guest. `-d` leaves it running.
 - **Files.** What a run writes to the image is gone when it ends. A
   directory given with `-v` is read when the run starts, and each change the
-  program makes under it is written back to this machine; `:ro` and `:staged`
+  program makes under it is written back to this machine: when it closes the
+  file, asks for it (`fsync`) or ends, and about once a second while it keeps
+  the file open. `:ro` and `:staged`
   mean what they do for a Wasm workload. A change made on this machine while
   the program runs is not seen by it.
   `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are nautra's, as a

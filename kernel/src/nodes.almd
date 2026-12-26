@@ -72,6 +72,9 @@ fn blank(kind: Int, mode: Int) -> Node = { kind: kind, mode: mode, uid: 0, gid: 
 fn start() -> Unit = {
   MAPPED = []
   TURNED = []
+  FOLLOWED = false
+  UNSAVED = map.new()
+  GIVEN = map.new()
   NODES = map.new()
   KIDS = map.new()
   CHUNKS = map.new()
@@ -234,6 +237,8 @@ fn forget(ino: Int) -> Unit = {
     drop_chunks(ino, 0, node.size)
     NODES = map.remove(NODES, ino)
     KIDS = map.remove(KIDS, ino)
+    UNSAVED = map.remove(UNSAVED, ino)
+    GIVEN = map.remove(GIVEN, ino)
     put_holes(ino, [])
     put_holes(0 - ino, [])
     match map.get(ABOVE, ino) {
@@ -434,6 +439,7 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
   if at > n.size then passed_over(ino, n.size, at)
   closed(ino, at, at + count)
   NODES[ino] = { ...n, size: int.max(n.size, at + count), mtime: now, ctime: now }
+  changed(ino, int.min(at, n.size))
   turned(ino)
 }
 
@@ -490,8 +496,45 @@ fn copied(from: Int, at: Int, to: Int, to_at: Int, count: Int, now: Int) -> Unit
     done = done + run
   }
   let n = get(to)
+  changed(to, int.min(to_at, n.size))
   NODES[to] = { ...n, size: int.max(n.size, to_at + count), mtime: now, ctime: now }
   turned(to)
+}
+
+// While a folder of the host's may be written to: the files whose bytes the host
+// has not been given, each with the first place that changed, and how long the
+// host's copy of each is that was given.
+var FOLLOWED: Bool = false
+
+var UNSAVED: Map[Int, Int] = map.new()
+
+var GIVEN: Map[Int, Int] = map.new()
+
+fn followed() -> Unit = {
+  FOLLOWED = true
+}
+
+fn changed(ino: Int, from: Int) -> Unit =
+  if FOLLOWED and from < (map.get(UNSAVED, ino) ?? 9223372036854775807) then {
+    UNSAVED[ino] = from
+  }
+
+fn unsaved() -> List[Int] = map.keys(UNSAVED)
+
+fn any_unsaved() -> Bool = map.len(UNSAVED) > 0
+
+fn given(ino: Int, size: Int) -> Unit = {
+  UNSAVED = map.remove(UNSAVED, ino)
+  if FOLLOWED then GIVEN[ino] = size
+}
+
+// Every directory a file is in, and its name there.
+fn places(ino: Int) -> List[(Int, String)] = {
+  let n = get(ino)
+  let name = if n.nlink == 1 then name_in(n.up, ino) else ""
+  if n.nlink <= 0 then []
+  else if name != "" then [(n.up, name)]
+  else map.keys(KIDS) |> list.flat_map((dir) => names(dir) |> list.filter((x) => child(dir, x) == ino) |> list.map((x) => (dir, x)))
 }
 
 var EMPTY: Bytes = bytes.zeros(4096)
@@ -513,6 +556,7 @@ fn next_part(ino: Int, at: Int, data: Bool) -> Int = {
 fn resize(ino: Int, size: Int, now: Int) -> Unit = {
   turned(ino)
   let n = get(ino)
+  if size != n.size then changed(ino, int.min(size, n.size))
   if size < n.size then {
     let edge = size % chunk()
     let first = (size + chunk() - 1) / chunk()

@@ -163,8 +163,38 @@ fn earliest() -> Int = {
   at
 }
 
+// When what programs wrote to the host's files next goes there, if they keep them
+// open: a second on, and more after much of it, so that it is no more than 10 MB
+// a second however often a long file is changed.
+var GIVES_AT = 0
+
+effect fn carried_out() -> Unit =
+  for wrong in mirror.settle()! {
+    say(wrong)!
+  }
+
+effect fn gives() -> Unit = {
+  let n = vfs.all_given_out()
+  carried_out()!
+  GIVES_AT = state.mono() + 1000000000 + n * 100
+}
+
+// The run is over, whatever ended it: all that was written is the host's.
+effect fn leaves_all(mut m: Buf, held: Int) -> Unit = {
+  if held != 0 then maps.shown_goes(m, held, 0)
+  for s in map.keys(elsewhere.MEMORY) {
+    if list.any(state.space(s).regions, (r) => r.writes) then {
+      var theirs = bytes.thaw(elsewhere.stored(s))
+      maps.shown_goes(theirs, s, 0)
+      elsewhere.store(s, bytes.freeze(theirs))
+    }
+  }
+  gives()!
+}
+
 effect fn rest() -> Unit = {
-  let at = earliest()
+  let next = earliest()
+  let at = if nodes.any_unsaved() and (next == 0 or GIVES_AT < next) then int.max(GIVES_AT, 1) else next
   let us = if at == 0 then 1000000 else int.min(int.max((at - state.mono() + 999) / 1000, 0), 1000000)
   let said = net.wait(us)
   clock()!
@@ -1565,6 +1595,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
     tickers.due()
     socks.corks_due()
     files.noticed()
+    if nodes.any_unsaved() and state.mono() >= GIVES_AT then gives()!
     turns = turns + 1
     if turns % 64 == 0 and (socks.busy() or net.asked_at(turns)) then {
       if net.wait(0) > 0 then state.stir()
@@ -1710,11 +1741,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
             if tracing then say("${who} ${nr}(${a0}, ${a1}, ${a2}, ${a3}) = ${r}")!
             settled(regs, r, nr)
             if nr == 124 then left = 0
-            if mirror.waiting() then {
-              for wrong in mirror.settle()! {
-                say(wrong)!
-              }
-            }
+            if mirror.waiting() then carried_out()!
           }
           else if nr == 93 and list.len(state.threads_of(state.pid())) > 1 then {
             let t1 = state.me()
@@ -1908,6 +1935,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       }
     }
   }
+  if nodes.FOLLOWED then leaves_all(m, held)!
   let unanswered = kernel.unanswered()
   if unanswered != "" then say("system calls not answered: ${unanswered}")!
   result ?? 1

@@ -926,11 +926,27 @@ fn past_its_end(s: state.Space, page: Int) -> Bool =
 // How far a stack keeps from what is mapped below it (stack_guard_gap).
 let GUARD = 1048576
 
+// What is shown of files where it may be written goes to them, and counts as
+// changed: a write to a frame both hold is not seen. of is one file, or 0 for all.
+fn shown_goes(mut m: Buf, s: Int, of: Int) -> Unit = {
+  gathered_all(m, s)
+  for r in state.space(s).regions {
+    let ino = inode_of(r.object)
+    if r.writes and ino != 0 and (of == 0 or of == ino) then {
+      stored(m, r)
+      nodes.changed(ino, 0)
+    }
+  }
+}
+
 fn synced(mut m: Buf, at: Int, len: Int, flags: Int) -> Int = {
   let busy = abi.has(flags, 2) and list.any(areas.within(state.ours().areas, at, at + user.page(len)), (a) => areas.is(a, areas.LOCKED))
   gathered_all(m, state.us().space)
   for r in state.space(state.us().space).regions {
-    if r.at < at + user.page(len) and at < r.at + r.size then stored(m, r)
+    if r.at < at + user.page(len) and at < r.at + r.size then {
+      stored(m, r)
+      if r.writes and inode_of(r.object) != 0 then nodes.changed(inode_of(r.object), 0)
+    }
   }
   if busy then -16 else if there(m, at, at + user.page(len)) then 0 else abi.ENOMEM
 }
