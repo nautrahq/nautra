@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use sha2::{Digest, Sha256};
 use wasmtime::{Caller, Error, Extern, Func, Linker, Memory, Module, Ref, RefType, Table, TableType, TypedFunc};
+use wasmtime_wasi::{clocks::WasiClocksView, p2::bindings::clocks::monotonic_clock::Host};
 
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
@@ -966,6 +967,15 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
     linker.define(&mut *caller, "env", "code", table)?;
     linker.define(&mut *caller, "env", "find", find)?;
     let sealed = Func::wrap(&mut *caller, move |mut caller: Caller<'_, ModuleCtx>, op: i32, rb: i32, d: i32, n: i32, m: i32| {
+        // The counter (CNTVCT_EL0): the clock the kernel reads too.
+        if op == 32 {
+            let now = Host::now(&mut caller.data_mut().wasi.clocks()).unwrap_or(0);
+            let at = rb as u32 as usize + d as u32 as usize;
+            if let Some(cell) = memory.data_mut(&mut caller).get_mut(at..at + 8) {
+                cell.copy_from_slice(&now.to_le_bytes());
+            }
+            return;
+        }
         let data = memory.data_mut(&mut caller);
         let at = rb as u32 as usize + 512;
         if let Some(v) = data.get_mut(at..at + 512) {

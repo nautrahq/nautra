@@ -2072,6 +2072,73 @@ def addresses_with_a_tag():
 
 
 @check
+def the_time_told_without_a_call():
+    """The library of the kernel's own in every program: what is in it, and that its clocks are those of the calls."""
+    if platform.machine() != "aarch64":
+        return "arm64 only"
+    ctypes, libc, call = memory_calls()
+    libc.getauxval.restype = ctypes.c_ulong
+    libc.getauxval.argtypes = [ctypes.c_ulong]
+    base = libc.getauxval(33)
+    maps = [line.split() for line in open("/proc/self/maps")]
+    said = [[line[1] for line in maps if line[-1] == "[vdso]" and int(line[0].split("-")[0], 16) == base], ctypes.string_at(base, 4)]
+    read = lambda kind, at: struct.unpack_from("<" + kind, ctypes.string_at(at, struct.calcsize("<" + kind)))
+    phoff, = read("Q", base + 32)
+    count, = read("H", base + 56)
+    dynamic = next(base + at for kind, _, _, at in (read("IIQQ", base + phoff + k * 56) for k in range(count)) if kind == 2)
+    tags = {}
+    while read("Q", dynamic)[0]:
+        tag, value = read("QQ", dynamic)
+        tags[tag] = value
+        dynamic += 16
+    text = lambda at: ctypes.string_at(base + tags[5] + at).decode()
+    said.append(text(tags[14]))
+    if 4 in tags:
+        symbols = read("II", base + tags[4])[1]
+    else:
+        symbols = (tags[5] - tags[6]) // 24
+    found, kinds = {}, {}
+    for k in range(1, symbols):
+        name, kind, _, home, value, _ = read("IBBHQQ", base + tags[6] + k * 24)
+        if home:
+            found[text(name)] = base + value
+            kinds[text(name)] = kind
+    said.append([kinds.get(name) for name in ("__kernel_rt_sigreturn", "__kernel_clock_gettime", "__kernel_gettimeofday", "__kernel_clock_getres")])
+    tell = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p)(found["__kernel_clock_gettime"])
+    day = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(found["__kernel_gettimeofday"])
+    room = (ctypes.c_int64 * 2)()
+    there = ctypes.addressof(room)
+    def asked(clock):
+        assert call(113, clock, there) == 0
+        return room[0] * 10**9 + room[1]
+    def between(clock, times):
+        for _ in range(times):
+            before = asked(clock)
+            assert tell(clock, there) == 0
+            now, fits = room[0] * 10**9 + room[1], 0 <= room[1] < 10**9
+            if not (fits and before <= now <= asked(clock)):
+                return False
+        return True
+    clocks = (0, 1, 2, 3, 4, 5, 6, 7, 11)
+    said.append([between(clock, 300) for clock in clocks])
+    said.append([tell(clock, there) for clock in (10, 12, 63, 1 << 20)])
+    before = asked(0) // 1000
+    said.append([day(there, None), before <= room[0] * 10**6 + room[1] <= asked(0) // 1000, day(None, None)])
+    data = next(int(line[0].split("-")[0], 16) for line in maps if line[-1] == "[vvar]")
+    said.append([call(226, data, 4096, 3), call(226, data, 4096, 1), call(226, base, 4096, 5)])
+    # In a child, and in a thread, after a while.
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(0.01)
+        os._exit(all(between(clock, 20) for clock in clocks))
+    said.append(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    thread = threading.Thread(target=lambda: said.append([between(clock, 20) for clock in clocks]))
+    thread.start()
+    thread.join()
+    return said
+
+
+@check
 def sockets_shut_without_another_end():
     """What shutdown does to a socket that is not connected: what it says, and what one finds after it."""
     import select

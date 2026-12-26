@@ -13,6 +13,7 @@ fn at_fpcr() -> Int = 304
 fn at_fpsr() -> Int = 312
 fn at_count() -> Int = 320
 fn at_reserved() -> Int = 328
+fn at_counter() -> Int = 336
 fn at_v() -> Int = 512
 fn size() -> Int = 1024
 
