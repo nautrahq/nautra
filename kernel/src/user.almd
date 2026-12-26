@@ -91,7 +91,7 @@ fn cstring(m: Span, a: Int) -> Option[String] = match text_at(m, a, 4096) {
 }
 
 fn text_at(m: Span, a: Int, most: Int) -> Option[Bytes] =
-  if a < 4096 or pages.code(m, a) < 2 then none
+  if (a >= 0 and a < 4096) or pages.code(m, a) < 2 then none
   else {
     var end = a
     while end < a + most and pages.code(m, end) >= 2 and byte_of(m, end) != 0 {
@@ -103,16 +103,16 @@ fn text_at(m: Span, a: Int, most: Int) -> Option[Bytes] =
 // n bytes at a are the guest's to read. Nothing is read or written for a length of 0, so any address
 // will do, as Linux's access_ok has it: node writes a child's empty output with write(2, NULL, 0)
 // and expects 0, not EFAULT.
-fn fits(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_for(m, a, a + n, 2))
+fn fits(m: Span, a: Int, n: Int) -> Bool = n == 0 or ((a >= 4096 or a < 0) and n >= 0 and pages.all_for(m, a, a + n, 2))
 
 // n bytes at a are the guest's to write, so a call may put its answer there.
-fn takes(m: Span, a: Int, n: Int) -> Bool = n == 0 or (a >= 4096 and n >= 0 and pages.all_for(m, a, a + n, 3))
+fn takes(m: Span, a: Int, n: Int) -> Bool = n == 0 or ((a >= 4096 or a < 0) and n >= 0 and pages.all_for(m, a, a + n, 3))
 
 // How many of the n bytes at a come before the first that is not the guest's to
 // read (least 2) or to write (least 3).
 fn reach(m: Span, a: Int, n: Int, least: Int) -> Int = {
   var got = 0
-  while got < n and a >= 4096 and pages.code(m, a + got) >= least {
+  while got < n and (a >= 4096 or a < 0) and pages.code(m, a + got) >= least {
     got = int.min(n, got + 4096 - (a + got) % 4096)
   }
   got

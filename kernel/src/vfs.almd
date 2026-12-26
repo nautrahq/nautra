@@ -677,6 +677,9 @@ fn furnished() -> Unit = {
 }
 
 // The file systems that are not the image's.
+// Whether a file is the top of what is mounted where it is.
+fn tops_mount(ino: Int) -> Bool = ino == nodes.root() or (procfs.is(ino) and procfs.pid_of(ino) == 0 and procfs.entry_of(ino) == 1) or list.any(MOUNTS, (m) => m.ino == ino)
+
 fn own_mounts() -> Unit =
   for (path, readonly) in [("/dev", false), ("/dev/shm", false), ("/sys", true)] {
     mount(directories(path), "", readonly)
