@@ -697,6 +697,9 @@ fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   var b = bytes.buf(256)
   bytes.put_int(b, 0, 6143, U32Le)
   bytes.put_int(b, 4, 4096, U32Le)
+  // STATX_ATTR_MOUNT_ROOT, and which of these it can tell of at all.
+  bytes.put_int(b, 8, if vfs.tops_mount(ino) then 8192 else 0, I64Le)
+  bytes.put_int(b, 56, 2109440, I64Le)
   bytes.put_int(b, 16, n.nlink, U32Le)
   bytes.put_int(b, 20, n.uid, U32Le)
   bytes.put_int(b, 24, n.gid, U32Le)

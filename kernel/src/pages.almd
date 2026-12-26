@@ -2,7 +2,8 @@
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
 // four words from 2048 (where the next table goes, how many frames the space
-// holds, how many it held at most, and the first table given up), what may be run (from 2080), the pages translated code reached last (4096 to 16384,
+// holds, how many it held at most, and the first table given up), what may be
+// run (from 2080), the pages translated code reached last (4096 to 16384,
 // remembered), the top table at 16384 (one word for each 256 GiB of the 48-bit
 // space), then the others in the order they were first needed, 2048 words each:
 // middle tables (one word for each 128 MiB of 256 GiB) and lower ones (one for
