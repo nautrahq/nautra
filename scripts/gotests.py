@@ -7,8 +7,9 @@
 Docker builds them, in the published image of Go. kernel/check/gotests.txt
 names the packages, some 60,000 cases that pass on arm64 Linux. This fails when
 one of them fails here, or a package does not come to its end, but for the cases
-named there after "- ", and names those of them that pass. "in 6" after a name
-runs its tests as six packages would be, each a sixth of them.
+named there after "- ", and names those of them that pass. A test named after
+"! " is not run. "in 6" after a name runs its tests as six packages would be,
+each a sixth of them.
 
     --only TEXT      the packages whose name this pattern finds
     --part 1/2       the first of two parts, to share the work
@@ -32,10 +33,11 @@ image = "mirror.gcr.io/library/golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363
 where = pathlib.Path(args.where).resolve()
 lines = [line for line in (here / "kernel/check/gotests.txt").read_text().splitlines() if line and not line.startswith("#")]
 marked = {tuple(line[2:].split()[:2]) for line in lines if line.startswith("- ")}
+left_out = [tuple(line[2:].split()[:2]) for line in lines if line.startswith("! ")]
 # Each as its name, or as one of its shares: "runtime 2/6".
 listed = []
 for line in lines:
-    if not line.startswith("- "):
+    if not line.startswith(("- ", "! ")):
         name, _, shares = line.partition(" in ")
         listed += [f"{name} {k + 1}/{shares}" for k in range(int(shares))] if shares else [name]
 part, parts = map(int, args.part.split("/"))
@@ -67,6 +69,9 @@ def ran(name):
     if share:
         k, n = share.split("/")
         only = f"""-test.run "^($(/t/t -test.list . | grep -E '^(Test|Example|Fuzz)' | awk 'NR % {n} == {int(k) - 1}' | paste -sd '|' -))\\$" """
+    skipped = "|".join(case for of, case in left_out if of == package)
+    if skipped:
+        only += f"-test.skip '^({skipped})$' "
     start = ["docker", "run", "--rm", "--platform", "linux/arm64", "--name", box] if args.on == "docker" else [str(pathlib.Path(args.nautra).resolve()), "run", "--linux", "-q", "-i", "-m", "2g"]
     run = f"cd /usr/local/go/src/{package} && /t/t {only}-test.short -test.v -test.timeout {args.limit - 60}s 2>&1; echo; echo ended $?"
     begun = time.monotonic()

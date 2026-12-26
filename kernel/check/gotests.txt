@@ -1,12 +1,13 @@
 # The packages of Go's standard library whose tests run on arm64 Linux in its
 # published image without a network (scripts/gotests.py). No test of these may
-# fail on nautra but those named after "- ", with the reason. Tests of
-# instructions the kernel does not say it has (AES, SHA, CRC32) skip themselves.
+# fail on nautra but those named after "- ", with the reason. Those named after
+# "! " are not run. Tests of instructions the kernel does not say it has (AES,
+# SHA, CRC32) skip themselves.
 - net TestIPConnLocalName there are no raw sockets
 - net TestIPConnRemoteName there are no raw sockets
 - net TestIPConnSpecificMethods there are no raw sockets
 - runtime TestUnsafePoint fails on Linux too
-- time TestLongAdjustTimers has a minute, and takes 25 s on a Mac but more than that in CI
+! time TestLongAdjustTimers has a minute, which CI at times exceeds, and then waits for ever instead of failing
 - testing TestAttrInvalid/0 fails on Linux too
 - testing TestAttrInvalid/1 fails on Linux too
 - testing TestAttrInvalid/2 fails on Linux too
