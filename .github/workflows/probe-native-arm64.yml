@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# A probe, not for merging. What would running a guest's arm64 code as arm64
+# give on an arm64 host, with each piece of code checked by the LFI verifier
+# before it runs? Two things are looked at on a Linux arm64 machine:
+# - the verifier builds, takes code in its form, and that code runs in a 4 GiB
+#   sandbox at the speed of the same loop unguarded
+# - what translating an existing binary as it runs costs CPython, measured
+#   with a mature translator of the same kind (DynamoRIO) and with QEMU's user
+#   mode beside it
+name: probe-native-arm64
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/probe-native-arm64.yml
+      - probe/native-arm64/**
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The machine
+        run: |
+          lscpu | sed -n 1,18p
+          uname -r
+          getconf PAGESIZE
+          python3 --version
+      - name: The LFI verifier builds, and code it accepts runs in a sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q meson ninja-build clang
+          git clone -q --depth 1 https://github.com/lfi-project/lfi-verifier.git /tmp/lfi-verifier
+          git -C /tmp/lfi-verifier log --oneline -1
+          (cd /tmp/lfi-verifier && meson setup build -Darch=arm64 > /dev/null && ninja -C build | tail -1)
+          cd probe/native-arm64
+          clang -O2 -o /tmp/spike spike.c tramp.S guest.S -I /tmp/lfi-verifier/src/include /tmp/lfi-verifier/build/liblfiv.a /tmp/lfi-verifier/build/subprojects/disarm/libdisarm64.a
+          /tmp/spike
+          clang -O1 -pthread -o /tmp/x18 x18.c
+          /tmp/x18
+      - name: CPython on the processor, under DynamoRIO and under QEMU's user mode
+        run: |
+          sudo apt-get install -y -q qemu-user-static
+          curl -fsSL -o /tmp/dr.tar.gz https://github.com/DynamoRIO/dynamorio/releases/download/cronbuild-11.92.20806/DynamoRIO-AArch64-Linux-11.92.20806.tar.gz
+          mkdir /tmp/dr && tar -xzf /tmp/dr.tar.gz -C /tmp/dr --strip-components 1
+          /tmp/dr/bin64/drrun -version || true
+          python3 probe/native-arm64/bench.py dynamorio="/tmp/dr/bin64/drrun --" qemu-user="qemu-aarch64-static"
