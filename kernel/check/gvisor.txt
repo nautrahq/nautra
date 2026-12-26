@@ -258,7 +258,7 @@ proc_pid_oomscore_test 4
 proc_pid_smaps_test 4
 - ProcPidSmapsTest.ForkCopyOnWrite who shares a page after a fork is not counted by the page
 - ProcPidSmapsTest.ForkCopyOnWriteLocked who shares a page after a fork is not counted by the page
-proc_test 142
+proc_test 143
 ~ ProcPidFile.*
 ~ SelfAndNumericPid/ProcSelfMapsMmapFileTest.*
 ~ ProcPidMem.SameUser
@@ -266,7 +266,6 @@ proc_test 142
 ~ ProcSelfMaps.AnonNamePrivateAnon
 ~ ProcSelfMaps.AnonNameSharedAnon
 ~ ProcTask.VerifyTaskChildren
-- ProcSelfAuxv.EntryPresence there is no vDSO
 process_vm_read_write_test 51
 processes_test 7
 pselect_test 11
@@ -455,7 +454,7 @@ uidgid_test 26
 uname_test 2
 unlink_test 23
 vdso_clock_gettime_test 2
-vdso_test 0
+vdso_test 1
 vfork_test 4
 wait_test 66
 write_test 36

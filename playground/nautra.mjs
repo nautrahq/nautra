@@ -151,6 +151,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
   let framesAt = 0;
   const u8 = () => new Uint8Array(memory.buffer);
   const dv = () => new DataView(memory.buffer);
+  const monotonic = () => BigInt(Math.round(performance.now() * 1e6));
   const unsigned = (f) => (...given) => f(...given.map((x) => (typeof x === "number" ? x >>> 0 : x)));
   const suspending = (f) => new WebAssembly.Suspending(unsigned(f));
   const all = (group) => Object.fromEntries(Object.entries(group).map(([name, f]) => [name, typeof f === "function" ? unsigned(f) : f]));
@@ -189,7 +190,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
     environ_sizes_get: (c, s) => sizes(env, c, s),
     environ_get: (p, b) => putStrings(env, p, b),
     clock_time_get: (id, _precision, out) => {
-      const ns = id === 0 ? BigInt(Date.now()) * 1000000n : BigInt(Math.round(performance.now() * 1e6));
+      const ns = id === 0 ? BigInt(Date.now()) * 1000000n : monotonic();
       dv().setBigUint64(out, ns, true);
       return SUCCESS;
     },
@@ -312,7 +313,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       let count = 0;
       for (let k = 1; k < pairs.length; k += 2) count = Math.max(count, Number(pairs[k]) + 1);
       try {
-        const { instance } = await WebAssembly.instantiate(wasm, { env: { memory, code: jit.table, find: chain ? jit.find : between.none, crypto: unsigned((op, rb, d, n, m) => sealed(op, u8().subarray(rb + 512, rb + 1024), d, n, m)) } });
+        const { instance } = await WebAssembly.instantiate(wasm, { env: { memory, code: jit.table, find: chain ? jit.find : between.none, crypto: unsigned((op, rb, d, n, m) => (op === 32 ? dv().setBigInt64(rb + d, monotonic(), true) : sealed(op, u8().subarray(rb + 512, rb + 1024), d, n, m))) } });
         const first = jit.table.grow(count);
         for (let k = 0; k < count; k++) {
           const run = instance.exports[String(k)];

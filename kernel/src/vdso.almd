@@ -1,0 +1,174 @@
+// The page of code every program is given with its stack, as Linux gives it
+// (arch/arm64/kernel/vdso): a shared library of a page, which AT_SYSINFO_EHDR
+// names. A C library and Go's runtime look in it for the calls that tell the
+// time, and then ask for the time without entering the kernel.
+//
+// The counter it reads (CNTVCT_EL0) counts the nanoseconds of the monotonic
+// clock. What the time of day is ahead of that stands in the page after it.
+import self.abi
+import self.pages
+import self.state
+import self.user
+
+let CODE_AT = 1024
+let DATA_AT = 4096
+
+fn size() -> Int = DATA_AT + abi.PAGE_SIZE
+
+// Where a signal handler returns to, from the start of the page.
+fn sigreturn() -> Int = CODE_AT
+
+// The other clocks, those of time spent among them, are left to the kernel.
+let CODE = [
+  // rt_sigreturn
+  0xd2801168, // mov x8, #0x8b
+  0xd4000001, // svc #0
+  0xd503201f, // nop
+  0xd503201f, // nop
+  // clock_gettime
+  0x71002c1f, // cmp w0, #0xb
+  0x540002e8, // b.hi +23
+  0x52800022, // mov w2, #0x1
+  0x1ac02042, // lsl w2, w2, w0
+  0x52801a43, // mov w3, #0xd2
+  0x6a03005f, // tst w2, w3
+  0x540000e1, // b.ne +7
+  0x52810423, // mov w3, #0x821
+  0x6a03005f, // tst w2, w3
+  0x540001e0, // b.eq +15
+  0x10005e43, // adr x3, data
+  0xf9400063, // ldr x3, [x3]
+  0x14000002, // b +2
+  0xd2800003, // mov x3, #0x0
+  0xd5033fdf, // isb
+  0xd53be042, // mrs x2, CNTVCT_EL0
+  0x8b030042, // add x2, x2, x3
+  0x52994004, // mov w4, #0xca00
+  0x72a77344, // movk w4, #0x3b9a, lsl #16
+  0x9ac40843, // udiv x3, x2, x4
+  0x9b048862, // msub x2, x3, x4, x2
+  0xa9000823, // stp x3, x2, [x1]
+  0x52800000, // mov w0, #0x0
+  0xd65f03c0, // ret
+  0xd2800e28, // mov x8, #0x71
+  0xd4000001, // svc #0
+  0xd65f03c0, // ret
+  0xd503201f, // nop
+  // gettimeofday
+  0xb40001a0, // cbz x0, +13
+  0x10005be3, // adr x3, data
+  0xf9400063, // ldr x3, [x3]
+  0xd5033fdf, // isb
+  0xd53be042, // mrs x2, CNTVCT_EL0
+  0x8b030042, // add x2, x2, x3
+  0x52994004, // mov w4, #0xca00
+  0x72a77344, // movk w4, #0x3b9a, lsl #16
+  0x9ac40843, // udiv x3, x2, x4
+  0x9b048862, // msub x2, x3, x4, x2
+  0x52807d04, // mov w4, #0x3e8
+  0x9ac40842, // udiv x2, x2, x4
+  0xa9000803, // stp x3, x2, [x0]
+  0xb4000041, // cbz x1, +2
+  0xf900003f, // str xzr, [x1]
+  0x52800000, // mov w0, #0x0
+  0xd65f03c0, // ret
+  0xd503201f, // nop
+  0xd503201f, // nop
+  0xd503201f, // nop
+  // clock_getres
+  0xd2800e48, // mov x8, #0x72
+  0xd4000001, // svc #0
+  0xd65f03c0, // ret
+]
+
+// Each function: its name, where it starts in CODE, and its length.
+let FUNCTIONS = [
+  ("__kernel_rt_sigreturn", 0, 8),
+  ("__kernel_clock_gettime", 16, 108),
+  ("__kernel_gettimeofday", 128, 68),
+  ("__kernel_clock_getres", 208, 12),
+]
+
+let SONAME = "linux-vdso.so.1"
+let VERSION = "LINUX_2.6.39"
+
+let SYMBOLS_AT = 176
+let HASH_AT = 296
+let VERSIONS_AT = 336
+let DEFINED_AT = 352
+let DYNAMIC_AT = 408
+let NAMES_AT = 568
+
+// The hash of a name in a table of symbols (System V ABI, "Hash Table").
+fn hash(name: String) -> Int = bytes.from_string(name) |> bytes.to_list |> list.fold(0, (h, c) => {
+  let moved = int.band(h * 16 + c, 4294967295)
+  let top = int.band(moved, 4026531840)
+  int.band(int.bxor(moved, int.bshr(top, 24)), int.bnot(top))
+})
+
+test "a version hashes to what programs look for" {
+  assert_eq(hash(VERSION), 0x75fcb89)
+}
+
+fn u16s(all: List[Int]) -> Bytes = bytes.from_list(all |> list.flat_map((v) => [int.band(v, 255), int.band(int.bshr(v, 8), 255)]))
+
+fn u32s(all: List[Int]) -> Bytes = u16s(all |> list.flat_map((v) => [int.band(v, 65535), int.band(int.bshr(v, 16), 65535)]))
+
+fn image() -> Bytes = {
+  let names = [SONAME, VERSION] + (FUNCTIONS |> list.map(((name, _, _)) => name))
+  // Where each name is, the first byte being the empty one.
+  let (strings, places) = names |> list.fold((bytes.zeros(1), []), ((all, at), name) => (all + bytes.from_string(name) + bytes.zeros(1), at + [bytes.len(all)]))
+  let place = (k) => list.get(places, k) ?? 0
+  let count = list.len(FUNCTIONS) + 1
+  let end = CODE_AT + list.len(CODE) * 4
+  let head = bytes.from_list([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) + u16s([abi.ET_DYN, abi.EM_AARCH64]) + u32s([1])
+    + user.longs([CODE_AT, abi.EHDR_SIZE, 0]) + u32s([0]) + u16s([abi.EHDR_SIZE, abi.PHDR_SIZE, 2, 64, 0, 0])
+  let segments = u32s([abi.PT_LOAD, abi.PF_R + abi.PF_X]) + user.longs([0, 0, 0, end, end, abi.PAGE_SIZE])
+    + u32s([2, abi.PF_R]) + user.longs([DYNAMIC_AT, DYNAMIC_AT, DYNAMIC_AT, 160, 160, 8])
+  let symbols = list.enumerate(FUNCTIONS) |> list.fold(bytes.zeros(24), (all, (k, (_, at, len))) => all + u32s([place(k + 2)]) + u16s([if at == 0 then 16 else 18, 1]) + user.longs([CODE_AT + at, len]))
+  // One chain, through every symbol. The first of them is no function, on Linux too.
+  let chains = u32s([1, count, 1, 0] + list.range(2, count) + [0])
+  let versions = u16s([0] + (FUNCTIONS |> list.map((_) => 2)))
+  let defined = u16s([1, 1, 1, 1]) + u32s([hash(SONAME), 20, 28, place(0), 0]) + u16s([1, 0, 2, 1]) + u32s([hash(VERSION), 20, 0, place(1), 0])
+  let dynamic = user.longs([
+    4, HASH_AT, 5, NAMES_AT, 6, SYMBOLS_AT, 10, bytes.len(strings), 11, 24, 14, place(0),
+    0x6ffffff0, VERSIONS_AT, 0x6ffffffc, DEFINED_AT, 0x6ffffffd, 2, 0, 0,
+  ])
+  let parts = [(0, head + segments), (SYMBOLS_AT, symbols), (HASH_AT, chains), (VERSIONS_AT, versions), (DEFINED_AT, defined), (DYNAMIC_AT, dynamic), (NAMES_AT, strings), (CODE_AT, u32s(CODE))]
+  parts |> list.fold(bytes.new(), (all, (at, part)) => all + bytes.zeros(at - bytes.len(all)) + part)
+}
+
+let IMAGE = image()
+
+test "the parts of the library are where it says" {
+  assert_eq(bytes.len(IMAGE), CODE_AT + list.len(CODE) * 4)
+  assert_eq(bytes.try_get_int(IMAGE, CODE_AT, U32Le), some(0xd2801168))
+  assert_eq(bytes.try_get_int(IMAGE, HASH_AT + 4, U32Le), some(5))
+  assert_eq(bytes.try_get_int(IMAGE, DYNAMIC_AT, I64Le), some(4))
+}
+
+fn place(mut m: Buf, at: Int) -> Unit = {
+  pages.mark(m, at, at + size())
+  user.copy_in(m, at, IMAGE, 0, bytes.len(IMAGE))
+  user.set_i64(m, at + DATA_AT, state.apart())
+  pages.coded(m, at, at + size(), 2)
+}
+
+// What each space was last told the time of day is ahead of the counter.
+var TOLD: Map[Int, Int] = map.new()
+
+// The clock of the day may be set, or run at another pace than the counter.
+fn told(mut m: Buf, space: Int) -> Unit =
+  if map.get(TOLD, space) != some(state.apart()) then {
+    TOLD[space] = state.apart()
+    match list.find(state.space(space).areas, (a) => a.name == "[vvar]") {
+      some(a) => {
+        let _ = user.poke_long(m, a.lo, state.apart())
+      },
+      none => (),
+    }
+  }
+
+fn forgotten(space: Int) -> Unit = {
+  TOLD = map.remove(TOLD, space)
+}

@@ -1271,6 +1271,19 @@ fn system(mut out: Buf, i: Int) -> Int = {
       wx(out, t)
       1
     },
+    // The host puts the time beside the registers: 32 is no instruction's number.
+    (3, 3, 14, 0, 2) => {
+      wasm.i32c(out, 32)
+      g(out, l_rb())
+      wasm.i32c(out, cpu.at_counter())
+      wasm.i32c(out, 0)
+      wasm.i32c(out, 0)
+      o(out, 16)
+      wasm.uleb(out, 1)
+      regload(out, cpu.at_counter())
+      wx(out, t)
+      1
+    },
     (3, 3, 0, 0, 7) => {
       k(out, 16)
       wx(out, t)
