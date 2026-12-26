@@ -2026,7 +2026,8 @@ def only_what_may_be_run_is_run():
             for _ in range(times):
                 got = function()
             os._exit(got)
-        return os.waitpid(pid, 0)[1]
+        # Whether it left a core is for the machine to say.
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     at = libc.mmap(None, 65536, 3, 34, -1, 0)
     ctypes.memmove(at, code, 8)
     ctypes.memmove(at + 8192, code, 8)
