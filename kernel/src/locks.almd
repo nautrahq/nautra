@@ -205,6 +205,13 @@ fn overdue(ino: Int) -> Unit =
     else some({ ...l, writes: false, told: -1 })))
 
 // How many have a file open for writing, and how many for reading alone.
+// Whether a file is open to be written, so that it cannot be run. What
+// memfd_create opened does not count, as on Linux.
+fn written(ino: Int) -> Bool = state.all_descs() |> list.any((k) => {
+  let d = state.desc(k)
+  d.ino == ino and d.kind == state.file_kind() and int.band(d.flags, 3) != 0 and not string.starts_with(d.name, "/memfd:")
+})
+
 fn opens(ino: Int) -> (Int, Int) = {
   let all = state.all_descs() |> list.filter((d) => state.desc(d).ino == ino and state.desc(d).kind == state.file_kind())
   let writing = all |> list.filter((d) => int.band(state.desc(d).flags, 3) != 0) |> list.len

@@ -49,6 +49,19 @@ fn check_elf(head: Bytes) -> Int =
   else if bits.byte(head, 4) != abi.ELFCLASS64 or bytes.try_get_int(head, 18, U16Le) != some(abi.EM_AARCH64) then 8
   else 0
 
+// What a file says of itself, in full: a program or a library, with a table of
+// segments that is all there.
+fn check_whole(ino: Int, head: Bytes) -> Int = {
+  let kind = bytes.try_get_int(head, 16, U16Le) ?? 0
+  let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
+  let n = bytes.try_get_int(head, 56, U16Le) ?? 0
+  if check_elf(head) != 0 then 8
+  else if kind != abi.ET_EXEC and kind != abi.ET_DYN then 8
+  else if bytes.try_get_int(head, 54, U16Le) != some(abi.PHDR_SIZE) or n < 1 or n * abi.PHDR_SIZE > 65536 then 8
+  else if phoff < 0 or phoff > nodes.get(ino).size - n * abi.PHDR_SIZE then 8
+  else 0
+}
+
 fn heads(ino: Int, head: Bytes) -> List[Head] = {
   let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
   let n = bytes.try_get_int(head, 56, U16Le) ?? 0
@@ -68,26 +81,28 @@ fn span(all: List[Head]) -> (Int, Int) = {
 
 fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limit: Int, name: String) -> Loaded = {
   let phoff = bytes.try_get_int(head, 32, I64Le) ?? 0
-  let size = nodes.get(ino).size
   var end = 0
   var phdr = 0
   var bad = ""
   for h in all {
     if h.kind == abi.PT_LOAD then {
       let va = base + h.va
-      if va < abi.MMAP_MIN_ADDR or va + h.memsz > limit or h.off + h.filesz > size then bad = "a segment does not fit"
+      let within = int.band(va, abi.PAGE_SIZE - 1)
+      if va < abi.MMAP_MIN_ADDR or h.memsz < 0 or h.memsz > limit or va + h.memsz > limit or h.filesz < 0 or h.filesz > h.memsz then bad = "a segment does not fit"
+      else if h.filesz > 0 and (h.off < within or int.band(h.off - within, abi.PAGE_SIZE - 1) != 0) then bad = "a segment is not where a page of the file can be"
       else {
         pages.mark(m, va, va + h.memsz)
-        lent.filled(m, ino, h.off, va, h.filesz)
+        // The file is mapped by whole pages, so what is before the segment in its first one shows too.
+        if h.filesz > 0 then lent.filled(m, ino, h.off - within, va - within, h.filesz + within)
         if h.off <= phoff and phoff < h.off + h.filesz then phdr = va + phoff - h.off
         end = int.max(end, va + h.memsz)
       }
     }
   }
-  // Its rights, once every segment is there; the last page of one that may be
-  // written is written whole, as Linux zeroes it.
-  if bad == "" then for h in all |> list.filter((h) => h.kind == abi.PT_LOAD and int.band(h.flags, abi.PF_W) == 0) {
-    pages.coded(m, base + h.va, base + h.va + h.memsz, if int.band(h.flags, int.bor(abi.PF_R, abi.PF_X)) == 0 then 1 else 2)
+  // Its rights, once every segment is there. What is past the file's pages may
+  // be written, whatever the segment says, as on Linux.
+  if bad == "" then for h in all |> list.filter((h) => h.kind == abi.PT_LOAD and h.filesz > 0 and int.band(h.flags, abi.PF_W) == 0) {
+    pages.coded(m, base + h.va, user.page(base + h.va + h.filesz), if int.band(h.flags, int.bor(abi.PF_R, abi.PF_X)) == 0 then 1 else 2)
   }
   let shown = all |> list.filter((h) => h.kind == abi.PT_LOAD) |> list.fold([], (acc, h) => with_segment(acc, h, base, ino, name))
   let at = match list.find(all, (h) => h.kind == 6) {
@@ -100,23 +115,28 @@ fn place_elf(mut m: Buf, ino: Int, head: Bytes, all: List[Head], base: Int, limi
 // A segment as the file it shows, and what is past the file's bytes as memory of its own.
 fn with_segment(all: List[areas.Area], h: Head, base: Int, ino: Int, name: String) -> List[areas.Area] = {
   let from = int.band(base + h.va, int.bnot(abi.PAGE_SIZE - 1))
-  let shown = user.page(base + h.va + h.filesz)
+  let shown = if h.filesz == 0 then from else user.page(base + h.va + h.filesz)
   let rights = (if int.band(h.flags, abi.PF_R) != 0 then abi.PROT_READ else 0) + (if int.band(h.flags, abi.PF_W) != 0 then abi.PROT_WRITE else 0) + (if int.band(h.flags, abi.PF_X) != 0 then abi.PROT_EXEC else 0)
   let file = { lo: from, hi: shown, rights: rights, kind: areas.FILE, ino: ino, off: int.band(h.off, int.bnot(abi.PAGE_SIZE - 1)), name: name }
-  areas.with(areas.with(all, file), { ...file, lo: shown, hi: user.page(base + h.va + h.memsz), kind: 0, ino: 0, off: 0, name: "" })
+  areas.with(areas.with(all, file), { ...file, lo: shown, hi: user.page(base + h.va + h.memsz), rights: abi.PROT_READ + abi.PROT_WRITE + int.band(rights, abi.PROT_EXEC), kind: 0, ino: 0, off: 0, name: "" })
 }
 
 fn failed(why: String) -> Image = { entry: 0, start: 0, phdr: 0, phnum: 0, end: 0, base: 0, stack: 0, top: 0, problem: why, areas: [] }
 
-fn interpreter_of(ino: Int) -> String = {
-  let head = head_of(ino)
-  match list.find(heads(ino, head), (h) => h.kind == 3) {
-    some(h) => names.text(nodes.read(ino, h.off, h.filesz - 1)),
-    none => "",
-  }
+// The interpreter a program asks for, none if it asks for none. Its name ends
+// with a zero, and there may be more behind that.
+fn interpreter(ino: Int) -> Result[Option[String], Int] = match list.find(heads(ino, head_of(ino)), (h) => h.kind == abi.PT_INTERP) {
+  none => ok(none),
+  some(h) => {
+    let b = if h.filesz < 2 or h.filesz > 4096 or h.off < 0 then bytes.new() else nodes.read(ino, h.off, h.filesz)
+    if h.filesz < 2 or h.filesz > 4096 then err(8)
+    else if bytes.len(b) < h.filesz then err(5)
+    else if bits.byte(b, h.filesz - 1) != 0 then err(8)
+    else ok(some(names.text(bytes.slice(b, 0, list.range(0, h.filesz) |> list.find((k) => bits.byte(b, k) == 0) ?? 0))))
+  },
 }
 
-fn load(mut m: Buf, ino: Int, loader: Int, cap: Int, name: String) -> Image = {
+fn load(mut m: Buf, ino: Int, loader: Int, cap: Int, name: String, linker: String) -> Image = {
   let head = head_of(ino)
   if check_elf(head) != 0 then failed("not an arm64 executable")
   else {
@@ -142,7 +162,7 @@ fn load(mut m: Buf, ino: Int, loader: Int, cap: Int, name: String) -> Image = {
     if main.bad != "" then failed(main.bad)
     else if loader == 0 then { entry: main.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: 0, stack: stack, top: at, problem: "", areas: own }
     else {
-      let placed = place_elf(m, loader, ld_head, ld_all, at - low, room, interpreter_of(ino))
+      let placed = place_elf(m, loader, ld_head, ld_all, at - low, room, linker)
       if check_elf(ld_head) != 0 or placed.bad != "" then failed("the program's interpreter cannot be loaded")
       else { entry: placed.entry, start: main.entry, phdr: main.phdr, phnum: main.phnum, end: main.end, base: at - low, stack: stack, top: top, problem: "", areas: own + placed.areas }
     }

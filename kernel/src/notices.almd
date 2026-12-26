@@ -13,6 +13,10 @@ fn within() -> Int = 268435456
 
 fn one_shot() -> Int = 2147483648
 
+// A change to the file itself, not through a way it was opened: IN_EXCL_UNLINK does
+// not keep it from those who watch the directory.
+fn of_file() -> Int = 134217728
+
 // Every event a watch may ask for.
 fn events() -> Int = 4095
 
@@ -129,7 +133,7 @@ fn told_watches(c: nodes.Change) -> Unit =
     let above = all |> list.filter((w) => w.ino == c.dir and int.band(kind, 3072) == 0) |> list.map((w) => (w, c.name))
     let own = all |> list.filter((w) => w.ino == c.ino and int.band(kind, 960) == 0) |> list.map((w) => (w, ""))
     for (w, name) in above + own {
-      let hits = int.band(w.mask, kind) != 0 and not (int.band(w.mask, 67108864) != 0 and nameless(c))
+      let hits = int.band(w.mask, kind) != 0 and not (int.band(w.mask, 67108864) != 0 and int.band(c.mask, of_file()) == 0 and nameless(c))
       if hits then queued(id, event(w.number, mask, c.cookie, name))
       if kind == 1024 or (hits and int.band(w.mask, one_shot()) != 0) then unwatched(id, w.number)
     }

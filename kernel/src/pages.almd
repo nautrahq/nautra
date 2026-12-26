@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // A guest's address space as a table of pages (ADR-0013 §3). The bytes the
 // kernel keeps for a space hold, in order: the CPU's registers (below 1024),
-// two words at 2048 and 2056 (where the next table goes, and how many frames
-// the space holds), the pages translated code reached last (4096 to 16384,
+// three words from 2048 (where the next table goes, how many frames the space
+// holds and how many it held at most), the pages translated code reached last (4096 to 16384,
 // remembered), the top table at 16384 (one word for each 256 GiB of the 48-bit
 // space), then the others in the order they were first needed, 2048 words each:
 // middle tables (one word for each 128 MiB of 256 GiB) and lower ones (one for
@@ -273,7 +273,7 @@ fn link(mut m: Buf, a: Int, f: Int) -> Unit = {
   if framed(m, a) then release(m, a)
   let slot = slot_of(m, a)
   bytes.put_int(m, slot, int.bor(int.bor(int.bnot(9223372036854775807), OBJECT), int.bor(int.bshl(f / 65536, 32), codes)), I64Le)
-  bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
+  one_more(m)
   frames.shared(f)
   forget(m, a)
   forget_pieces(m, a)
@@ -283,7 +283,7 @@ fn link(mut m: Buf, a: Int, f: Int) -> Unit = {
 fn borrow(mut m: Buf, a: Int, f: Int) -> Unit = {
   let slot = slot_of(m, a)
   bytes.put_int(m, slot, as_shared(word_of(f, codes_of(word(m, slot)))), I64Le)
-  bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
+  one_more(m)
   frames.shared(f)
   forget(m, a)
   forget_pieces(m, a)
@@ -423,7 +423,7 @@ fn place(mut m: Buf, a: Int) -> Bool =
     }
     else {
       bytes.put_int(m, slot, word_of(f, if codes == 0 then ALL_PIECES else codes), I64Le)
-      bytes.put_int(m, held_at(), word(m, held_at()) + 1, I64Le)
+      one_more(m)
       true
     }
   }
@@ -446,6 +446,15 @@ fn used(m: Span) -> Int = word(m, next_at())
 
 // How many frames the space holds.
 fn held(m: Span) -> Int = word(m, held_at())
+
+fn most_held(m: Span) -> Int = word(m, held_at() + 8)
+
+// The space holds one frame more, and may never have held as many (the word after).
+fn one_more(mut m: Buf) -> Unit = {
+  let n = word(m, held_at()) + 1
+  bytes.put_int(m, held_at(), n, I64Le)
+  if n > word(m, held_at() + 8) then bytes.put_int(m, held_at() + 8, n, I64Le)
+}
 
 // Where in the block each word that names a frame is.
 fn slots(m: Span) -> List[Int] = {

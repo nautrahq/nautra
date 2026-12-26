@@ -7,8 +7,10 @@ import self.notices
 import self.owners
 import self.procfs
 import self.pty
+import self.rights
 import self.socks
 import self.state
+import self.cpu
 import self.user
 import self.vfs
 import io
@@ -18,9 +20,9 @@ var INPUT_TOLD = false
 
 fn ends(v: state.Desc) -> Int = int.band(v.flags, 3)
 
-fn reads(v: state.Desc) -> Bool = ends(v) != 1
+fn reads(v: state.Desc) -> Bool = ends(v) == 0 or ends(v) == 2
 
-fn writes(v: state.Desc) -> Bool = ends(v) != 0
+fn writes(v: state.Desc) -> Bool = ends(v) == 1 or ends(v) == 2
 
 fn opened(v: state.Desc) -> Int = {
   if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then nodes.hold(v.ino)
@@ -31,8 +33,7 @@ fn opened(v: state.Desc) -> Int = {
     state.went(state.object(v))
   }
   if v.kind == state.mail_kind() then mq.held(v.id, 1)
-  if v.kind == state.master_kind() then pty.put(v.id, { ...pty.get(v.id), masters: pty.get(v.id).masters + 1 })
-  if v.kind == state.slave_kind() then pty.put(v.id, { ...pty.get(v.id), slaves: pty.get(v.id).slaves + 1 })
+  if v.kind == state.master_kind() or v.kind == state.slave_kind() then pty.opened(v.id, v.kind == state.master_kind())
   state.opened(v)
 }
 
@@ -53,6 +54,7 @@ fn let_go(d: Int) -> Unit = {
     state.stir()
     locks.dropped(d, v)
     owners.gone(d)
+    if v.kind == state.text_kind() then told(v, if writes(v) then 8 else 16)
     if v.kind == state.file_kind() then {
       if writes(v) then {
         vfs.saved(v.dir, vfs.base(v.name), v.ino)
@@ -70,6 +72,7 @@ fn let_go(d: Int) -> Unit = {
       let left = { ...p, readers: p.readers - (if reads(v) then 1 else 0), writers: p.writers - (if writes(v) then 1 else 0) }
       if left.readers <= 0 and left.writers <= 0 then {
         state.drop_pipe(v.id)
+        OWNED = map.remove(OWNED, state.object(v))
         state.unstir(state.object(v))
         if v.ino != 0 then {
           nodes.put(v.ino, { ...nodes.get(v.ino), rdev: 0 })
@@ -83,28 +86,19 @@ fn let_go(d: Int) -> Unit = {
       }
     }
     else if v.kind == state.socket_kind() then {
+      OWNED = map.remove(OWNED, state.object(v))
       for carried in socks.close(v.id) {
         let_go(carried)
       }
     }
     else if v.kind == state.master_kind() then {
-      let p = pty.get(v.id)
-      pty.put(v.id, { ...p, masters: p.masters - 1 })
-      if p.masters <= 1 then {
-        if p.group != 0 then for q in state.all_procs() {
-          if state.proc(q).pgid == p.group then state.raise_at(q, 1, { code: 128, pid: 0, uid: 0, value: 0 })
-        }
+      if pty.closed(v.id, true) then {
         let pts = vfs.at("/dev/pts")
         if pts != 0 and nodes.child(pts, int.to_string(v.id)) != 0 then nodes.discard(nodes.detach(pts, int.to_string(v.id)))
-        if p.slaves <= 0 then pty.drop(v.id)
-        state.came(pty.slave(v.id))
       }
     }
     else if v.kind == state.slave_kind() then {
-      let p = pty.get(v.id)
-      pty.put(v.id, { ...p, slaves: p.slaves - 1, group: if p.slaves <= 1 and p.group == 0 then -1 else p.group })
-      if p.slaves <= 1 and p.masters <= 0 then pty.drop(v.id)
-      state.came(pty.master(v.id))
+      let _ = pty.closed(v.id, false)
     }
     else if v.kind == state.mail_kind() then mq.held(v.id, -1)
     else if v.id != 0 then {
@@ -115,9 +109,33 @@ fn let_go(d: Int) -> Unit = {
   }
 }
 
+// Calls that wait on the file their first argument names.
+let WAITS_ON: List[Int] = [22, 63, 64, 65, 66, 202, 203, 206, 207, 211, 212, 242, 243, 269]
+
+// A thread that waits on a file has hold of it until its call is over, though it is
+// closed meanwhile: its call names it by a number nobody else can.
+fn gripped(p: Int, fd: Int, d: Int) -> Unit =
+  for t in state.threads_of(p) {
+    let q = state.thread(t)
+    if t != state.tid() and q.state == state.waiting() and q.futex == 0 and list.contains(WAITS_ON, q.inside) and user.signed(cpu.x(q.regs, 0)) == fd then {
+      var regs = bytes.thaw(q.regs)
+      cpu.set_x(regs, 0, state.grip(t, state.held_again(d)))
+      state.put_thread(state.holding(q, bytes.freeze(regs)))
+    }
+  }
+
+fn loosened(t: Int) -> Unit = {
+  let d = state.grip_of(t)
+  if d != 0 then {
+    state.ungrip(t)
+    let_go(d)
+  }
+}
+
 fn close_at(p: Int, fd: Int) -> Unit = {
   let d = state.slot_of(p, fd) / 2
   let v = state.desc(d)
+  if state.many_threads() then gripped(p, fd, d)
   state.clear_slot(p, fd)
   locks.closed(p, v)
   if notices.any() then notices.closed(p, d)
@@ -140,13 +158,14 @@ fn share_all(from: Int, to: Int) -> Unit =
 
 // Something happened to an open file, for whoever watches it.
 fn told(v: state.Desc, mask: Int) -> Unit =
-  if nodes.watched() and v.ino != 0 and not procfs.is(v.ino) then nodes.told(v.dir, vfs.base(v.name), v.ino, mask, 0)
+  if nodes.watched() and v.ino != 0 then nodes.told(if procfs.is(v.ino) then -1 else v.dir, vfs.base(v.name), v.ino, mask, 0)
 
 fn moved(d: Int, at: Int) -> Unit = state.put_desc(d, { ...state.desc(d), at: at })
 
 effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = {
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
+  else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
   else if not user.takes(m, buf, count) then -14
   else if v.kind == state.file_kind() then {
     if not reads(v) then -9
@@ -167,6 +186,7 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
     let from = if at >= 0 then at else v.at
     let n = int.max(int.min(count, bytes.len(v.text) - from), 0)
     user.copy_in(m, buf, v.text, from, n)
+    if n > 0 then told(v, 1)
     if at < 0 then moved(d, from + n)
     n
   }
@@ -197,13 +217,19 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
     n
   }
   else if v.kind == state.pipe_kind() then (if reads(v) then pipe_read(v, m, buf, count) else -9)
-  else if v.kind == state.socket_kind() then socks.recv_guest(v.id, m, buf, count, false).count
+  else if v.kind == state.socket_kind() then {
+    // Files that came with it are for recvmsg, and lost here.
+    let got = socks.recv_guest(v.id, m, buf, count, false, false)
+    for d in got.said.fds {
+      let_go(d)
+    }
+    got.count
+  }
   else if v.kind == state.event_kind() then event_read(v, m, buf, count)
   else if v.kind == state.timer_kind() then timer_read(v, m, buf, count)
-  else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
   else if v.kind == state.signal_kind() then signal_read(v, m, buf, count)
   else if v.kind == state.master_kind() then pty.read_master(v.id, m, buf, count)
-  else if v.kind == state.slave_kind() then pty.read_slave(v.id, m, buf, count)
+  else if v.kind == state.slave_kind() then pty.read_slave(v.id, m, buf, count, int.band(v.flags, state.nonblock()) == 0)
   else -22
 }
 
@@ -317,9 +343,16 @@ fn notice_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
     var at = 0
     var left = waiting
     var full = false
+    var bad = false
     while left != [] and not full {
       let one = list.get(left, 0) ?? bytes.new()
       if at + bytes.len(one) > count then full = true
+      // One that finds no memory is lost, and so are those before it.
+      else if not user.takes(m, buf + at, bytes.len(one)) then {
+        bad = true
+        full = true
+        left = list.drop(left, 1)
+      }
       else {
         user.copy_in(m, buf + at, one, 0, bytes.len(one))
         at = at + bytes.len(one)
@@ -327,7 +360,7 @@ fn notice_read(v: state.Desc, mut m: Buf, buf: Int, count: Int) -> Int = {
       }
     }
     state.put_queue(v.id, left)
-    if at == 0 then -22 else at
+    if bad then -14 else if at == 0 then -22 else at
   }
 }
 
@@ -419,7 +452,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   else if v.kind == state.socket_kind() then socks.send(v.id, src, from, count, bytes.new(), "", socks.alone())
   else if v.kind == state.event_kind() then {
     let n = bytes.try_get_int(src, from, I64Le) ?? 0
-    if count < 8 or n == -1 then -22
+    if count != 8 or n == -1 then -22
     else if not has_room(state.counted(v.id), n) then -11
     else {
       state.put_count(v.id, state.counted(v.id) + n)
@@ -429,6 +462,7 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
   }
   else if v.kind == state.master_kind() then pty.type_in(v.id, bytes.slice(src, from, from + count))
   else if v.kind == state.slave_kind() then pty.print(v.id, bytes.slice(src, from, from + count))
+  else if v.kind == state.notice_kind() then -9
   else -22
 }
 
@@ -458,7 +492,7 @@ fn readiness(d: Int) -> Int = {
   if v.kind < 0 then 32
   else if v.kind == state.pipe_kind() then {
     let p = state.pipe(v.id)
-    let input = if not reads(v) then 0 else int.bor(if bytes.len(p.data) > 0 then 65 else 0, if p.writers <= 0 then 16 else 0)
+    let input = if not reads(v) then 0 else int.bor(if bytes.len(p.data) > 0 then 65 else 0, if p.writers <= 0 and (v.at == 0 or v.at != 1 + state.times_written(v.id)) then 16 else 0)
     let output = if not writes(v) then 0 else int.bor(if bytes.len(p.data) + 4096 <= p.room then 260 else 0, if p.readers <= 0 then 8 else 0)
     int.bor(input, output)
   }
@@ -561,14 +595,33 @@ fn device(v: state.Desc) -> Int = {
   else 1282
 }
 
+// Whose a pipe or a socket is that has no name, and its mode, where that is not root's
+// and the usual one.
+var OWNED: Map[Int, (Int, Int, Int)] = map.new()
+
+fn held_by(v: state.Desc, n: nodes.Node) -> nodes.Node = match map.get(OWNED, state.object(v)) {
+  some((u, g, mode)) => { ...n, uid: u, gid: g, mode: mode },
+  none => n,
+}
+
+fn given_away(v: state.Desc, u: Int, g: Int, mode: Int) -> Unit = {
+  OWNED[state.object(v)] = (u, g, mode)
+}
+
+// One that was just made is whoever's made it.
+fn made_by_us(v: state.Desc) -> Unit = {
+  let p = rights.filer()
+  if p.euid != 0 or p.egid != 0 then given_away(v, p.euid, p.egid, if v.kind == state.pipe_kind() then 384 else 511)
+}
+
 fn node_of(d: Int) -> (Int, nodes.Node) = {
   let v = state.desc(d)
   if v.kind == state.file_kind() or v.kind == state.dir_kind() or v.kind == state.path_kind() then (v.ino, vfs.node(v.ino))
   else if v.kind == state.text_kind() then (v.ino, vfs.node(v.ino))
-  else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 }))
+  else if v.kind == state.pipe_kind() then (if v.ino != 0 then (v.ino, nodes.get(v.ino)) else (1000000 + v.id, held_by(v, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })))
   // The run's own input and output are pipes, as a container engine's are with no terminal.
   else if list.contains([state.stdin_kind(), state.stdout_kind(), state.stderr_kind()], v.kind) then (100 + v.kind, { ...nodes.blank(nodes.fifo(), 384), nlink: 1 })
-  else if v.kind == state.socket_kind() then (1000000 + v.id, { ...nodes.blank(nodes.socket(), 511), nlink: 1 })
+  else if v.kind == state.socket_kind() then (1000000 + v.id, held_by(v, { ...nodes.blank(nodes.socket(), 511), nlink: 1 }))
   else if list.contains([state.event_kind(), state.epoll_kind(), state.timer_kind(), state.notice_kind(), state.signal_kind(), state.mail_kind(), state.process_kind()], v.kind) then (2, { ...nodes.blank(0, 384), nlink: 1 })
   // A device that was opened by a name is the file of that name.
   else if v.ino != 0 and nodes.has(v.ino) then (v.ino, vfs.node(v.ino))
@@ -588,10 +641,13 @@ fn seconds_of(ns: Int) -> Int = (ns - past_second(ns)) / 1000000000
 
 fn past_second(ns: Int) -> Int = (ns % 1000000000 + 1000000000) % 1000000000
 
+// The top of /proc is its first file.
+fn shown_ino(ino: Int) -> Int = if ino == procfs.top() then 1 else ino
+
 fn stat_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   var b = bytes.buf(128)
   bytes.put_int(b, 0, if procfs.is(ino) then 22 else 2049, I64Le)
-  bytes.put_int(b, 8, ino, I64Le)
+  bytes.put_int(b, 8, shown_ino(ino), I64Le)
   bytes.put_int(b, 16, n.kind + n.mode, U32Le)
   bytes.put_int(b, 20, n.nlink, U32Le)
   bytes.put_int(b, 24, n.uid, U32Le)
@@ -615,7 +671,7 @@ fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   bytes.put_int(b, 20, n.uid, U32Le)
   bytes.put_int(b, 24, n.gid, U32Le)
   bytes.put_int(b, 28, n.kind + n.mode, U16Le)
-  bytes.put_int(b, 32, ino, I64Le)
+  bytes.put_int(b, 32, shown_ino(ino), I64Le)
   bytes.put_int(b, 40, size_of(n), I64Le)
   bytes.put_int(b, 48, blocks(n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.ctime, n.ctime, n.mtime]) {

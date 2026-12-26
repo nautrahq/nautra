@@ -1,7 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pseudo terminals. What is written to the master is typed: it is edited as a line,
+// echoed, and read at the slave. What is written to the slave is shown at the master.
+// The line discipline is Linux's own (n_tty), and so are its bounds.
+import self.aside
 import self.state
 import self.user
 
-type Pty = { typed: Bytes, line: Bytes, shown: Bytes, modes: Bytes, size: Bytes, masters: Int, slaves: Int, seen: Bool, group: Int, stopped: Bool }
+// queue is what was typed and not read yet, from the place base on (places count all
+// that was ever typed). In canonical mode what may be read ends at whole, and ends has
+// the places of the characters that end a line; one that is 0 is an end of file.
+// waiting is what was typed and found no place in the queue.
+type Pty = {
+  queue: Bytes, base: Int, whole: Int, ends: List[Int], waiting: Bytes, shown: Bytes,
+  modes: Bytes, speeds: (Int, Int), size: Bytes,
+  masters: Int, slaves: Int, left: Bool, locked: Bool, sole: Bool,
+  group: Int, session: Int, stopped: Bool, stuck: Bool,
+  column: Int, origin: Int, erasing: Bool, literal: Bool, packet: Bool, status: Int,
+}
+
+// How many characters the queue has room for (N_TTY_BUF_SIZE), and how many more wait
+// behind it on their way to either end: 8192 and the last buffer of 256 that goes past it.
+let ROOM = 4096
+let HELD = 8448
+
+// The most that one character is shown as: a tab as spaces.
+let WIDEST = 8
+
+// The words of struct termios, and its control characters.
+let INPUT = 0
+let OUTPUT = 4
+let CONTROL = 8
+let LOCAL = 12
+let CHARACTERS = 17
+
+let ISTRIP = 32
+let INLCR = 64
+let IGNCR = 128
+let ICRNL = 256
+let IUCLC = 512
+let IXON = 1024
+let IXANY = 2048
+let IUTF8 = 16384
+
+let OPOST = 1
+let OLCUC = 2
+let ONLCR = 4
+let OCRNL = 8
+let ONOCR = 16
+let ONLRET = 32
+let XTABS = 6144
+
+let ISIG = 1
+let ICANON = 2
+let ECHO = 8
+let ECHOE = 16
+let ECHOK = 32
+let ECHONL = 64
+let NOFLSH = 128
+let TOSTOP = 256
+let ECHOCTL = 512
+let ECHOPRT = 1024
+let ECHOKE = 2048
+let IEXTEN = 32768
+
+let VINTR = 0
+let VQUIT = 1
+let VERASE = 2
+let VKILL = 3
+let VEOF = 4
+let VTIME = 5
+let VMIN = 6
+let VSTART = 8
+let VSTOP = 9
+let VSUSP = 10
+let VEOL = 11
+let VREPRINT = 12
+let VWERASE = 14
+let VLNEXT = 15
+let VEOL2 = 16
+
+// What a master in packet mode is told (TIOCPKT_*).
+let FLUSHED_READ = 1
+let FLUSHED_WRITE = 2
+let HELD_BACK = 4
+let GOES_ON = 8
+let NO_STOP = 16
+let DO_STOP = 32
+
+let SIGHUP = 1
+let SIGCONT = 18
+let SIGTTIN = 21
+let SIGTTOU = 22
+let SIGWINCH = 28
 
 var PTYS: Map[Int, Pty] = map.new()
 
@@ -14,17 +104,25 @@ fn start() -> Unit = {
 
 fn modes() -> Bytes = {
   var b = bytes.buf(36)
-  bytes.put_int(b, 0, 1280, U32Le)
-  bytes.put_int(b, 4, 5, U32Le)
-  bytes.put_int(b, 8, 191, U32Le)
-  bytes.put_int(b, 12, 35387, U32Le)
+  bytes.put_int(b, INPUT, ICRNL + IXON, U32Le)
+  bytes.put_int(b, OUTPUT, OPOST + ONLCR, U32Le)
+  bytes.put_int(b, CONTROL, 191, U32Le)
+  bytes.put_int(b, LOCAL, 35387, U32Le)
   for (k, c) in list.enumerate([3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22]) {
-    bytes.put_int(b, 17 + k, c, U8)
+    bytes.put_int(b, CHARACTERS + k, c, U8)
   }
   bytes.freeze(b)
 }
 
-fn get(n: Int) -> Pty = map.get(PTYS, n) ?? { typed: bytes.new(), line: bytes.new(), shown: bytes.new(), modes: modes(), size: bytes.zeros(8), masters: 0, slaves: 0, seen: false, group: 0, stopped: false }
+fn fresh() -> Pty = {
+  queue: bytes.new(), base: 0, whole: 0, ends: [], waiting: bytes.new(), shown: bytes.new(),
+  modes: modes(), speeds: (38400, 38400), size: bytes.zeros(8),
+  masters: 0, slaves: 0, left: false, locked: true, sole: false,
+  group: 0, session: 0, stopped: false, stuck: false,
+  column: 0, origin: 0, erasing: false, literal: false, packet: false, status: 0,
+}
+
+fn get(n: Int) -> Pty = map.get(PTYS, n) ?? fresh()
 
 fn put(n: Int, p: Pty) -> Unit = {
   PTYS[n] = p
@@ -32,15 +130,15 @@ fn put(n: Int, p: Pty) -> Unit = {
 
 fn made() -> Int = {
   LAST = LAST + 1
-  PTYS[LAST] = get(LAST)
+  PTYS[LAST] = fresh()
   LAST
 }
 
-fn drop(n: Int) -> Unit = {
-  PTYS = map.remove(PTYS, n)
-}
-
 fn flag(p: Pty, at: Int, bit: Int) -> Bool = int.band(bytes.try_get_int(p.modes, at, U32Le) ?? 0, bit) != 0
+
+fn character(p: Pty, k: Int) -> Int = bytes.try_get_int(p.modes, CHARACTERS + k, U8) ?? 0
+
+fn canonical(p: Pty) -> Bool = flag(p, LOCAL, ICANON)
 
 fn master(n: Int) -> Int = state.master_kind() * 4294967296 + n
 
@@ -48,102 +146,540 @@ fn slave(n: Int) -> Int = state.slave_kind() * 4294967296 + n
 
 fn one(c: Int) -> Bytes = bytes.from_list([c])
 
-fn shown_as(p: Pty, b: Bytes) -> Bytes = {
-  var out = bytes.new_buf()
-  for c in bytes.to_list(b) {
-    if c == 10 and flag(p, 4, 1) and flag(p, 4, 4) then {
-      bytes.push(out, 13)
-      bytes.push(out, 10)
-    } else bytes.push(out, c)
+fn byte(b: Bytes, at: Int) -> Int = bytes.try_get_int(b, at, U8) ?? 0
+
+fn controls(c: Int) -> Bool = c < 32 or c == 127
+
+// The later bytes of a character of several (IUTF8).
+fn continues(p: Pty, c: Int) -> Bool = int.band(c, 192) == 128 and flag(p, INPUT, IUTF8)
+
+fn upper(c: Int) -> Int = if c >= 97 and c <= 122 then c - 32 else c
+
+fn lower(c: Int) -> Int = if c >= 65 and c <= 90 then c + 32 else c
+
+fn in_word(c: Int) -> Bool = (c >= 48 and c <= 57) or (lower(c) >= 97 and lower(c) <= 122) or c == 95
+
+// The terminal of a process, -1 for none.
+fn terminal_of(who: Int) -> Int = aside.first(aside.terminal(), who) - 1
+
+fn tell(group: Int, sig: Int) -> Unit =
+  if group > 0 then for q in state.all_procs() {
+    if state.proc(q).pgid == group then state.raise_at(q, sig, { code: 128, pid: 0, uid: 0, value: 0 })
   }
-  bytes.freeze(out)
+
+fn marked(n: Int, p: Pty, more: Int, less: Int) -> Pty =
+  if not p.packet then p
+  else {
+    state.came(master(n))
+    { ...p, status: int.bor(int.band(p.status, int.bnot(less)), more) }
+  }
+
+fn resumed(n: Int, p: Pty) -> Pty =
+  if not p.stopped then p
+  else {
+    state.went(slave(n))
+    marked(n, { ...p, stopped: false }, GOES_ON, HELD_BACK)
+  }
+
+fn halted(n: Int, p: Pty) -> Pty = if p.stopped then p else marked(n, { ...p, stopped: true }, HELD_BACK, GOES_ON)
+
+fn left_to_show(p: Pty) -> Int = ROOM - 1 + HELD - bytes.len(p.shown)
+
+// Shows what of b there is room for, as the output modes have it, and says how much that was.
+fn showing(p: Pty, b: Bytes) -> (Pty, Int) = {
+  let total = bytes.len(b)
+  if not flag(p, OUTPUT, OPOST) then {
+    let k = int.max(0, int.min(total, left_to_show(p)))
+    ({ ...p, shown: p.shown + bytes.slice(b, 0, k) }, k)
+  }
+  else {
+    var out = bytes.new_buf()
+    var left = left_to_show(p)
+    var column = p.column
+    var origin = p.origin
+    var k = 0
+    let newline = flag(p, OUTPUT, ONLCR)
+    let returns = flag(p, OUTPUT, ONLRET)
+    while k < total and left >= WIDEST {
+      let c = byte(b, k)
+      k = k + 1
+      left = left - 1
+      if c == 10 then {
+        if newline then {
+          bytes.push(out, 13)
+          left = left - 1
+        }
+        if newline or returns then column = 0
+        origin = column
+        bytes.push(out, 10)
+      }
+      else if c == 13 then {
+        if flag(p, OUTPUT, ONOCR) and column == 0 then left = left + 1
+        else if flag(p, OUTPUT, OCRNL) then {
+          if returns then {
+            column = 0
+            origin = 0
+          }
+          bytes.push(out, 10)
+        }
+        else {
+          column = 0
+          origin = 0
+          bytes.push(out, 13)
+        }
+      }
+      else if c == 9 then {
+        let wide = 8 - int.band(column, 7)
+        column = column + wide
+        if int.band(bytes.try_get_int(p.modes, OUTPUT, U32Le) ?? 0, XTABS) == XTABS then {
+          left = left - wide + 1
+          for _ in 0..<wide {
+            bytes.push(out, 32)
+          }
+        }
+        else bytes.push(out, 9)
+      }
+      else {
+        if c == 8 then column = int.max(0, column - 1)
+        else if not controls(c) and not continues(p, c) then column = column + 1
+        bytes.push(out, if flag(p, OUTPUT, OLCUC) then upper(c) else c)
+      }
+    }
+    ({ ...p, shown: p.shown + bytes.freeze(out), column: column, origin: origin }, k)
+  }
 }
 
-fn resumed(n: Int, p: Pty) -> Pty = {
-  if p.stopped then state.went(slave(n))
-  { ...p, stopped: false }
+fn raw(p: Pty, b: Bytes) -> Pty = showing(p, b).0
+
+// The slash that ends what was erased on paper (ECHOPRT).
+fn erased(p: Pty) -> Pty = if p.erasing then raw({ ...p, erasing: false }, one(47)) else p
+
+// Characters as they are echoed: one that controls as ^ and a letter (ECHOCTL).
+fn echoed(p: Pty, b: Bytes) -> Pty =
+  if not flag(p, LOCAL, ECHOCTL) then raw(p, b)
+  else {
+    var out = bytes.new_buf()
+    for c in bytes.to_list(b) {
+      if controls(c) and c != 9 then {
+        bytes.push(out, 94)
+        bytes.push(out, int.bxor(c, 64))
+      }
+      else bytes.push(out, c)
+    }
+    raw(p, bytes.freeze(out))
+  }
+
+fn head(p: Pty) -> Int = p.base + bytes.len(p.queue)
+
+fn shortened(p: Pty, to: Int) -> Pty = { ...p, queue: bytes.slice(p.queue, 0, to - p.base) }
+
+// A character with nothing more to it: into the queue, and echoed.
+fn kept(p: Pty, b: Bytes) -> Pty = {
+  let q = if not flag(p, LOCAL, ECHO) then p
+    else {
+      let e = erased(p)
+      let from = if e.whole == head(e) then { ...e, origin: e.column } else e
+      if b == one(10) then raw(from, b) else echoed(from, b)
+    }
+  { ...q, queue: q.queue + b }
+}
+
+fn line_ended(p: Pty, c: Int) -> Pty = {
+  let at = head(p)
+  { ...p, queue: p.queue + one(c), ends: p.ends + [at], whole: at + 1 }
+}
+
+// Goes back over a tab: to the column of the tab before it, or of where the line began.
+fn back_over_tab(p: Pty) -> Pty = {
+  var at = head(p)
+  var wide = 0
+  var after = false
+  while at > p.whole and not after {
+    at = at - 1
+    let c = byte(p.queue, at - p.base)
+    if c == 9 then after = true
+    else if controls(c) then wide = wide + (if flag(p, LOCAL, ECHOCTL) then 2 else 0)
+    else if not continues(p, c) then wide = wide + 1
+  }
+  let column = if after then wide else wide + p.origin
+  raw(p, bytes.from_list(list.repeat(8, 8 - int.band(column, 7))))
+}
+
+// Takes back what was typed: a character, a word (VWERASE) or the line (VKILL).
+fn erase(was: Pty, c: Int) -> Pty = {
+  let echo = flag(was, LOCAL, ECHO)
+  let by_word = c != character(was, VERASE) and c == character(was, VWERASE)
+  let all = c != character(was, VERASE) and not by_word
+  let shows_each = flag(was, LOCAL, ECHOK) and flag(was, LOCAL, ECHOKE) and flag(was, LOCAL, ECHOE)
+  if head(was) == was.whole then was
+  else if all and not echo then shortened(was, was.whole)
+  else if all and not shows_each then {
+    let p = echoed(erased(shortened(was, was.whole)), one(c))
+    if flag(p, LOCAL, ECHOK) then raw(p, one(10)) else p
+  }
+  else {
+    var p = was
+    var in_one = false
+    var going = true
+    while going and head(p) > p.whole {
+      var at = head(p) - 1
+      while at > p.whole and continues(p, byte(p.queue, at - p.base)) {
+        at = at - 1
+      }
+      let first = byte(p.queue, at - p.base)
+      if continues(p, first) then going = false
+      else if by_word and in_one and not in_word(first) then going = false
+      else {
+        if by_word and in_word(first) then in_one = true
+        let gone = bytes.slice(p.queue, at - p.base, bytes.len(p.queue))
+        p = shortened(p, at)
+        if echo then {
+          if flag(p, LOCAL, ECHOPRT) then {
+            if not p.erasing then p = raw({ ...p, erasing: true }, one(92))
+            p = raw(echoed(p, one(first)), bytes.slice(gone, 1, bytes.len(gone)))
+          }
+          else if not by_word and not all and not flag(p, LOCAL, ECHOE) then p = echoed(p, one(c))
+          else if first == 9 then p = back_over_tab(p)
+          else {
+            let over = bytes.from_list([8, 32, 8])
+            let as_two = flag(p, LOCAL, ECHOCTL)
+            if controls(first) and as_two then p = raw(p, over)
+            if not controls(first) or as_two then p = raw(p, over)
+          }
+        }
+        if not by_word and not all then going = false
+      }
+    }
+    if head(p) == p.whole and echo then erased(p) else p
+  }
+}
+
+// Which characters mean something with these modes, as a byte for each.
+fn meaning(p: Pty) -> Bytes = {
+  let cc = (k: Int) => character(p, k)
+  let more = flag(p, LOCAL, IEXTEN)
+  let found = (if flag(p, INPUT, IGNCR) or flag(p, INPUT, ICRNL) then [13] else [])
+    + (if flag(p, INPUT, INLCR) or canonical(p) then [10] else [])
+    + (if canonical(p) then [cc(VERASE), cc(VKILL), cc(VEOF), cc(VEOL)] + (if more then [cc(VWERASE), cc(VLNEXT), cc(VEOL2)] + (if flag(p, LOCAL, ECHO) then [cc(VREPRINT)] else []) else []) else [])
+    + (if flag(p, INPUT, IXON) then [cc(VSTART), cc(VSTOP)] else [])
+    + (if flag(p, LOCAL, ISIG) then [cc(VINTR), cc(VQUIT), cc(VSUSP)] else [])
+  var b = bytes.buf(256)
+  // A character that is 0 is one that is not set.
+  for c in found |> list.filter((c) => c != 0) {
+    bytes.put_int(b, c, 1, U8)
+  }
+  bytes.freeze(b)
+}
+
+fn emptied(p: Pty) -> Pty = { ...p, queue: bytes.new(), base: head(p), whole: head(p), ends: [], erasing: false }
+
+// What was written to the slave is flushed only as far as the master has not received it.
+fn on_its_way_dropped(p: Pty) -> Pty = { ...p, shown: bytes.slice(p.shown, 0, at_master(p)) }
+
+fn signalled(n: Int, was: Pty, c: Int, sig: Int) -> Pty = {
+  tell(was.group, sig)
+  let p = resumed(n, if flag(was, LOCAL, NOFLSH) then was else marked(n, on_its_way_dropped(emptied(was)), FLUSHED_READ + FLUSHED_WRITE, 0))
+  if flag(p, LOCAL, ECHO) then echoed(p, one(c)) else p
+}
+
+// A character that means something, or may.
+fn typed(n: Int, was: Pty, given: Int) -> Pty = {
+  let cc = (k: Int) => given == character(was, k)
+  let more = flag(was, LOCAL, IEXTEN)
+  let echo = flag(was, LOCAL, ECHO)
+  let flows = flag(was, INPUT, IXON)
+  let signals = flag(was, LOCAL, ISIG)
+  if flows and cc(VSTART) then resumed(n, was)
+  else if flows and cc(VSTOP) then halted(n, was)
+  else if signals and cc(VINTR) then signalled(n, was, given, 2)
+  else if signals and cc(VQUIT) then signalled(n, was, given, 3)
+  else if signals and cc(VSUSP) then signalled(n, was, given, 20)
+  else {
+    let p = if flows and flag(was, INPUT, IXANY) then resumed(n, was) else was
+    let c = if given == 13 and flag(p, INPUT, ICRNL) then 10 else if given == 10 and flag(p, INPUT, INLCR) then 13 else given
+    let is = (k: Int) => c == character(p, k) and c != 0
+    if given == 13 and flag(p, INPUT, IGNCR) then p
+    else if not canonical(p) then kept(p, one(c))
+    else if is(VERASE) or is(VKILL) or (is(VWERASE) and more) then erase(p, c)
+    else if is(VLNEXT) and more then {
+      let q = { ...p, literal: true }
+      if echo and flag(q, LOCAL, ECHOCTL) then raw(erased(q), bytes.from_list([94, 8])) else if echo then erased(q) else q
+    }
+    else if is(VREPRINT) and echo and more then echoed(raw(echoed(erased(p), one(c)), one(10)), bytes.slice(p.queue, p.whole - p.base, bytes.len(p.queue)))
+    else if c == 10 then line_ended(if echo or flag(p, LOCAL, ECHONL) then raw(p, one(10)) else p, 10)
+    else if is(VEOF) then line_ended(p, 0)
+    else if is(VEOL) or (is(VEOL2) and more) then {
+      let from = if p.whole == head(p) then { ...p, origin: p.column } else p
+      line_ended(if echo then echoed(from, one(c)) else p, c)
+    }
+    else kept(p, one(c))
+  }
+}
+
+// Moves what was typed on into the queue, as far as there is room. A line may be
+// longer than that: until it ends, its last place is taken over and over.
+fn received(n: Int, was: Pty) -> Pty = {
+  let b = if flag(was, INPUT, ISTRIP) or (flag(was, INPUT, IUCLC) and flag(was, LOCAL, IEXTEN))
+    then bytes.from_list(bytes.to_list(was.waiting) |> list.map((c) => {
+      let low = if flag(was, INPUT, ISTRIP) then int.band(c, 127) else c
+      if flag(was, INPUT, IUCLC) and flag(was, LOCAL, IEXTEN) then lower(low) else low
+    }))
+    else was.waiting
+  let total = bytes.len(b)
+  let means = if total == 0 then bytes.new() else meaning(was)
+  // One that goes on with any character (IXANY) looks at each.
+  let each = flag(was, INPUT, IXON) and flag(was, INPUT, IXANY)
+  var p = was
+  var i = 0
+  var going = total > 0
+  while going and i < total {
+    let had = bytes.len(p.queue)
+    let left = ROOM - 1 - had
+    let whole_line = canonical(p) and p.whole == p.base
+    if left <= 0 and not whole_line then going = false
+    else {
+      let c = byte(b, i)
+      let at = if had >= ROOM then shortened(p, p.base + ROOM - 1) else p
+      if p.literal then {
+        p = kept({ ...at, literal: false }, one(c))
+        i = i + 1
+      }
+      else if each or byte(means, c) != 0 then {
+        p = typed(n, at, c)
+        i = i + 1
+      }
+      else {
+        let end = if left > 0 then int.min(total, i + left) else i + 1
+        var j = i + 1
+        while j < end and byte(means, byte(b, j)) == 0 {
+          j = j + 1
+        }
+        p = kept(at, bytes.slice(b, i, j))
+        i = j
+      }
+    }
+  }
+  if i == 0 then p else { ...p, waiting: bytes.slice(was.waiting, i, total) }
 }
 
 fn type_in(n: Int, b: Bytes) -> Int = {
-  var p = get(n)
-  for raw in bytes.to_list(b) {
-    let c = if raw == 13 and flag(p, 0, 256) then 10 else raw
-    let cc = (k: Int) => bytes.try_get_int(p.modes, 17 + k, U8) ?? 0
-    let sig = if not flag(p, 12, 1) then 0 else if c == cc(0) then 2 else if c == cc(1) then 3 else if c == cc(10) then 20 else 0
-    let echo = flag(p, 12, 8)
-    // The characters that stop the program's output and let it go on (IXON), or any that does (IXANY).
-    let flows = flag(p, 0, 1024)
-    if flows and c == cc(9) then p = { ...p, stopped: true }
-    else if flows and c == cc(8) then p = resumed(n, p)
-    else if sig != 0 then {
-      for q in state.all_procs() {
-        if state.proc(q).pgid == p.group then state.raise_at(q, sig, { code: 128, pid: 0, uid: 0, value: 0 })
-      }
-      p = { ...p, line: bytes.new(), shown: if echo then p.shown + bytes.from_list([94, c + 64]) else p.shown }
-    }
-    else if not flag(p, 12, 2) then p = { ...p, typed: p.typed + one(c), shown: if echo then p.shown + shown_as(p, one(c)) else p.shown }
-    else if c == cc(2) then {
-      let len = bytes.len(p.line)
-      if len > 0 then p = { ...p, line: bytes.slice(p.line, 0, len - 1), shown: if echo then p.shown + bytes.from_list([8, 32, 8]) else p.shown }
-    }
-    else if c == cc(3) then p = { ...p, line: bytes.new() }
-    else if c == cc(4) then p = { ...p, typed: p.typed + p.line, line: bytes.new(), seen: bytes.len(p.line) == 0 }
-    else {
-      let line = p.line + one(c)
-      p = { ...p, line: if c == 10 then bytes.new() else line, typed: if c == 10 then p.typed + line else p.typed, shown: if echo then p.shown + shown_as(p, one(c)) else p.shown }
-    }
+  let p = get(n)
+  let left = HELD - bytes.len(p.waiting)
+  if bytes.len(b) == 0 then 0
+  else if p.stuck or left <= 0 then -11
+  else {
+    let k = int.min(bytes.len(b), left)
+    let next = received(n, { ...p, waiting: p.waiting + bytes.slice(b, 0, k) })
+    PTYS[n] = next
+    state.came(slave(n))
+    state.came(master(n))
+    k
   }
-  PTYS[n] = p
-  state.came(slave(n))
-  state.came(master(n))
-  bytes.len(b)
 }
+
+// Whether the caller may act on its terminal. Who is not of the group in front is
+// stopped with the signal, and asks again when it goes on.
+fn behind(n: Int, sig: Int) -> Int = {
+  let p = get(n)
+  let q = state.us()
+  let action = map.get(q.handlers, sig) ?? { handler: 0, flags: 0, restorer: 0, mask: 0 }
+  if terminal_of(q.pid) != n or p.group == 0 or q.pgid == p.group then 0
+  else if action.handler == 1 or int.band(state.me().mask, state.sig_bit(sig)) != 0 then (if sig == SIGTTIN then -5 else 0)
+  else if orphaned(q.pgid, q.sid) then -5
+  else {
+    tell(q.pgid, sig)
+    state.blocked()
+  }
+}
+
+// A group nobody of its session looks after from another group.
+fn orphaned(group: Int, session: Int) -> Bool = not list.any(state.all_procs(), (k) => {
+  let q = state.proc(k)
+  let parent = state.proc(q.ppid)
+  q.pgid == group and q.state != state.zombie() and q.ppid > 1 and parent.pgid != group and parent.sid == session
+})
 
 fn print(n: Int, b: Bytes) -> Int = {
   let p = get(n)
+  let stops = if flag(p, LOCAL, TOSTOP) then behind(n, SIGTTOU) else 0
   if p.masters <= 0 then -5
-  else if p.stopped or bytes.len(p.shown) > 262144 then -11
+  else if stops != 0 then stops
+  else if bytes.len(b) == 0 then 0
+  else if p.stopped or left_to_show(p) < WIDEST then -11
   else {
-    PTYS[n] = { ...p, shown: p.shown + shown_as(p, b) }
+    let (q, k) = showing(p, b)
+    PTYS[n] = q
     state.came(master(n))
-    bytes.len(b)
+    k
   }
 }
+
+fn at_master(p: Pty) -> Int = int.min(bytes.len(p.shown), ROOM - 1)
 
 fn read_master(n: Int, mut m: Buf, at: Int, count: Int) -> Int = {
   let p = get(n)
-  if bytes.len(p.shown) == 0 then (if p.slaves <= 0 then -5 else -11)
+  let ahead = if p.packet then 1 else 0
+  if count == 0 then 0
+  else if p.packet and p.status != 0 then {
+    user.copy_in(m, at, one(p.status), 0, 1)
+    PTYS[n] = { ...p, status: 0 }
+    1
+  }
+  else if bytes.len(p.shown) == 0 then (if p.left then -5 else -11)
   else {
-    let k = int.min(count, bytes.len(p.shown))
-    user.copy_in(m, at, p.shown, 0, k)
+    let k = int.min(count - ahead, at_master(p))
+    if p.packet then user.copy_in(m, at, one(0), 0, 1)
+    user.copy_in(m, at + ahead, p.shown, 0, k)
     PTYS[n] = { ...p, shown: bytes.slice(p.shown, k, bytes.len(p.shown)) }
     state.went(slave(n))
-    k
+    k + ahead
   }
 }
 
-fn line_end(b: Bytes, at: Int) -> Int = if at >= bytes.len(b) then at else if bytes.try_get_int(b, at, U8) == some(10) then at + 1 else line_end(b, at + 1)
+fn taken(n: Int, p: Pty, k: Int, ends: List[Int]) -> Unit = {
+  let next = received(n, { ...p, queue: bytes.slice(p.queue, k, bytes.len(p.queue)), base: p.base + k, whole: int.max(p.whole, p.base + k), ends: ends })
+  PTYS[n] = next
+  state.went(master(n))
+}
 
-fn read_slave(n: Int, mut m: Buf, at: Int, count: Int) -> Int = {
+fn read_slave(n: Int, mut m: Buf, at: Int, count: Int, waits: Bool) -> Int = {
   let p = get(n)
-  if p.seen and bytes.len(p.typed) == 0 then {
-    PTYS[n] = { ...p, seen: false }
-    0
+  let stops = behind(n, SIGTTIN)
+  if p.masters <= 0 or count == 0 then 0
+  else if stops != 0 then stops
+  else if canonical(p) then {
+    if p.whole == p.base then -11
+    else {
+      // What is before the character that ends the line, and whether that is an end of file.
+      let before = (list.first(p.ends) ?? p.whole) - p.base
+      let of_file = byte(p.queue, before) == 0
+      let k = if count <= before then count else if of_file then before else before + 1
+      user.copy_in(m, at, p.queue, 0, k)
+      if count > before or (count == before and of_file) then taken(n, p, before + 1, list.drop(p.ends, 1)) else taken(n, p, k, p.ends)
+      k
+    }
   }
-  else if bytes.len(p.typed) == 0 then (if p.masters <= 0 then 0 else -11)
   else {
-    let most = if flag(p, 12, 2) then line_end(p.typed, 0) else bytes.len(p.typed)
-    let k = int.min(count, most)
-    user.copy_in(m, at, p.typed, 0, k)
-    PTYS[n] = { ...p, typed: bytes.slice(p.typed, k, bytes.len(p.typed)) }
-    k
+    let had = bytes.len(p.queue)
+    let least = character(p, VMIN)
+    if had == 0 then (if least == 0 and character(p, VTIME) == 0 then 0 else -11)
+    else if waits and had < int.min(least, count) then -11
+    else {
+      let k = int.min(count, had)
+      user.copy_in(m, at, p.queue, 0, k)
+      taken(n, p, k, [])
+      k
+    }
   }
+}
+
+// How long a read waits for more to be typed (VTIME, in tenths of a second), 0 for as long as it takes.
+fn patience(n: Int) -> Int = {
+  let p = get(n)
+  if canonical(p) or (character(p, VMIN) > 0 and bytes.len(p.queue) == 0) then 0 else character(p, VTIME) * 100000000
 }
 
 fn ready(n: Int, is_master: Bool) -> Int = {
   let p = get(n)
-  if is_master then int.bor(if bytes.len(p.shown) > 0 then 1 else 0, if p.slaves <= 0 and p.seen == false and bytes.len(p.shown) == 0 and p.group != 0 then 20 else 4)
-  else int.bor(if bytes.len(p.typed) > 0 or p.seen or p.masters <= 0 then 1 else 0, if p.masters <= 0 then 16 else 4)
+  if is_master then
+    (if p.packet and p.status != 0 then 67 else if bytes.len(p.shown) > 0 then 65 else 0)
+      + (if p.left then 16 else 0) + (if not p.stuck and bytes.len(p.waiting) < HELD then 260 else 0)
+  else if p.masters <= 0 then 349
+  else {
+    let least = if character(p, VTIME) == 0 then int.max(1, character(p, VMIN)) else 1
+    let some_in = if canonical(p) then p.whole != p.base else bytes.len(p.queue) >= least
+    (if some_in then 65 else 0) + (if not p.stopped and left_to_show(p) >= WIDEST then 260 else 0)
+  }
+}
+
+// How much a read would find, without the ends of file among it.
+fn found(p: Pty) -> Int =
+  if not canonical(p) then bytes.len(p.queue)
+  else p.whole - p.base - (p.ends |> list.filter((e) => byte(p.queue, e - p.base) == 0) |> list.len)
+
+fn opened(n: Int, is_master: Bool) -> Unit = {
+  let p = get(n)
+  PTYS[n] = if is_master then { ...p, masters: p.masters + 1 } else { ...p, slaves: p.slaves + 1, left: false }
+}
+
+// Why the slave may not be opened, or 0.
+fn shut(n: Int) -> Int = {
+  let p = get(n)
+  if p.masters <= 0 or p.locked then -5 else if p.sole and not state.able(state.us(), 21) then -16 else 0
+}
+
+fn nobodys(n: Int, session: Int) -> Unit =
+  if session != 0 then for k in state.all_procs() {
+    if state.proc(k).sid == session and terminal_of(k) == n then aside.put(aside.terminal(), k, [])
+  }
+
+// One end is closed by one who had it open; whether it was the last of the master's.
+fn closed(n: Int, is_master: Bool) -> Bool = {
+  let was = get(n)
+  let p = if is_master then { ...was, masters: was.masters - 1 } else { ...was, slaves: was.slaves - 1, left: was.slaves <= 1 }
+  PTYS[n] = p
+  if is_master and p.masters <= 0 then {
+    // The line is gone, and the one who leads the session is told.
+    if p.session != 0 and terminal_of(p.session) == n then {
+      state.raise_at(p.session, SIGHUP, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p.session, SIGCONT, { code: 128, pid: 0, uid: 0, value: 0 })
+    }
+  }
+  if (is_master and p.masters <= 0) or (not is_master and p.slaves <= 0) then nobodys(n, p.session)
+  if p.masters <= 0 and p.slaves <= 0 then PTYS = map.remove(PTYS, n)
+  state.came(if is_master then slave(n) else master(n))
+  is_master and p.masters <= 0
+}
+
+fn takes_as_own(n: Int) -> Unit = {
+  let q = state.us()
+  PTYS[n] = { ...get(n), group: q.pgid, session: q.sid }
+  aside.put(aside.terminal(), q.pid, [n + 1])
+}
+
+// Who leads a session without a terminal gets the one it opens.
+fn first_opened(n: Int) -> Unit = {
+  let q = state.us()
+  if q.sid == q.pid and terminal_of(q.pid) < 0 and get(n).session == 0 then takes_as_own(n)
+}
+
+fn claimed(n: Int, by_force: Bool, may_read: Bool) -> Int = {
+  let q = state.us()
+  let p = get(n)
+  let admin = state.able(q, 21)
+  if q.sid == q.pid and p.session == q.sid then 0
+  else if q.sid != q.pid or terminal_of(q.pid) >= 0 then -1
+  else if p.session != 0 and not (by_force and admin) then -1
+  else if not may_read and not admin then -1
+  else {
+    nobodys(n, p.session)
+    takes_as_own(n)
+    0
+  }
+}
+
+// A process is without its terminal from now on, and with one that leads its session
+// all of the session. The group in front is told.
+fn given_up(who: Int, ends: Bool) -> Unit = {
+  let n = terminal_of(who)
+  let leads = state.proc(who).sid == who
+  if n >= 0 and leads then {
+    let p = get(n)
+    tell(p.group, SIGHUP)
+    if not ends then tell(p.group, SIGCONT)
+    if map.contains(PTYS, n) then PTYS[n] = { ...p, group: 0, session: 0 }
+    nobodys(n, who)
+  }
+  else if leads and ends then for k in map.keys(PTYS) {
+    // It had lost the terminal before, when the other end was closed.
+    let p = get(k)
+    if p.session == who then {
+      tell(p.group, SIGHUP)
+      tell(p.group, SIGCONT)
+      PTYS[k] = { ...p, group: 0, session: 0 }
+    }
+  }
+  if n >= 0 then aside.put(aside.terminal(), who, [])
 }
 
 // struct termio of struct termios: the low halves of its four words of flags,
@@ -151,45 +687,96 @@ fn ready(n: Int, is_master: Bool) -> Int = {
 fn old_modes(modes: Bytes) -> Bytes =
   list.range(0, 4) |> list.fold(bytes.new(), (b, k) => b + bytes.slice(modes, k * 4, k * 4 + 2)) + bytes.slice(modes, 16, 25) + bytes.zeros(1)
 
-fn set_old_modes(m: Span, n: Int, at: Int) -> Int = match user.take(m, at, 18) {
-  none => -14,
-  some(b) => {
-    let p = get(n)
-    let flags = list.range(0, 4) |> list.fold(bytes.new(), (all, k) => all + bytes.slice(b, k * 2, k * 2 + 2) + bytes.slice(p.modes, k * 4 + 2, k * 4 + 4))
-    PTYS[n] = { ...p, modes: flags + bytes.slice(b, 8, 17) + bytes.slice(p.modes, 25, bytes.len(p.modes)) }
-    0
-  },
+let SPEEDS = [0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400]
+let FASTER = [0, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000]
+
+// The speed that bits of c_cflag name (CBAUD); BOTHER names the one that is given.
+fn speed(bits: Int, given: Int) -> Int = {
+  let k = int.band(bits, 4111)
+  if k == 4096 then given else if k > 4096 then list.get(FASTER, k - 4096) ?? given else list.get(SPEEDS, k) ?? given
+}
+
+fn plain_flow(p: Pty) -> Bool = flag(p, INPUT, IXON) and character(p, VSTOP) == 19 and character(p, VSTART) == 17
+
+fn change_modes(n: Int, given: Bytes, speeds: (Int, Int), flushes: Bool) -> Int = {
+  let was = if flushes then marked(n, received(n, emptied(get(n))), FLUSHED_READ, 0) else get(n)
+  let control = bytes.try_get_int(given, CONTROL, U32Le) ?? 0
+  var b = bytes.thaw(given)
+  // Characters have 8 bits and no parity here, whatever is asked for.
+  bytes.put_int(b, CONTROL, int.bor(int.band(control, int.bnot(304)), 176), U32Le)
+  let shows = speed(control, speeds.1)
+  let takes = if int.band(int.bshr(control, 16), 4111) == 0 then shows else speed(int.bshr(control, 16), speeds.0)
+  let p = { ...was, modes: bytes.freeze(b), speeds: (takes, shows) }
+  let whole = bytes.len(p.queue) > 0 and canonical(p)
+  let q = if canonical(was) == canonical(p) then p
+    // What was typed so far is one line, or no line at all.
+    else { ...p, ends: if whole then [head(p) - 1] else [], whole: if whole then head(p) else p.base, erasing: false, literal: false }
+  let r = if flag(was, INPUT, IXON) and not flag(q, INPUT, IXON) then resumed(n, q) else q
+  let next = received(n, if plain_flow(was) == plain_flow(r) then r else marked(n, r, if plain_flow(r) then DO_STOP else NO_STOP, DO_STOP + NO_STOP))
+  PTYS[n] = next
+  state.came(slave(n))
+  state.went(master(n))
+  0
+}
+
+// TCSETS and its kin: 36 bytes, 44 with the speeds, or the 18 of the older struct.
+fn set_modes(m: Span, n: Int, at: Int, size: Int, flushes: Bool) -> Int = {
+  let p = get(n)
+  let stops = behind(n, SIGTTOU)
+  if stops != 0 then stops
+  else match user.take(m, at, size) {
+    none => -14,
+    some(b) => {
+      let all = if size > 18 then bytes.slice(b, 0, 36)
+        else (list.range(0, 4) |> list.fold(bytes.new(), (all, k) => all + bytes.slice(b, k * 2, k * 2 + 2) + bytes.slice(p.modes, k * 4 + 2, k * 4 + 4))) + bytes.slice(b, 8, 17) + bytes.slice(p.modes, 25, bytes.len(p.modes))
+      change_modes(n, all, if size == 44 then (bytes.try_get_int(b, 36, U32Le) ?? 0, bytes.try_get_int(b, 40, U32Le) ?? 0) else p.speeds, flushes)
+    },
+  }
 }
 
 // What waits to be read at one end, forgotten: at that end what it receives (0),
 // at the other what it sent (1), or both (2).
-fn flush(n: Int, is_master: Bool, which: Int) -> Int =
-  if which < 0 or which > 2 then -22
+fn flush(n: Int, is_master: Bool, which: Int) -> Int = {
+  let stops = if is_master then 0 else behind(n, SIGTTOU)
+  if stops != 0 then stops
+  else if which < 0 or which > 2 then -22
   else {
     let p = get(n)
-    let to_slave = which == 2 or (which == 1) == is_master
-    let to_master = which == 2 or (which == 0) == is_master
-    PTYS[n] = {
-      ...p,
-      typed: if to_slave then bytes.new() else p.typed,
-      line: if to_slave then bytes.new() else p.line,
-      shown: if to_master then bytes.new() else p.shown,
+    let input = which != 1
+    let output = which != 0
+    if is_master then {
+      let shown = if input then { ...p, shown: bytes.slice(p.shown, at_master(p), bytes.len(p.shown)) } else p
+      PTYS[n] = if output then { ...shown, waiting: bytes.new() } else shown
+      if input then state.went(slave(n))
+      if output then state.went(master(n))
     }
-    if to_master then state.went(slave(n))
+    else {
+      let q = if input then received(n, emptied(p)) else p
+      PTYS[n] = marked(n, if output then on_its_way_dropped(q) else q, (if input then FLUSHED_READ else 0) + (if output then FLUSHED_WRITE else 0), 0)
+      if input then state.went(master(n))
+      if output then state.went(slave(n))
+    }
     0
   }
+}
 
-// Stops what the program shows (0) and lets it go on (1), or sends the other end
-// the character that asks it to (2 and 3).
+// Stops what an end sends (0) and lets it go on (1), or sends the other end the
+// character that asks it to (2 and 3).
 fn flow(n: Int, is_master: Bool, which: Int) -> Int = {
   let p = get(n)
-  if which < 0 or which > 3 then -22
+  let stops = if is_master then 0 else behind(n, SIGTTOU)
+  if stops != 0 then stops
+  else if which < 0 or which > 3 then -22
   else if which < 2 then {
-    if not is_master then PTYS[n] = if which == 0 then { ...p, stopped: true } else resumed(n, p)
+    if is_master then {
+      PTYS[n] = { ...p, stuck: which == 0 }
+      if which == 1 then state.went(master(n))
+    }
+    else PTYS[n] = if which == 0 then halted(n, p) else resumed(n, p)
     0
   }
   else {
-    let c = one(bytes.try_get_int(p.modes, 17 + (if which == 2 then 9 else 8), U8) ?? 0)
+    let c = one(character(p, if which == 2 then VSTOP else VSTART))
     if is_master then {
       let _ = type_in(n, c)
     } else {
@@ -200,53 +787,134 @@ fn flow(n: Int, is_master: Bool, which: Int) -> Int = {
   }
 }
 
-fn control(mut m: Buf, n: Int, is_master: Bool, request: Int, at: Int) -> Int = {
+fn set_group(m: Span, n: Int, at: Int) -> Int = {
+  let q = state.us()
+  let stops = behind(n, SIGTTOU)
+  let group = user.int32(m, at)
+  if stops != 0 then (if stops == -5 then -25 else stops)
+  else if not user.fits(m, at, 4) then -14
+  else if group < 0 then -22
+  else if terminal_of(q.pid) != n or get(n).session != q.sid then -25
+  else match state.all_procs() |> list.find((k) => state.proc(k).pgid == group) {
+    none => -3,
+    some(k) if state.proc(k).sid != q.sid => -1,
+    some(_) => {
+      PTYS[n] = { ...get(n), group: group }
+      0
+    },
+  }
+}
+
+fn given(mut m: Buf, at: Int, v: Int) -> Int = if user.give_word(m, at, v) then 0 else -14
+
+fn control(mut m: Buf, n: Int, is_master: Bool, may_read: Bool, request: Int, at: Int) -> Int = {
   let p = get(n)
-  match request {
+  let own = is_master or terminal_of(state.pid()) == n
+  if not is_master and p.masters <= 0 then (if request == 21520 then -25 else -5)
+  else match request {
+    // TCGETS, TCSETS, TCSETSW and TCSETSF; the same with the speeds; and the older ones.
     21505 => if user.give(m, at, p.modes) then 0 else -14,
-    21506 => set_modes(m, n, at),
-    21507 => set_modes(m, n, at),
-    // TCGETA and TCSETA with its two others: the same in the older struct termio.
+    21506 => set_modes(m, n, at, 36, false),
+    21507 => set_modes(m, n, at, 36, false),
+    21508 => set_modes(m, n, at, 36, true),
+    2150388778 => if user.give(m, at, p.modes + user.words([p.speeds.0, p.speeds.1])) then 0 else -14,
+    1076646955 => set_modes(m, n, at, 44, false),
+    1076646956 => set_modes(m, n, at, 44, false),
+    1076646957 => set_modes(m, n, at, 44, true),
     21509 => if user.give(m, at, old_modes(p.modes)) then 0 else -14,
-    21510 => set_old_modes(m, n, at),
-    21511 => set_old_modes(m, n, at),
-    21512 => set_old_modes(m, n, at),
-    21508 => set_modes(m, n, at),
+    21510 => set_modes(m, n, at, 18, false),
+    21511 => set_modes(m, n, at, 18, false),
+    21512 => set_modes(m, n, at, 18, true),
+    // The window's size.
     21523 => if user.give(m, at, p.size) then 0 else -14,
     21524 => match user.take(m, at, 8) {
       some(b) => {
-        PTYS[n] = { ...p, size: b }
-        for q in state.all_procs() {
-          if p.group != 0 and state.proc(q).pgid == p.group then state.raise_at(q, 28, { code: 128, pid: 0, uid: 0, value: 0 })
+        if b != p.size then {
+          PTYS[n] = { ...p, size: b }
+          tell(p.group, SIGWINCH)
         }
         0
       },
       none => -14,
     },
-    21518 => {
-      PTYS[n] = { ...p, group: state.us().pgid }
+    // TIOCSCTTY and TIOCNOTTY, and who is in front.
+    21518 => claimed(n, at == 1, may_read),
+    21538 => if is_master or not own then -25 else {
+      given_up(state.pid(), false)
       0
     },
-    21519 => if user.give_word(m, at, if p.group == 0 then state.us().pgid else p.group) then 0 else -14,
-    21520 => {
-      PTYS[n] = { ...p, group: user.int32(m, at) }
-      0
-    },
-    21513 => 0,
-    21541 => 0,
+    21519 => if not own then -25 else given(m, at, p.group),
+    21520 => set_group(m, n, at),
+    21545 => if not own or p.session == 0 then -25 else given(m, at, p.session),
+    // Breaks, of which there are none to send, and waiting until all is sent.
+    21513 => if is_master then 0 else behind(n, SIGTTOU),
+    21541 => if is_master then 0 else behind(n, SIGTTOU),
+    21543 => 0,
+    21544 => 0,
     21514 => flow(n, is_master, user.signed(at)),
     21515 => flush(n, is_master, user.signed(at)),
-    21531 => if user.give_word(m, at, bytes.len(p.typed)) then 0 else -14,
-    2147767344 => if user.give_word(m, at, n) then 0 else -14,
-    1074025521 => 0,
+    21521 => given(m, at, 0),
+    21531 => given(m, at, if is_master then at_master(p) else found(p)),
+    // TIOCEXCL, TIOCNXCL and TIOCGEXCL.
+    21516 => {
+      PTYS[n] = { ...p, sole: true }
+      0
+    },
+    21517 => {
+      PTYS[n] = { ...p, sole: false }
+      0
+    },
+    2147767360 => given(m, at, if p.sole then 1 else 0),
+    // The line's discipline: there is one.
+    21540 => given(m, at, 0),
+    21539 => if not user.fits(m, at, 4) then -14 else if user.word(m, at) == 0 then 0 else -22,
+    // Only of a master: TIOCGPTN, TIOCSPTLCK, TIOCGPTLCK, TIOCPKT, TIOCGPKT and TIOCSIG.
+    2147767344 if is_master => given(m, at, n),
+    1074025521 if is_master => if not user.fits(m, at, 4) then -14 else {
+      PTYS[n] = { ...p, locked: user.word(m, at) != 0 }
+      0
+    },
+    2147767353 if is_master => given(m, at, if p.locked then 1 else 0),
+    21536 if is_master => if not user.fits(m, at, 4) then -14 else {
+      let on = user.word(m, at) != 0
+      PTYS[n] = { ...p, packet: on, status: if on and not p.packet then 0 else p.status }
+      0
+    },
+    2147767352 if is_master => given(m, at, if p.packet then 1 else 0),
+    1074025526 if is_master => if not list.contains([2, 3, 20], at) then -22 else {
+      tell(p.group, at)
+      0
+    },
     _ => -25,
   }
 }
 
-fn set_modes(m: Span, n: Int, at: Int) -> Int = match user.take(m, at, 36) {
-  some(b) => {
-    PTYS[n] = { ...get(n), modes: b }
-    0
-  },
-  none => -14,
+test "a line is edited, echoed and read whole" {
+  start()
+  state.start()
+  aside.start()
+  let n = made()
+  opened(n, true)
+  opened(n, false)
+  assert_eq(type_in(n, bytes.from_string("one twx")), 7)
+  assert_eq(found(get(n)), 0)
+  assert_eq(type_in(n, bytes.from_list([127, 111, 23, 97, 10, 4])), 6)
+  assert_eq(get(n).queue, bytes.from_string("one a\n") + one(0))
+  assert_eq(found(get(n)), 6)
+  assert_eq(get(n).shown, bytes.from_string("one twx") + bytes.from_list([8, 32, 8, 111, 8, 32, 8, 8, 32, 8, 8, 32, 8, 97, 13, 10]))
+}
+
+test "a line too long keeps its first 4095 characters and its end, and the next one waits" {
+  start()
+  state.start()
+  aside.start()
+  let n = made()
+  opened(n, true)
+  opened(n, false)
+  let long = bytes.from_list(list.repeat(77, 4100)) + one(10)
+  assert_eq(type_in(n, long), 4101)
+  assert_eq(type_in(n, long), 4101)
+  assert_eq(found(get(n)), 4096)
+  assert_eq(byte(get(n).queue, 4095), 10)
+  assert_eq(bytes.len(get(n).waiting), 4101)
 }
