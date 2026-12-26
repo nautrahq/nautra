@@ -137,16 +137,18 @@ const LOOP = new Uint8Array([
 
 // shelf: a directory of the guest's that outlives the run (see shelf.mjs). output: what the
 // guest writes, as it is, with the number it was written to; without it, write gets a terminal's text.
-export async function createLinux({ write = () => {}, output, shelf, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls }) {
+export async function createLinux({ write = () => {}, output, shelf, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls, publish = [], workdir, user, translated = () => {} }) {
   const module = await WebAssembly.compileStreaming(fetch(kernel));
   const files = new Map([...layers, ...placed].map((l) => [l.name, l.data]));
   const kept = shelf ? createShelf({ ...shelf, memory: () => memory }) : null;
-  const argv = ["nautra_kernel", ...(kept ? ["--mount", `${kept.root}:${shelf.guest}`] : []), ...layers.flatMap((l) => ["--layer", `/layers/${l.name}`]), "--memory", String(memoryMiB), ...names.flatMap((n) => ["--name", n]), ...placed.flatMap((f) => ["--file", `${f.path}=/layers/${f.name}`]), ...given.flatMap((e) => ["--env", e]), "--", ...args];
+  const argv = ["nautra_kernel", ...(kept ? ["--mount", `${kept.root}:${shelf.guest}`] : []), ...layers.flatMap((l) => ["--layer", `/layers/${l.name}`]), "--memory", String(memoryMiB), ...(user ? ["--user", user] : []), ...(workdir ? ["--workdir", workdir] : []), ...names.flatMap((n) => ["--name", n]), ...placed.flatMap((f) => ["--file", `${f.path}=/layers/${f.name}`]), ...given.flatMap((e) => ["--env", e]), "--", ...args];
   const open = new Map();
   let nextFd = PAST; // below it are the preopened directories and the shelf's
   const stdin = pipe();
   const conns = new Map();
   let nextConn = 1;
+  // The guest's ports that open() reaches: a door opens when the guest listens there.
+  const doors = publish.map((port) => ({ port, id: 0, queue: [], bell: pipe() }));
   let memory = null;
   let framesAt = 0;
   const u8 = () => new Uint8Array(memory.buffer);
@@ -332,6 +334,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
           jit.entries.set(`${space}:${pairs[p]}`, slot);
           jit.heads.get(slot).push(`${space}:${pairs[p]}`);
         }
+        translated(count, wasm.length);
         return BigInt(first);
       } catch (e) {
         translating = false;
@@ -419,10 +422,28 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       refused({ kind: ["", "name", "connection", "datagram"][Number(what)] ?? "", text: text(base, len), port: Number(port) });
       return 0n;
     },
-    net_listen: () => 0n,
-    net_accept: () => -11n,
-    net_peer: () => 0n,
-    net_shut: () => 0n,
+    net_listen: (port) => {
+      const door = doors.find((d) => d.port === Number(port) && !d.id);
+      if (!door) return 0n;
+      door.id = nextConn++;
+      return BigInt(door.id);
+    },
+    net_accept: (id) => {
+      const door = doors.find((d) => d.id && d.id === Number(id));
+      const conn = door?.queue.shift();
+      if (!conn) return -11n;
+      door.bell.take(1);
+      const at = nextConn++;
+      conns.set(at, conn);
+      return BigInt(at);
+    },
+    net_peer: (id) => (0x0a000001n << 16n) | (32768n + (BigInt(id) % 28000n)),
+    net_shut: (id) => {
+      const c = conns.get(Number(id));
+      if (!c) return -9n;
+      c.fromGuest.end();
+      return 0n;
+    },
     net_open: (namePtr, port) => {
       const { base, len } = block(namePtr);
       const name = text(base, len);
@@ -458,7 +479,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       return BigInt((c.toGuest.waiting || c.toGuest.ended ? 1 : 0) | 4 | (c.toGuest.ended ? 16 : 0));
     },
     net_wait_us: suspending(async (us) => {
-      const pipes = [stdin, ...[...conns.values()].map((c) => c.toGuest)];
+      const pipes = [stdin, ...doors.map((d) => d.bell), ...[...conns.values()].map((c) => c.toGuest)];
       const news = () => pipes.map((p) => p.news()).includes(true);
       // What came after the kernel last looked, while it was suspended in another call, would wake nobody.
       if (news()) return 1n;
@@ -496,6 +517,12 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       return BigInt(n);
     }),
     net_close: (id) => {
+      // A program may listen there again (one that restarts itself does): what waits is kept for it.
+      const door = doors.find((d) => d.id && d.id === Number(id));
+      if (door) {
+        door.id = 0;
+        return 1n;
+      }
       const c = conns.get(Number(id));
       if (c) c.fromGuest.end();
       conns.delete(Number(id));
@@ -516,6 +543,15 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
     });
   return {
     done,
+    // One connection to a published port: what is written before the guest listens waits for it.
+    open(port) {
+      const door = doors.find((d) => d.port === port);
+      if (!door) throw new Error(`port ${port} is not published`);
+      const conn = { fromGuest: pipe(), toGuest: pipe() };
+      door.queue.push(conn);
+      door.bell.push(new Uint8Array(1));
+      return { read: () => conn.fromGuest.read(), write: (bytes) => conn.toGuest.push(bytes), end: () => conn.toGuest.end() };
+    },
     write(data) {
       if (ended) return;
       for (const ch of data) {

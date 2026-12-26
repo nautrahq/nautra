@@ -12,6 +12,7 @@ on:
       - docs/**
       - site/**
       - playground/**
+      - native/engine/web/**
       - src/playground.almd
       - src/exit.almd
       - src/grants.almd
@@ -25,6 +26,7 @@ on:
       - docs/**
       - site/**
       - playground/**
+      - native/engine/web/**
       - src/playground.almd
       - src/exit.almd
       - src/grants.almd

@@ -11,6 +11,7 @@ address of a scratch OCI registry on this machine (for example
 also check push and pull.
 """
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -2967,6 +2968,53 @@ def binary_push_pull_checks(n, registry, work, received=None):
         check(f"the pulled {label} image runs", n("run", name, "bytes", home=elsewhere), 0, out="hello, bytes")
 
 
+def web_checks(n, registry, work):
+    """`nautra web`: what is in the site, and what is refused."""
+    def put(kind, repo, name, data, media_type="application/octet-stream"):
+        path = f"/v2/{repo}/blobs/uploads/1?digest={name}" if kind == "blob" else f"/v2/{repo}/manifests/{name}"
+        urllib.request.urlopen(urllib.request.Request(f"http://{registry}{path}", data=data, method="PUT", headers={"Content-Type": media_type})).read()
+
+    def publish(repo, layers, ports, architecture="arm64"):
+        digest = lambda data: "sha256:" + hashlib.sha256(data).hexdigest()
+        config = json.dumps({"architecture": architecture, "os": "linux", "config": {"Entrypoint": ["/entry"], "Cmd": ["serve"], "Env": ["A=1", "B=2"], "User": "app", "WorkingDir": "/srv", "ExposedPorts": {port: {} for port in ports}}}).encode()
+        for data in [config, *layers]:
+            put("blob", repo, digest(data), data)
+        kind = "application/vnd.oci.image."
+        manifest = {"schemaVersion": 2, "mediaType": kind + "manifest.v1+json", "config": {"mediaType": kind + "config.v1+json", "digest": digest(config), "size": len(config)}, "layers": [{"mediaType": kind + "layer.v1.tar+gzip", "digest": digest(data), "size": len(data)} for data in layers]}
+        put("manifest", repo, "v1", json.dumps(manifest).encode(), kind + "manifest.v1+json")
+        return f"{registry}/{repo}:v1"
+
+    piece = 20 << 20
+    large = gzip.compress(os.urandom(piece + 1000), 1)
+    plain = b"\0" * 10240
+    one = publish("nautra-test/web", [large, plain], ["3000/tcp", "53/udp"])
+    two = publish("nautra-test/web-two", [plain], ["80/tcp", "443/tcp"])
+    other = publish("nautra-test/web-amd64", [plain], ["80/tcp"], "amd64")
+    site = work / "site"
+    said = n("web", "-o", site, "-m", "512m", "-e", "B=x=y", "-e", "C=3", one)
+    check("a Linux image is written as a site", said, 0, out=str(site))
+    own = site / "__nautra"
+    told = json.loads((own / "site.json").read_text())
+    layers = told.pop("layers")
+    expect("the site starts the image as it says itself, and with the line's variables", told == {"name": one, "args": ["/entry", "serve"], "env": ["A=1", "B=x=y", "C=3"], "user": "app", "workdir": "/srv", "port": 3000, "memoryMiB": 512}, told)
+    back = [b"".join((own / name).read_bytes() for name in layer["files"]) for layer in layers]
+    expect("its layers are the ones that were published, byte for byte", back == [large, plain] and [layer["gzip"] for layer in layers] == [True, False] and [layer["size"] for layer in layers] == [len(large), len(plain)] and [layer["digest"] for layer in layers] == ["sha256-" + hashlib.sha256(data).hexdigest() for data in (large, plain)])
+    expect("no file is larger than hosts of static files take", max(path.stat().st_size for path in site.rglob("*") if path.is_file()) <= piece)
+    named = re.findall(r"""(?:from |src="|href="|URL\(|fetchOk\(|register\()['"]?/?(?:__nautra/|\./)?([\w-]+\.(?:mjs|json|js|css|svg|wasm))\b""", "".join(path.read_text() for path in [site / "index.html", *own.glob("*.mjs")]))
+    expect("every file the page asks for is in the site", {"main.mjs", "worker.mjs", "kernel.wasm", "nautra-sw.js"} <= set(named) and all((own / name).is_file() or (site / name).is_file() for name in named), named)
+    check("a site made before is replaced", n("web", "-q", "-o", site, "--port", "80", two), 0, out=f"{site}\n")
+    expect("and nothing of it is left", json.loads((own / "site.json").read_text())["port"] == 80 and len(list(own.glob("layer*.bin"))) == 1)
+    full = work / "full"; full.mkdir(); (full / "mine").write_text("kept")
+    check("a directory that holds something else is left alone", n("web", "-o", full, one), 125, err="not a site of nautra's")
+    expect("with nothing written to it", [path.name for path in full.iterdir()] == ["mine"])
+    check("an image with two ports asks which", n("web", "-o", work / "none", two), 125, err="ports 80, 443")
+    check("a variable named without its value is refused", n("web", "-o", work / "none", "-e", "HOME", one), 125, err="anyone can read it")
+    check("an image for another processor is refused", n("web", "-o", work / "none", other), 125, err="amd64")
+    check("more memory than a tab's kernel holds is refused", n("web", "-o", work / "none", "-m", "3g", one), 125, err="16m to 2g")
+    check("web wants a directory", n("web", one), 125, err="-o DIR")
+    expect("nothing was written for a line that was refused", not (work / "none").exists())
+
+
 def registry_checks(n, registry, work):
     name = f"{registry}/nautra-test/hello:v1"
     check("build for a registry", n("build", "-t", name, WASM / "hello.wasm"), 0, out=name)
@@ -3149,6 +3197,7 @@ def main():
         run_checks(n, work)
         registry, received = scratch_registry()
         binary_push_pull_checks(n, registry, work, received)
+        web_checks(n, registry, work)
         registry = os.environ.get("NAUTRA_TEST_REGISTRY")
         if registry:
             registry_checks(n, registry, work)

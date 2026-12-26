@@ -132,6 +132,17 @@ local effect fn plain_of(store_dir: String, dir: String, digest: String) -> Stri
   }
 }
 
+// A layer as a browser can unpack it, and whether it is compressed: gzip as it
+// was published, and anything else as the plain tar it is.
+effect fn for_browser(store_dir: String, digest: String) -> (Bytes, Bool) = {
+  let data = store.read_blob(store_dir, digest)!
+  if string.starts_with(hex.encode(bytes.slice(data, 0, int.min(2, bytes.len(data)))), "1f8b") then (data, true) else {
+    let dir = path.join(disks()!, "plain")
+    fs.mkdir_p(dir)!
+    (fs.read_bytes(path.join(dir, plain_of(store_dir, dir, digest)!))!, false)
+  }
+}
+
 // A run of an image on nautra's own kernel (ADR-0013): the kernel, a Wasm
 // module, reads the image's layers unpacked once and kept by their digests.
 effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pairs: List[(String, String)], g: grants.Grants, secrets: List[engine.BoundSecret], auths: List[authenticator.Resolved], quiet: Bool, shown: String, until_idle: Bool) -> Value = {
