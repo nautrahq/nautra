@@ -29,6 +29,7 @@ import self.registry
 import self.runs
 import self.staged
 import self.store
+import self.web
 
 // A workload ready to run: the binary on disk, the name it sees itself run
 // as, and what its image says about running it.
@@ -299,11 +300,12 @@ fn published(g: grants.Grants, service: Bool) -> grants.Grants! = {
 local effect fn with_counter(request: Value) -> Value =
   value.merge(request, value.object([("counter", value.string(hex.encode(random.bytes(16))))]))
 
-local effect fn linux_image(line: grants.RunLine) -> (String, String, oci.Manifest, linux.Launch, String) = {
-  let text = line.image
+// A stored Linux image by its name or id, fetched first when it names a
+// registry and is not stored yet, or when `pull` says to.
+local effect fn linux_stored(text: String, pull: String, fetch: (String, reference.Reference) -> Result[oci.Descriptor, String]) -> (String, oci.Descriptor, String) = {
   let r = reference.parse(text) |> result.map_err((e) => "no file named '${text}', and ${e}")!
   let store_dir = store.open()!
-  let found = if line.pull == "always" and r.registry != "" then none else stored_image(store_dir, text)! |> option.map(((_, d)) => d)
+  let found = if pull == "always" and r.registry != "" then none else stored_image(store_dir, text)! |> option.map(((_, d)) => d)
   let kept = match found {
     some(d) => if oci.is_linux(store.read_manifest(store_dir, d.digest)!) then some(d) else none,
     none => none,
@@ -312,13 +314,18 @@ local effect fn linux_image(line: grants.RunLine) -> (String, String, oci.Manife
     some(d) => d,
     none => {
       guard r.registry != "" else err("no Linux image named ${reference.key(r)}: name a registry to pull from, for example docker.io/${reference.key(r)}")!
-      guard line.pull != "never" else err("no Linux image named ${reference.key(r)} is stored, and --pull never says not to fetch it")!
-      pull_into(store_dir, r, linux.ARCHITECTURE, line.quiet)!
+      guard pull != "never" else err("no Linux image named ${reference.key(r)} is stored, and --pull never says not to fetch it")!
+      fetch(store_dir, r)!
     },
   }
+  (store_dir, stored, reference.key(r))
+}
+
+local effect fn linux_image(line: grants.RunLine) -> (String, String, oci.Manifest, linux.Launch, String) = {
+  let (store_dir, stored, key) = linux_stored(line.image, line.pull, (dir, r) => pull_into(dir, r, linux.ARCHITECTURE, line.quiet))!
   let manifest = store.read_manifest(store_dir, stored.digest)!
-  let launch = linux.launch(config_doc(store_dir, manifest)!, line.args) |> result.map_err((e) => "${reference.key(r)}: ${e}")!
-  (store_dir, stored.digest, manifest, launch, reference.key(r))
+  let launch = linux.launch(config_doc(store_dir, manifest)!, line.args) |> result.map_err((e) => "${key}: ${e}")!
+  (store_dir, stored.digest, manifest, launch, key)
 }
 
 // A run of a Linux image (ADR-0010). Its secrets and credentials are bound
@@ -1864,6 +1871,39 @@ local effect fn cmd_pull(args: List[String]) -> Int = {
   0
 }
 
+// Writes a Linux image as a site that runs it in the browser. Nothing of it is
+// run here, so nothing is translated ahead for this machine.
+local effect fn cmd_web(args: List[String]) -> Int = {
+  let w = words(args, ["-q", "--quiet"], ["-o", "--output", "--port", "-m", "--memory", "-e", "--env", "--pull"], "web")!
+  let name = match w.names {
+    [one] => one,
+    _ => err("web takes one image: nautra web -o DIR IMAGE")!,
+  }
+  let out = valued(w, ["-o", "--output"]) |> option.to_result("web needs a directory to write the site to: -o DIR")!
+  let quiet = has(w, ["-q", "--quiet"])
+  let pull = valued(w, ["--pull"]) ?? "missing"
+  guard list.contains(["always", "missing", "never"], pull) else err("--pull takes always, missing or never, not '${pull}'")!
+  let memory = match valued(w, ["-m", "--memory"]) {
+    some(text) => grants.parse_size(text)!,
+    none => web.MEMORY,
+  }
+  guard memory >= 16777216 and memory <= web.MOST_MEMORY else err("-m takes from 16m to 2g here: the image and its memory share one tab")!
+  let said = each(w, ["-e", "--env"]) |> list.map((text) => web.variable(text)!)!
+  let fetch = (dir: String, r: reference.Reference) => {
+    if not quiet then eprintln("pulling ${reference.key(r)}")
+    registry.pull(dir, r, linux.ARCHITECTURE)
+  }
+  let (store_dir, stored, key) = linux_stored(name, pull, fetch)!
+  let manifest = store.read_manifest(store_dir, stored.digest)!
+  let doc = config_doc(store_dir, manifest)!
+  let launch = linux.launch(doc, []) |> result.map_err((e) => "${key}: ${e}")!
+  let port = web.port(doc, valued(w, ["--port"])) |> result.map_err((e) => "${key}: ${e}")!
+  let size = web.write(store_dir, manifest, { ...launch, env: web.together(launch.env, said) }, name, port, memory, out)!
+  if not quiet then eprintln("nautra: ${human_size(size)} of image, port ${port}. Serve ${out} at the root of a site; everything in the image can be read there")
+  println(out)
+  0
+}
+
 // Publishes an image and says what Docker says. With -q, its name alone.
 local effect fn cmd_push(args: List[String]) -> Int = {
   let w = words(args, ["-q", "--quiet"], [], "push")!
@@ -2003,6 +2043,7 @@ local effect fn dispatch(args: List[String]) -> Int = {
     "rm" => cmd_rm(said)!,
     "pull" => cmd_pull(said)!,
     "push" => cmd_push(said)!,
+    "web" => cmd_web(said)!,
     "login" => cmd_login(said)!,
     "logout" => cmd_logout(said)!,
     // Not a command for a person: nautra starts itself with this to run one

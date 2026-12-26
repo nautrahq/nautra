@@ -117,6 +117,15 @@ jobs:
         run: python3 scripts/integration.py target/nautra
         env:
           NAUTRA_TEST_REGISTRY: localhost:5057
+      # A site that `nautra web` writes, started as its worker does in a
+      # browser: Node has the same WebAssembly as Chrome.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: A Linux image as a site starts and answers
+        run: |
+          target/nautra web -o target/site mirror.gcr.io/library/nginx:alpine
+          node scripts/web_starts.mjs target/site / 'Welcome to nginx'
       # What a host checks before it lets nautra execute code for it, run as
       # a user that is not root, with no KVM and no daemon
       # (scripts/host-check.py). Each architecture's outcome is kept, and the

@@ -48,6 +48,7 @@ const vm = await createLinux({
   chain,
   args: ["/bin/sh", "-i"],
   names: ["api.test"],
+  publish: [8000],
   env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=dumb", "LANG=C.UTF-8", `PS1=${prompt}`],
   files: [],
   connect: answer,
@@ -90,5 +91,21 @@ if (!failed) {
   }
   await check("a granted name is reached", "wget -qO- http://api.test/hello", "\nGET /hello HTTP/1.1 at api.test:80\n");
   await check("another name is not found", "wget -qO- http://other.test/ || echo refused", "\nrefused\n");
+}
+if (!ruby && !failed) {
+  // What a page asks of a port the guest listens on, and again once the guest has closed the port:
+  // that connection waits until somebody listens there.
+  const hear = async () => {
+    const connection = vm.open(8000);
+    let text = "";
+    for (let got; (got = await connection.read()); ) text += new TextDecoder().decode(got);
+    return text;
+  };
+  const heard = hear().then(async (first) => `${first} ${await hear()}`);
+  const serve = ["import socket, time", 'for turn in b"first", b"second":', ' s = socket.create_server(("", 8000)); c, _ = s.accept(); s.close(); c.sendall(turn); c.close(); time.sleep(0.2)'];
+  await check("the guest listens, closes the port and listens again", `printf '%s\\n' ${serve.map((line) => `'${line}'`).join(" ")} | python3 - ; echo done`, "\ndone\n");
+  const said = await heard;
+  console.log(said === "first second" ? "ok   and the page is answered both times" : `FAIL the page heard ${JSON.stringify(said)}`);
+  if (said !== "first second") failed++;
 }
 process.exit(failed ? 1 : 0);
