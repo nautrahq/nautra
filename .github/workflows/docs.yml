@@ -76,6 +76,7 @@ jobs:
         run: |
           node scripts/playground_starts.mjs site/dist/playground
           node scripts/playground_starts.mjs site/dist/playground unchained
+          node scripts/playground_starts.mjs site/dist/playground small
           node scripts/playground_starts.mjs site/dist/playground ruby
           node scripts/playground_starts.mjs site/dist/playground unchained ruby
       - name: A directory outlives the run, bytes pass as they are, and layers are read in part

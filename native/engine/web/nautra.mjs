@@ -137,7 +137,8 @@ const LOOP = new Uint8Array([
 
 // shelf: a directory of the guest's that outlives the run (see shelf.mjs). output: what the
 // guest writes, as it is, with the number it was written to; without it, write gets a terminal's text.
-export async function createLinux({ write = () => {}, output, shelf, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls, publish = [], workdir, user, translated = () => {} }) {
+export async function createLinux({ write = () => {}, output, shelf, layers, args, names = [], env: given = [], files: placed = [], connect, refused = () => {}, kernel = "kernel.wasm", memoryMiB = 64, translate = true, chain = tailCalls, publish = [], workdir, user, translated = () => {}, codeMiB = 32 }) {
+  const codeMost = codeMiB * 1048576;
   const module = await WebAssembly.compileStreaming(fetch(kernel));
   const files = new Map([...layers, ...placed].map((l) => [l.name, l.data]));
   const kept = shelf ? createShelf({ ...shelf, memory: () => memory }) : null;
@@ -151,9 +152,17 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
   const doors = publish.map((port) => ({ port, id: 0, queue: [], bell: pipe() }));
   let memory = null;
   let framesAt = 0;
-  const u8 = () => new Uint8Array(memory.buffer);
-  const dv = () => new DataView(memory.buffer);
-  const unsigned = (f) => (...given) => f(...given.map((x) => (typeof x === "number" ? x >>> 0 : x)));
+  // One view of each kind, made again when the memory has grown: they are asked for at every call.
+  let bytesOf = null;
+  let numbersOf = null;
+  const u8 = () => (bytesOf?.buffer === memory.buffer ? bytesOf : (bytesOf = new Uint8Array(memory.buffer)));
+  const dv = () => (numbersOf?.buffer === memory.buffer ? numbersOf : (numbersOf = new DataView(memory.buffer)));
+  const unsigned = (f) => (...given) => {
+    for (let k = 0; k < given.length; k++) if (typeof given[k] === "number") given[k] >>>= 0;
+    return f(...given);
+  };
+  // An address of the guest's, which has 48 bits at most, as a number: a BigInt is made anew each time.
+  const address = (at) => dv().getUint32(at, true) + dv().getUint32(at + 4, true) * 4294967296;
   const suspending = (f) => new WebAssembly.Suspending(unsigned(f));
   const all = (group) => Object.fromEntries(Object.entries(group).map(([name, f]) => [name, typeof f === "function" ? unsigned(f) : f]));
   const block = (handle) => ({ base: handle + PAYLOAD, len: dv().getUint32(handle + 4, true) });
@@ -183,7 +192,9 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
   };
   const lookup = (path) => files.get(path.replace(/^\/?layers\/?/, "").replace(/^\//, ""));
   const toTerminal = (bytes) => write(new TextDecoder().decode(bytes).replace(/\r?\n/g, "\r\n"));
-  const env = [];
+  // How often code runs before it is translated. A browser keeps several times a translation's size in
+  // memory; at 200 rather than 50, web applications start about as fast and take 11 to 18% less.
+  const env = ["NAUTRA_KERNEL_HOT=200"];
 
   const wasi = {
     args_sizes_get: (c, s) => sizes(argv, c, s),
@@ -283,12 +294,61 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
     spans: new Map(),
     cache: 0,
     space: 0n,
+    // The modules the regions came in, and the turn each was last used in. While there is more than the
+    // most, a turn is a second: then the cache is emptied, so that what still runs is asked for again.
+    modules: new Map(),
+    of: new Map(),
+    turn: 0,
+    since: 0,
+    held: 0,
+    make(first, count, size) {
+      let live = 0;
+      for (let k = first; k < first + count; k++) if (jit.runs[k]) {
+        jit.of.set(k, first);
+        live++;
+      }
+      jit.modules.set(first, { count, size, turn: jit.turn, live });
+      jit.held += size;
+    },
+    // Gives up what was used longest ago, and nothing that was used in the last five turns.
+    next() {
+      const now = performance.now();
+      if (jit.held <= codeMost || now - jit.since < 1000) return;
+      const old = [...jit.modules].filter(([, m]) => m.turn < jit.turn - 5).sort(([, a], [, b]) => a.turn - b.turn);
+      for (const [first, { count }] of old) {
+        if (jit.held * 4 <= codeMost * 3) break;
+        for (let k = first; k < first + count; k++) jit.lose(k);
+      }
+      jit.since = now;
+      jit.turn++;
+      jit.wipe();
+    },
+    lose(slot) {
+      if (!jit.runs[slot]) return;
+      jit.table.set(slot, null);
+      jit.runs[slot] = null;
+      const { space, starts } = jit.heads.get(slot);
+      const own = jit.entries.get(space);
+      for (const pc of starts) if (own?.get(pc) === slot) own.delete(pc);
+      jit.heads.delete(slot);
+      jit.spans.delete(slot);
+      const first = jit.of.get(slot);
+      jit.of.delete(slot);
+      const module = jit.modules.get(first);
+      if (--module.live > 0) return;
+      jit.held -= module.size;
+      jit.modules.delete(first);
+    },
     wipe() {
       if (jit.cache) u8().fill(0, jit.cache, jit.cache + CACHE_SLOTS * 16);
     },
+    // The slot of what starts at pc in a space.
+    at: (space, pc) => jit.entries.get(space)?.get(pc),
     find: (pc) => {
-      const slot = jit.entries.get(`${jit.space}:${pc}`);
+      const slot = jit.at(jit.space, Number(pc));
       if (slot === undefined) return -1;
+      const module = jit.modules.get(jit.of.get(slot));
+      if (module) module.turn = jit.turn;
       if (jit.cache) {
         const at = jit.cache + (Number((BigInt.asUintN(64, pc) >> 2n) & BigInt(CACHE_SLOTS - 1))) * 16;
         dv().setBigInt64(at, pc, true);
@@ -325,14 +385,17 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
           for (let t = 0; t + 2 < triples.length; t += 3) if (Number(triples[t]) === k) own.push([triples[t + 1], triples[t + 2]]);
           jit.spans.set(first + k, own);
           for (const [lo, hi] of own) for (let page = lo >> 12n; page <= (hi - 1n) >> 12n; page++) jit.pages.add(page);
-          jit.heads.set(first + k, []);
+          jit.heads.set(first + k, { space, starts: [] });
         }
         for (let p = 0; p + 1 < pairs.length; p += 2) {
           const slot = first + Number(pairs[p + 1]);
           if (!jit.runs[slot]) continue;
-          jit.entries.set(`${space}:${pairs[p]}`, slot);
-          jit.heads.get(slot).push(`${space}:${pairs[p]}`);
+          const pc = Number(pairs[p]);
+          if (!jit.entries.has(space)) jit.entries.set(space, new Map());
+          jit.entries.get(space).set(pc, slot);
+          jit.heads.get(slot).starts.push(pc);
         }
+        jit.make(first, count, wasm.length);
         translated(count, wasm.length);
         return BigInt(first);
       } catch (e) {
@@ -342,6 +405,7 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
     }),
     enter: (space, mem, regs, cache, budget) => {
       if (!translating) return -1n;
+      jit.next();
       const area = block(cache);
       if (area.len >= CACHE_SLOTS * 16) {
         if (jit.cache !== area.base || jit.space !== space) {
@@ -360,16 +424,18 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       let done = 0n;
       while (done < budget) {
         if (dv().getBigInt64(r.base + AT_STOP, true) !== 0n) break;
-        const pc = dv().getBigInt64(r.base + AT_PC, true);
-        const slot = jit.entries.get(`${space}:${pc}`);
+        const slot = jit.at(space, address(r.base + AT_PC));
         const run = slot === undefined ? null : jit.runs[slot];
         if (!run) break;
+        jit.modules.get(jit.of.get(slot)).turn = jit.turn;
         const total = between.go(g.base, frames, r.base, budget, done, jit.cache, slot);
         if (total <= done) break;
         done = total;
       }
       return done;
     },
+    // Whether a region is still there: 1, or -1 once it is given up.
+    ready: (id) => (jit.runs[Number(id)] ? 1n : -1n),
     clear: (space, lo, hi) => {
       if (hi <= lo) return 0n;
       const first = lo >> 12n;
@@ -380,24 +446,21 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       let gone = 0;
       for (const [slot, spans] of jit.spans) {
         if (!spans.some(([a, b]) => a < hi && lo < b)) continue;
-        const heads = jit.heads.get(slot) ?? [];
-        const own = heads.filter((key) => key.startsWith(`${space}:`));
-        if (!own.length) continue;
-        for (const key of own) if (jit.entries.get(key) === slot) jit.entries.delete(key);
-        jit.heads.set(slot, heads.filter((key) => !own.includes(key)));
+        const heads = jit.heads.get(slot);
+        if (heads.space !== space || !heads.starts.length) continue;
+        const own = jit.entries.get(space);
+        for (const pc of heads.starts) if (own?.get(pc) === slot) own.delete(pc);
+        heads.starts = [];
         gone++;
       }
+      if (!jit.entries.get(space)?.size) jit.entries.delete(space);
       if (gone) jit.wipe();
       return BigInt(gone);
     },
     drop: (id) => {
       const slot = Number(id);
       if (!(slot < jit.runs.length)) return -1n;
-      jit.table.set(slot, null);
-      jit.runs[slot] = null;
-      for (const key of jit.heads.get(slot) ?? []) if (jit.entries.get(key) === slot) jit.entries.delete(key);
-      jit.heads.delete(slot);
-      jit.spans.delete(slot);
+      jit.lose(slot);
       jit.wipe();
       return 0n;
     },

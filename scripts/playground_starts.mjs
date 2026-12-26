@@ -12,6 +12,16 @@ const chain = !asked_for.includes("unchained");
 // "ruby" starts the image the playground starts with ?image=ruby.
 const ruby = asked_for.includes("ruby");
 const under = ruby ? "ruby/" : "";
+// "small" gives translated code so little room that what is not used for a while is given up.
+const small = asked_for.includes("small");
+let given_up = 0;
+if (small) {
+  const { set } = WebAssembly.Table.prototype;
+  WebAssembly.Table.prototype.set = function (at, code) {
+    if (code === null) given_up++;
+    return set.call(this, at, code);
+  };
+}
 const prompt = "~ # ";
 const limit = 120000;
 
@@ -46,6 +56,7 @@ const vm = await createLinux({
   layers,
   memoryMiB: 256,
   chain,
+  ...(small && { codeMiB: 1 }),
   args: ["/bin/sh", "-i"],
   names: ["api.test"],
   publish: [8000],
@@ -107,5 +118,24 @@ if (!ruby && !failed) {
   const said = await heard;
   console.log(said === "first second" ? "ok   and the page is answered both times" : `FAIL the page heard ${JSON.stringify(said)}`);
   if (said !== "first second") failed++;
+}
+if (small && !ruby && !failed) {
+  // One process does some work, something else for longer than unused code is kept, and the first again.
+  const work = [
+    "import hashlib, json, re, time",
+    "def first():",
+    ' text = json.dumps([{"n": n, "s": str(n) * 3} for n in range(400)])',
+    ' return hashlib.sha256((text + str(len(re.findall(r"[0-9]+", text)))).encode()).hexdigest()',
+    "was = first(); end = time.time() + 9; n = 0",
+    "while time.time() < end: n += sum(range(200))",
+    'print("same" if [first() for _ in range(20)] == [was] * 20 else "different", was[:8])',
+  ];
+  const { createHash } = await import("node:crypto");
+  const text = `[${Array.from({ length: 400 }, (_, n) => `{"n": ${n}, "s": "${String(n).repeat(3)}"}`).join(", ")}]`;
+  const wanted = createHash("sha256").update(text + text.match(/[0-9]+/g).length).digest("hex").slice(0, 8);
+  const before = given_up;
+  await check("work done again after its code was given up comes out the same", `printf '%s\\n' ${work.map((line) => `'${line}'`).join(" ")} | python3 -`, `\nsame ${wanted}\n`);
+  console.log(given_up > before + 100 ? "ok   and code was given up meanwhile" : `FAIL only ${given_up - before} pieces of code were given up`);
+  if (given_up <= before + 100) failed++;
 }
 process.exit(failed ? 1 : 0);
