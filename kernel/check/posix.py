@@ -2239,6 +2239,148 @@ def mappings_at_their_bounds():
 
 
 @check
+def what_is_partly_there():
+    """Reads and writes that reach memory that is not there, and files with holes."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    for call in (libc.pread, libc.pwrite):
+        call.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long]
+    for call in (libc.preadv, libc.pwritev):
+        call.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    page = 4096
+    at = libc.mmap(None, 2 * page, 3, 0x22, -1, 0)
+    ctypes.memset(at, 97, 2 * page)
+    libc.mprotect(at + page, page, 0)
+    told = lambda n: n if n >= 0 else errno.errorcode[ctypes.get_errno()]
+    said = []
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+        f = os.open(d + "/f", os.O_RDWR | os.O_CREAT)
+        os.write(f, b"b" * 3 * page)
+        pieces = lambda *all: (ctypes.c_long * (2 * len(all)))(*[n for one in all for n in one])
+        for one, two in ((libc.pread, libc.preadv), (libc.pwrite, libc.pwritev)):
+            said += [told(one(f, at + page - 10, 100, 0)), told(one(f, at + page, 100, 0)), told(one(f, at, 100, (1 << 63) - 1))]
+            said += [told(two(f, pieces((at, 10), (at + page - 5, 10), (at, 10)), 3, 0)), told(two(f, pieces((at + page, 10), (at, 10)), 2, 0))]
+            said += [told(two(f, pieces((at, 10), (-page, 10)), 2, 0))]
+        looks = lambda: (os.fstat(f).st_blocks, [failure(os.lseek, f, 0, how) or os.lseek(f, 0, how) for how in (3, 4)])
+        os.ftruncate(f, 0)
+        os.ftruncate(f, 16 * page)
+        said.append(os.fstat(f).st_blocks)
+        os.pwrite(f, b"\0", 8 * page)
+        said.append(looks())
+        os.posix_fallocate(f, 2 * page, 4 * page)
+        said.append(looks())
+        os.pwrite(f, b"x", 40 * page + 7)
+        said += [looks(), os.lseek(f, 9 * page, 3), os.lseek(f, 40 * page, 4)]
+        os.ftruncate(f, 3 * page)
+        said.append(looks())
+        os.ftruncate(f, 1)
+        said.append(looks()[0])
+        os.sendfile(f, f, 0, 0)
+        os.pwrite(f, b"abc", 0)
+        os.lseek(f, 3, 0)
+        said += [os.sendfile(f, f, 1, 9), os.pread(f, 99, 0)]
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000))
+            os._exit(os.pwrite(f, b"x" * 1000, 1) == 999)
+        said.append(os.waitpid(pid, 0)[1])
+    return said
+
+
+@check
+def asynchronous_reads_and_writes():
+    """io_setup and its kin: the ring a library may read, moved, hidden and shared, and what is refused."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    libc.mremap.restype = ctypes.c_void_p
+    libc.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
+    libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    long, page = ctypes.c_long, 4096
+    first = 0 if os.uname().machine == "aarch64" else 206
+    setup, destroy, submit, cancel, events = (0, 1, 2, 3, 4) if first == 0 else (206, 207, 209, 210, 208)
+    call = lambda *a: (lambda r: r if r >= 0 else errno.errorcode[ctypes.get_errno()])(libc.syscall(*[long(x) for x in a]))
+    ctx = long(0)
+    said = [call(setup, 8, ctypes.addressof(ctx))]
+    ring = lambda: struct.unpack("8I", ctypes.string_at(ctx.value, 32))
+    f, w = os.memfd_create("f"), os.pipe()
+    os.write(f, b"0123456789")
+    text = ctypes.create_string_buffer(b"hello", 64)
+    here = ctypes.addressof(text)
+    keep = []
+
+    def ask(op, fd, buf, n, off, ctx=ctx):
+        block = ctypes.create_string_buffer(struct.pack("<QIIHhIQqqQII", 7, 0, 0, op, 0, fd, buf & ((1 << 64) - 1), n, off, 0, 0, 0), 64)
+        at = long(ctypes.addressof(block))
+        keep.append((block, at))
+        return call(submit, ctx.value, 1, ctypes.addressof(at))
+
+    def got(least=1):
+        out, soon = ctypes.create_string_buffer(320), (long * 2)(0, 1000)
+        n = call(events, ctx.value, least, 10, ctypes.addressof(out), ctypes.addressof(soon))
+        return n if isinstance(n, str) else [struct.unpack_from("<QQqq", out, 32 * k)[::2] for k in range(n)]
+
+    said += [ring()[2:5], ring()[7], ask(1, f, here, 5, 0), ring()[2:4], got(), ring()[2:4], os.pread(f, 99, 0)]
+    vector = (long * 2)(here, 5)
+    said += [ask(8, f, ctypes.addressof(vector), 1, 8), got(), os.pread(f, 99, 0)]
+    said += [ask(op, f, at, n, off) for op, at, n, off in ((0, here, 5, -1), (0, -page, 5, 0), (0, here, -1, 0), (7, 1, 1, 0), (7, here, 1025, 0), (9, here, 5, 0))]
+    said += [ask(0, w[1], here, 5, 0), ask(0, 99, here, 5, 0), got(0)]
+    size = next(int(b, 16) - int(a, 16) for a, b in (line.split()[0].split("-") for line in open("/proc/self/maps") if "[aio]" in line))
+    for n, m in ((0, size), (size, size + page)):
+        said.append(libc.mremap(ctx.value, n, m, 1) == ctypes.c_void_p(-1).value and errno.errorcode[ctypes.get_errno()])
+    pid = os.fork()
+    if pid == 0:
+        os._exit(ask(1, f, here, 5, 0) == "EINVAL")
+    said.append(os.waitpid(pid, 0)[1])
+    libc.mprotect(ctx.value, page, 0)
+    said += [ask(1, f, here, 5, 0), got(), call(destroy, ctx.value)]
+    libc.mprotect(ctx.value, page, 3)
+    return said + [ask(1, f, here, 5, 0), call(destroy, ctx.value), call(destroy, ctx.value)]
+
+
+@check
+def a_lock_and_other_waits_on_one_word():
+    """A word threads wait for as a lock is not woken as another, nor the other way round."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    number = 98 if os.uname().machine == "aarch64" else 202
+    long = ctypes.c_long
+
+    def futex(word, op, value=0, time=0, other=0, bits=0):
+        r = libc.syscall(long(number), long(ctypes.addressof(word)), long(op | 128), long(value), long(time), long(other), long(bits))
+        return r if r >= 0 else errno.errorcode[ctypes.get_errno()]
+
+    said, me = [], threading.get_native_id()
+    lock = ctypes.c_int(me)
+
+    def takes():
+        said.append(("took", futex(lock, 6)))
+        said.append(futex(lock, 7))
+
+    one = threading.Thread(target=takes)
+    one.start()
+    while lock.value == me:
+        time.sleep(0.01)
+    at = ctypes.addressof(lock)
+    said += [futex(lock, 1, 1), futex(lock, 10, 1, bits=2), futex(lock, 3, 0, 1, at), futex(lock, 5, 1, 1, at, 1 << 28)]
+    said.append(futex(lock, 7))
+    one.join()
+    said.append(lock.value)
+    lock.value = me
+    two = threading.Thread(target=lambda: said.append(("woke", futex(lock, 0, me))))
+    two.start()
+    until_it_waits(two)
+    three = threading.Thread(target=lambda: said.append(futex(lock, 8)))
+    three.start()
+    three.join()
+    said += [futex(lock, 7), lock.value == me, futex(lock, 1, 1)]
+    two.join()
+    return sorted(map(str, said + [futex(lock, 7), lock.value]))
+
+
+@check
 def what_a_unix_stream_joins():
     """Bytes of two messages are received as one, but not across files that came
     with one of them; files sent with no bytes are gone; an end that reads no more

@@ -185,7 +185,10 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
         else if full(m, ctx) then wrong = -11
         else {
           let _ = user.give_word(m, block + 8, 0)
-          if op == 5 then waits_for(m, ctx, waiting(ctx) + [{ data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell }])
+          if op == 5 then {
+            let all = waiting(ctx) + [{ data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell }]
+            waits_for(m, ctx, all)
+          }
           else {
             let d = state.desc_of(fd)
             let buf = user.long(m, block + 24)

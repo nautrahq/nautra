@@ -837,6 +837,17 @@ fn locked_all(flags: Int, most: Int) -> Int = {
   }
 }
 
+// A file is shorter than it was: what lay past its end is gone from the
+// caller's own copies of it too.
+fn shrunk(mut m: Buf, ino: Int) -> Unit = {
+  let s = state.us().space
+  let end = user.page(nodes.get(ino).size)
+  for a in state.ours().areas |> list.filter((a) => areas.is(a, areas.FILE) and not areas.is(a, areas.SHARED) and a.ino == ino and a.off + a.hi - a.lo > end) {
+    user.clear(m, a.lo + int.max(end - a.off, 0), a.hi)
+    bounded(m, s, a.lo, a.hi)
+  }
+}
+
 // The pages of a file's mapping that lie past the file's end are not to be
 // touched, and those it has reached since are.
 fn bounded(mut m: Buf, space: Int, from: Int, to: Int) -> Unit = {
