@@ -1,3 +1,6 @@
+// The f64 locals of a function that adds a product to a number, after its three parameters.
+let SUM_FLOATS = 11
+
 fn op(mut out: Buf, c: Int) -> Unit = bytes.push(out, c)
 
 fn uleb(mut out: Buf, v: Int) -> Unit = {
@@ -93,13 +96,14 @@ fn access_in(mut out: Buf, code: Int, align: Int, memory: Int, offset: Int) -> U
 
 // The module of translated regions: the imports (with wide one more, the
 // 64-bit memory the guests' frames are in), then helper (type 3, (i32,
-// i64, i64) -> i64, function 2, with one i64 local), then each body as
-// function 3 and on, exported by its number. A body has locals i64s and,
+// i64, i64) -> i64, function 2, with one i64 local), then the sums (type 4,
+// (f64, f64, f64) -> f64, function 3 and on, with SUM_FLOATS f64 locals and one
+// i64), then each body as a function after those, exported by its number. A body has locals i64s and,
 // after them, one i32.
-fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Bytes = {
+fn assemble(locals: Int, helper: Bytes, sums: List[Bytes], bodies: List[Bytes], wide: Bool) -> Bytes = {
   let n = list.len(bodies)
   var out = bytes.thaw(bytes.from_list([0, 97, 115, 109, 1, 0, 0, 0]))
-  section(out, 1, bytes.from_list([4, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126]))
+  section(out, 1, bytes.from_list([5, 96, 13, 127, 126, 126, 126, 126, 124, 124, 124, 124, 124, 124, 124, 124, 9, 126, 124, 124, 124, 124, 124, 124, 124, 124, 96, 1, 126, 1, 127, 96, 5, 127, 127, 127, 127, 127, 0, 96, 3, 127, 126, 126, 1, 126, 96, 3, 124, 124, 124, 1, 124]))
   var imports = bytes.new_buf()
   uleb(imports, if wide then 5 else 4)
   name(imports, "env")
@@ -121,8 +125,11 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Byte
   }
   section(out, 2, imports)
   var funcs = bytes.new_buf()
-  uleb(funcs, n + 1)
+  uleb(funcs, n + 1 + list.len(sums))
   op(funcs, 3)
+  for _ in sums {
+    op(funcs, 4)
+  }
   for _ in bodies {
     op(funcs, 0)
   }
@@ -132,11 +139,11 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Byte
   for (k, _) in list.enumerate(bodies) {
     name(exports, int.to_string(k))
     op(exports, 0)
-    uleb(exports, k + 3)
+    uleb(exports, k + 3 + list.len(sums))
   }
   section(out, 7, exports)
   var codes = bytes.new_buf()
-  uleb(codes, n + 1)
+  uleb(codes, n + 1 + list.len(sums))
   var own = bytes.new_buf()
   uleb(own, 1)
   uleb(own, 2)
@@ -145,6 +152,18 @@ fn assemble(locals: Int, helper: Bytes, bodies: List[Bytes], wide: Bool) -> Byte
   op(own, 11)
   uleb(codes, bytes.len(own))
   bytes.append_bytes(codes, own)
+  for code in sums {
+    var sum = bytes.new_buf()
+    uleb(sum, 2)
+    uleb(sum, SUM_FLOATS)
+    op(sum, 124)
+    uleb(sum, 1)
+    op(sum, 126)
+    bytes.append_bytes(sum, code)
+    op(sum, 11)
+    uleb(codes, bytes.len(sum))
+    bytes.append_bytes(codes, sum)
+  }
   for code in bodies {
     var body = bytes.new_buf()
     uleb(body, 2)

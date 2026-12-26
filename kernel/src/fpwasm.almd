@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: Apache-2.0
+// Two functions that go with translated code: a * b + c, rounded once, for which
+// WebAssembly has no instruction. They answer NaN where what they do does not hold,
+// and the instruction is then run as simd.almd has it.
+//
+// The product is its nearest number and what that leaves out, which is a number too
+// (Veltkamp, Dekker); so is what a sum leaves out (Knuth). The two small parts are
+// added with the last bit of the sum set where it is not exact (rounded to odd), so
+// that adding it to the great part rounds as the exact sum would (Boldo, Melquiond).
+
+import self.wasm
+
+// The functions by number, after the two that are imported and the lookup.
+let DOUBLE = 3
+
+let SINGLE = 4
+
+local let A = 0
+
+local let B = 1
+
+local let C = 2
+
+local let P = 3
+
+local let E = 4
+
+local let AH = 5
+
+local let AL = 6
+
+local let BH = 7
+
+local let BL = 8
+
+local let T = 9
+
+local let TH = 10
+
+local let U = 11
+
+local let R = 12
+
+local let Q = 13
+
+local let BITS = 14
+
+fn sums() -> List[Bytes] = [sum(true), sum(false)]
+
+local fn g(mut out: Buf, l: Int) -> Unit = wasm.get(out, l)
+
+local fn s(mut out: Buf, l: Int) -> Unit = wasm.set(out, l)
+
+local fn o(mut out: Buf, c: Int) -> Unit = wasm.op(out, c)
+
+local fn number(mut out: Buf, bits: Int) -> Unit = {
+  o(out, 68)
+  for k in 0..<8 {
+    o(out, int.band(int.bshr(bits, k * 8), 255))
+  }
+}
+
+local fn times(mut out: Buf, a: Int, b: Int) -> Unit = {
+  g(out, a)
+  g(out, b)
+  o(out, 162)
+}
+
+// a op b, into to: 160 adds, 161 takes b off.
+local fn into(mut out: Buf, to: Int, op: Int, a: Int, b: Int) -> Unit = {
+  g(out, a)
+  g(out, b)
+  o(out, op)
+  s(out, to)
+}
+
+// The number 2^n.
+local fn power(mut out: Buf, n: Int) -> Unit = number(out, int.bshl(n + 1023, 52))
+
+// Whether the size of x is from 2^-n up to 2^n; not so for NaN.
+local fn within(mut out: Buf, x: Int, n: Int) -> Unit = {
+  g(out, x)
+  o(out, 153)
+  power(out, -n)
+  o(out, 102)
+  g(out, x)
+  o(out, 153)
+  power(out, n)
+  o(out, 101)
+  o(out, 113)
+}
+
+local fn is_zero(mut out: Buf, x: Int) -> Unit = {
+  g(out, x)
+  number(out, 0)
+  o(out, 97)
+}
+
+// The upper half of the bits of x, and the lower.
+local fn split(mut out: Buf, x: Int, hi: Int, lo: Int) -> Unit = {
+  g(out, x)
+  number(out, 4728779608772575232)
+  o(out, 162)
+  s(out, T)
+  g(out, T)
+  g(out, T)
+  g(out, x)
+  o(out, 161)
+  o(out, 161)
+  s(out, hi)
+  into(out, lo, 161, x, hi)
+}
+
+// a + b into to, and what that leaves out into left.
+local fn two_sum(mut out: Buf, a: Int, b: Int, to: Int, left: Int) -> Unit = {
+  into(out, to, 160, a, b)
+  into(out, T, 161, to, a)
+  g(out, a)
+  g(out, to)
+  g(out, T)
+  o(out, 161)
+  o(out, 161)
+  g(out, b)
+  g(out, T)
+  o(out, 161)
+  o(out, 160)
+  s(out, left)
+}
+
+local fn when(mut out: Buf) -> Unit = {
+  o(out, 4)
+  o(out, 64)
+}
+
+// U becomes odd where R, what it left out, is not 0.
+local fn to_odd(mut out: Buf) -> Unit = {
+  g(out, R)
+  number(out, 0)
+  o(out, 98)
+  g(out, U)
+  o(out, 189)
+  wasm.tee(out, BITS)
+  wasm.i64c(out, 1)
+  o(out, 131)
+  o(out, 80)
+  o(out, 113)
+  when(out)
+  g(out, BITS)
+  wasm.i64c(out, 1)
+  wasm.i64c(out, -1)
+  g(out, R)
+  number(out, 0)
+  o(out, 100)
+  g(out, U)
+  number(out, 0)
+  o(out, 100)
+  o(out, 70)
+  o(out, 27)
+  o(out, 124)
+  o(out, 191)
+  s(out, U)
+  o(out, 11)
+}
+
+local fn sum(double: Bool) -> Bytes = {
+  var out = bytes.new_buf()
+  into(out, P, 162, A, B)
+  // Nothing is lost where one of them is 0.
+  if double then {
+    within(out, A, 450)
+    within(out, B, 450)
+    o(out, 113)
+    within(out, C, 900)
+    is_zero(out, C)
+    o(out, 114)
+    o(out, 113)
+    o(out, 69)
+    when(out)
+    is_zero(out, A)
+    is_zero(out, B)
+    o(out, 114)
+  }
+  else {
+    is_zero(out, P)
+    is_zero(out, C)
+    o(out, 114)
+  }
+  when(out)
+  g(out, P)
+  g(out, C)
+  o(out, 160)
+  o(out, 15)
+  o(out, 11)
+  if double then {
+    number(out, 9221120237041090560)
+    o(out, 15)
+    o(out, 11)
+    split(out, A, AH, AL)
+    split(out, B, BH, BL)
+    times(out, AH, BH)
+    g(out, P)
+    o(out, 161)
+    times(out, AH, BL)
+    o(out, 160)
+    times(out, AL, BH)
+    o(out, 160)
+    times(out, AL, BL)
+    o(out, 160)
+    s(out, E)
+    two_sum(out, C, P, TH, Q)
+    two_sum(out, Q, E, U, R)
+    to_odd(out)
+    g(out, TH)
+    g(out, U)
+    o(out, 160)
+  }
+  // The product of two floats is a double, and a double rounded to odd still rounds
+  // to the float the exact sum would.
+  else {
+    two_sum(out, P, C, U, R)
+    // Past the numbers: the sum is told apart where it is run as it stands.
+    g(out, U)
+    g(out, U)
+    o(out, 161)
+    number(out, 0)
+    o(out, 98)
+    when(out)
+    number(out, 9221120237041090560)
+    o(out, 15)
+    o(out, 11)
+    to_odd(out)
+    g(out, U)
+  }
+  bytes.freeze(out)
+}
