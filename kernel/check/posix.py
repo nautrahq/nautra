@@ -2083,6 +2083,52 @@ def programs_that_cannot_be_loaded():
 
 
 @check
+def what_a_closed_connection_leaves():
+    """The end that closes first keeps its address for a while, the other does not, and a reset leaves nothing."""
+    said = []
+    def again(name, reuse):
+        s = socket.socket()
+        if reuse:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            return failure(s.bind, name)
+        finally:
+            s.close()
+    for how in ("client first", "server first", "client shuts first", "both shut, client first", "reset", "server still open"):
+        for reuse in (False, True):
+            server = socket.socket()
+            client = socket.socket()
+            if reuse:
+                for s in (server, client):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            client.connect(server.getsockname())
+            taken, _ = server.accept()
+            here, there = client.getsockname(), server.getsockname()
+            server.close()
+            said.append((how, reuse, "open", again(here, reuse), again(there, False), again(there, reuse)))
+            if how == "client shuts first":
+                client.shutdown(socket.SHUT_WR)
+                taken.close()
+            elif how == "both shut, client first":
+                client.shutdown(socket.SHUT_WR)
+                taken.shutdown(socket.SHUT_WR)
+                taken.close()
+            elif how == "server first":
+                taken.close()
+            elif how == "reset":
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client.close()
+            if how != "server still open":
+                taken.close()
+            time.sleep(0.05)
+            said.append((how, reuse, "closed", again(here, False), again(here, reuse), again(there, False), again(there, reuse)))
+            taken.close()
+    return said
+
+
+@check
 def what_a_unix_stream_joins():
     """Bytes of two messages are received as one, but not across files that came
     with one of them; files sent with no bytes are gone; an end that reads no more
