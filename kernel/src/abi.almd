@@ -10,6 +10,7 @@ let EBADF = -9
 let ENOMEM = -12
 let EACCES = -13
 let EFAULT = -14
+let EOVERFLOW = -75
 let EEXIST = -17
 let ENODEV = -19
 let EINVAL = -22
@@ -58,6 +59,8 @@ let MADV_MERGEABLE = 12
 let MADV_UNMERGEABLE = 13
 let MADV_WIPEONFORK = 18
 let MADV_KEEPONFORK = 19
+let MADV_DONTFORK = 10
+let MADV_DOFORK = 11
 
 // include/uapi/asm-generic/fcntl.h: how a file was opened.
 let O_ACCMODE = 3

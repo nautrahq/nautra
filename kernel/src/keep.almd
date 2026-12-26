@@ -171,6 +171,8 @@ fn put_files() -> Unit = {
       put_text(name)
       put(map.get(kids, name) ?? 0)
     }
+    row(nodes.holes(ino) |> list.flat_map(((lo, hi)) => [lo, hi]))
+    row(nodes.set_aside(ino) |> list.flat_map(((lo, hi)) => [lo, hi]))
   }
   put(map.len(nodes.chunks()))
   for k in map.keys(nodes.chunks()) {
@@ -179,6 +181,11 @@ fn put_files() -> Unit = {
   }
   put(nodes.next())
   put(vfs.proc_at())
+}
+
+fn take_ranges() -> List[(Int, Int)] = {
+  let all = take_row()
+  list.range(0, list.len(all) / 2) |> list.map((k) => (nth(all, 2 * k), nth(all, 2 * k + 1)))
 }
 
 fn take_files() -> Unit = {
@@ -194,6 +201,8 @@ fn take_files() -> Unit = {
       kids[name] = take()
     }
     if count >= 0 then nodes.put_kids(ino, kids)
+    nodes.put_holes(ino, take_ranges())
+    nodes.put_holes(0 - ino, take_ranges())
   }
   for _ in 0..<take() {
     let k = take()

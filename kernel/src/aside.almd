@@ -45,6 +45,8 @@ fn made_by() -> Int = 25
 fn lends() -> Int = 26
 // A process that was traced when it ended: any wait finds it, whatever it was made with.
 fn watched() -> Int = 27
+// The most memory a process held, in kilobytes, once it ended.
+fn held_most() -> Int = 28
 
 fn key(what: Int, who: Int) -> Int = what * 1099511627776 + who
 
@@ -106,7 +108,7 @@ fn new_program(who: Int) -> Unit = {
 }
 
 fn gone(who: Int) -> Unit =
-  for what in 1..<28 {
+  for what in 1..<29 {
     if map.contains(ROWS, key(what, who)) then ROWS = map.remove(ROWS, key(what, who))
   }
 

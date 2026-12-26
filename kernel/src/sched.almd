@@ -179,12 +179,16 @@ fn stretches(m: Span, iov: Int, n: Int) -> List[(Int, Int)] =
 // PROCESS_VM_READV and PROCESS_VM_WRITEV: between this process's memory and
 // another's, or its own by its number, up to the first byte that is not there.
 fn across(mut m: Buf, pid: Int, iov: Int, n: Int, far_iov: Int, far_n: Int, flags: Int, writes: Bool) -> Int =
-  if flags != 0 or n < 0 or n > 1024 or far_n < 0 or far_n > 1024 then -22
-  else if not user.fits(m, iov, n * 16) or not user.fits(m, far_iov, far_n * 16) then -14
+  if flags != 0 or n < 0 or n > 1024 then -22
+  else if not user.fits(m, iov, n * 16) then -14
+  // With nothing here to move the rest is not looked at.
+  else if list.all(stretches(m, iov, n), ((_, len)) => len == 0) then 0
+  else if far_n < 0 or far_n > 1024 then -22
+  else if not user.fits(m, far_iov, far_n * 16) then -14
   else {
     let here = stretches(m, iov, n)
     let there = stretches(m, far_iov, far_n)
-    let q = state.proc(pid)
+    let q = state.proc(if state.proc(pid).pid != 0 then pid else state.thread(pid).pid)
     let p = state.us()
     if list.any(here + there, ((_, len)) => len < 0) then -22
     else if list.all(here, ((_, len)) => len == 0) or list.all(there, ((_, len)) => len == 0) then 0
@@ -287,20 +291,23 @@ effect fn end_process(mut m: Buf, status: Int) -> Bool = {
   pty.given_up(me, true)
   files.close_all(me)
   locks.runs_no_more(me)
+  let most = pages.most_held(m) * 64
+  let space = state.us().space
   let gone = leave_space(m)
+  if gone then aio.ended(space)
   let_parent_go()
   let p = state.us()
   state.put_alarm(me, { next: 0, every: 0, late: 0 })
   tickers.ended(me)
   tickers.work_ended(me)
   sysv.ended(me)
-  aio.ended(me)
   // What is still asked of it once it has ended, until its parent has waited for it.
   let (kin, own, by) = (aside.row(aside.children_spent(), me), aside.row(aside.ends_with(), me), aside.row(aside.made_by(), me))
   aside.gone(me)
   aside.put(aside.children_spent(), me, kin)
   aside.put(aside.ends_with(), me, own)
   aside.put(aside.made_by(), me, by)
+  aside.put(aside.held_most(), me, [most])
   if watched then aside.put(aside.watched(), me, [1])
   trace.alone(me)
   nodes.release(p.cwd)
@@ -338,6 +345,7 @@ fn buried(p: Int) -> Unit = {
   aside.put(aside.ends_with(), p, [])
   aside.put(aside.made_by(), p, [])
   aside.put(aside.watched(), p, [])
+  aside.put(aside.held_most(), p, [])
   kernel.followed(p, state.proc(p).code)
   state.drop_proc(p)
 }
@@ -417,19 +425,36 @@ fn requeue_two(m: Span, at: Int, flags: Int, wakes: Int, moves: Int) -> Int =
     if not plain_word(f) or not plain_word(g) or int.band(int.bor(a, b), 3) != 0 then -22
     else if not user.fits(m, a, 4) or not user.fits(m, b, 4) then -14
     else if user.word(m, a) != v then -11
-    else futex_wake(maps.place_of(a, own_word(f)), wakes, all_bits()) + requeued(maps.place_of(a, own_word(f)), maps.place_of(b, own_word(g)), moves)
+    else both(futex_wake(maps.place_of(a, own_word(f)), wakes, all_bits()), requeued(maps.place_of(a, own_word(f)), maps.place_of(b, own_word(g)), moves))
   }
 
 fn requeued(from: Int, to: Int, most: Int) -> Int = {
   var moved = 0
+  var wrong = 0
   for id in list.sort(state.all_threads()) {
     let t = state.thread(id)
-    if moved < most and t.futex == from and t.state == state.waiting() then {
-      state.put_thread({ ...t, futex: to })
-      moved = moved + 1
+    if wrong == 0 and moved < most and t.futex == from and t.state == state.waiting() then {
+      if t.bits == 0 then wrong = -22
+      else {
+        state.put_thread({ ...t, futex: to })
+        moved = moved + 1
+      }
     }
   }
-  moved
+  if wrong != 0 then wrong else moved
+}
+
+// What came of one of two calls and then the other: how many, or what was wrong.
+fn both(a: Int, b: Int) -> Int = if a < 0 then a else if b < 0 then b else a + b
+
+// Those that wait there, the first of them first. One that waits to be given a
+// lock is asleep with no bits, which no other wait can be.
+fn waiters(key: Int) -> List[Int] = list.sort(state.all_threads()) |> list.filter((id) => state.thread(id).futex == key and state.thread(id).state == state.waiting())
+
+// One waits there that is not to be given the lock: the word is not used as one.
+fn mixed(key: Int) -> Bool = match list.first(waiters(key)) {
+  some(id) => state.thread(id).bits != 0,
+  none => false,
 }
 
 // A lock whose word holds its owner's number (FUTEX_LOCK_PI). One runs at a
@@ -439,40 +464,51 @@ fn lock_owned(mut m: Buf, mut regs: Buf, at: Int, own: Bool, tries: Bool, until:
   let v = user.word(m, at)
   let owner = int.band(v, 1073741823)
   let me = state.tid()
-  if owner == 0 then {
+  if owner == me then -35
+  else if mixed(maps.place_of(at, own)) then -22
+  else if owner == 0 then {
     user.set_u32(m, at, int.bor(int.band(v, 2147483648), me))
     0
   }
-  else if owner == me then -35
   else if tries then -11
   else if state.thread(owner).tid == 0 then -3
   else if until != 0 and until <= state.mono() then -110
   else {
     user.set_u32(m, at, int.bor(v, 2147483648))
-    asleep(regs, maps.place_of(at, own), 1, at, until)
+    asleep(regs, maps.place_of(at, own), 0, at, until)
   }
 }
 
 fn given_on(mut m: Buf, at: Int, own: Bool) -> Unit = {
   let key = maps.place_of(at, own)
   let died = int.band(user.word(m, at), 1073741824)
-  let all = list.sort(state.all_threads()) |> list.filter((id) => state.thread(id).futex == key and state.thread(id).state == state.waiting())
+  let all = waiters(key)
   user.set_u32(m, at, int.bor(died, int.bor(list.first(all) ?? 0, if list.len(all) > 1 then 2147483648 else 0)))
-  let _ = futex_wake(key, 1, all_bits())
+  for id in list.take(all, 1) {
+    woken(state.thread(id))
+  }
+}
+
+fn woken(t: state.Thread) -> Unit = {
+  state.put_thread({ ...t, futex: 0, deadline: 0, done: 0, state: state.running() })
+  WOKEN = true
 }
 
 fn futex_wake(key: Int, most: Int, bits: Int) -> Int = {
   var woke = 0
+  var wrong = 0
   if key != 0 then for id in list.sort(state.all_threads()) {
     let t = state.thread(id)
     let which = if t.futex == key then 0 else if t.futex == -1 then place_in(map.get(SEVERAL, id) ?? [], key, 0) else -1
-    if woke < most and which >= 0 and t.state == state.waiting() and int.band(t.bits, bits) != 0 then {
-      state.put_thread({ ...(if t.futex == -1 then answered(t, which) else t), futex: 0, deadline: 0, done: 0, state: state.running() })
-      woke = woke + 1
+    if wrong == 0 and woke < most and which >= 0 and t.state == state.waiting() then {
+      if t.bits == 0 then wrong = -22
+      else if int.band(t.bits, bits) != 0 then {
+        woken(if t.futex == -1 then answered(t, which) else t)
+        woke = woke + 1
+      }
     }
   }
-  if woke > 0 then WOKEN = true
-  woke
+  if wrong != 0 then wrong else woke
 }
 
 fn all_bits() -> Int = 4294967295
@@ -493,6 +529,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
   }
   else if op == 7 then {
     if int.band(user.word(m, a0), 1073741823) != state.tid() then -1
+    else if mixed(maps.place_of(a0, own_word(a1))) then -22
     else {
       given_on(m, a0, own_word(a1))
       0
@@ -525,7 +562,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
       let to = maps.place_of(a4, own_word(a1))
       let woke = futex_wake(from, user.signed(a2), all_bits())
       let moved = requeued(from, to, user.signed(a3))
-      woke + moved
+      both(woke, moved)
     }
   }
   else if op == 5 then {
@@ -558,7 +595,7 @@ fn futex(mut m: Buf, mut regs: Buf, a0: Int, a1: Int, a2: Int, a3: Int, a4: Int,
         4 => old > against,
         _ => old >= against,
       }
-      one + (if yes then futex_wake(maps.place_of(a4, own_word(a1)), one_at_least(a3), all_bits()) else 0)
+      both(one, if yes then futex_wake(maps.place_of(a4, own_word(a1)), one_at_least(a3), all_bits()) else 0)
     }
   }
   else -38
@@ -682,6 +719,11 @@ fn clone(mut m: Buf, regs: Span, flags: Int, stack: Int, parent_at: Int, tls: In
         state.put_space(space, { ...s, users: 1, areas: if areas.locked(s.areas) == 0 then s.areas else areas.changed(s.areas, 0, abi.TASK_SIZE, (a) => { ...a, kind: int.band(a.kind, int.bnot(areas.LOCKED)) }) })
         state.share_code(p.space, space)
         maps.copied(space)
+        for a in s.areas |> list.filter((a) => areas.is(a, areas.KEPT)) {
+          var theirs = bytes.thaw(elsewhere.stored(space))
+          let _ = maps.unmap_of(theirs, space, a.lo, a.hi - a.lo)
+          elsewhere.store(space, bytes.freeze(theirs))
+        }
       }
       nodes.hold(p.cwd)
       state.put_proc({ ...p, pid: id, ppid: if int.band(flags, 32768) != 0 then p.ppid else p.pid, space: space, pending: 0, lender: if vfork then t.tid else 0, born: state.mono(), spent: 0, served: 0, told: false, low: 0, high: 0 })
@@ -754,7 +796,7 @@ fn gone_child(k: Int, want: Int) -> Bool = {
   q.ppid == state.pid() and k != state.pid() and (want == -1 or (want > 0 and k == want) or (want == 0 and q.pgid == state.us().pgid) or (want < -1 and q.pgid == 0 - want))
 }
 
-type Ended = { pid: Int, word: Int, none: Int }
+type Ended = { pid: Int, word: Int, none: Int, most: Int }
 
 // Whether a child is waited for with these options: one that ends without
 // SIGCHLD only with __WCLONE or __WALL, any other not with __WCLONE alone.
@@ -778,21 +820,23 @@ fn reaped(want: Int, exited: Bool, stops: Bool, continues: Bool, keep: Bool, opt
   })
   match found {
     // One that has ended is not waited for where its end is not asked about.
-    none => { pid: news.tid, word: news.word, none: if list.all(mine, (k) => not exited and state.proc(k).state == state.zombie()) and not news.any then -10 else 0 },
+    none => { pid: news.tid, word: news.word, none: if list.all(mine, (k) => not exited and state.proc(k).state == state.zombie()) and not news.any then -10 else 0, most: 0 },
     some(k) => {
       let q = state.proc(k)
+      // The most memory it or a child of its own held, in kilobytes.
+      let most = int.max(aside.first(aside.held_most(), k), kernel.kin_most(k))
       if not keep then {
         if q.state == state.zombie() then {
           let p = state.us()
           let (own, kin) = (kernel.kin_spent(p.pid), kernel.kin_spent(k))
-          aside.put(aside.children_spent(), p.pid, [own.0 + kin.0 + q.spent, own.1 + kin.1 + q.served])
+          aside.put(aside.children_spent(), p.pid, [own.0 + kin.0 + q.spent, own.1 + kin.1 + q.served, int.max(kernel.kin_most(p.pid), most)])
           buried(k)
           // One that is watched is still to be seen getting the signal.
           if not trace.is(p.pid) and not list.any(state.all_procs(), (j) => state.proc(j).ppid == p.pid and state.proc(j).state == state.zombie()) then state.put_proc({ ...p, pending: int.band(p.pending, int.bnot(state.sig_bit(17))) })
         }
         else state.put_proc({ ...q, told: true })
       }
-      { pid: k, word: q.code, none: 0 }
+      { pid: k, word: q.code, none: 0, most: most }
     },
   }
 }
@@ -810,7 +854,7 @@ fn wait_four(mut m: Buf, want: Int, status_at: Int, how: Int, usage_at: Int) -> 
       if status_at != 0 then user.set_u32(m, status_at, e.word)
       if usage_at != 0 then {
         let after = kernel.kin_spent(state.pid())
-        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, 0))
+        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, e.most))
       }
       e.pid
     }
@@ -836,7 +880,7 @@ fn wait_id(mut m: Buf, kind: Int, id: Int, at: Int, how: Int, usage_at: Int) -> 
     if e.pid != 0 or (e.none == 0 and int.band(options, 1) != 0) then {
       if usage_at != 0 and e.pid != 0 then {
         let after = kernel.kin_spent(state.pid())
-        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, 0))
+        let _ = user.give(m, usage_at, kernel.usage(after.0 - before.0, after.1 - before.1, e.most))
       }
       if at != 0 then {
         let sig = int.band(e.word, 127)
@@ -1674,6 +1718,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                     state.put_proc({ ...state.us(), space: held })
                   } else {
                     maps.emptied(m, held)
+                    aio.ended(held)
                     pages.given_back(m)
                     m = bytes.new_buf()
                     m = bytes.thaw(pages.fresh(0))
@@ -1681,7 +1726,6 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
                   let_parent_go()
                   rights.thread_gone(state.pid())
                   tickers.ended(state.pid())
-                  aio.ended(state.pid())
                   aside.new_program(state.pid())
                   let p = state.us()
                   state.put_proc({ ...p, handlers: map.filter(p.handlers, (_, a) => a.handler == 1) })

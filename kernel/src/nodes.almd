@@ -1,4 +1,5 @@
 import self.frames
+import self.room
 import self.shares
 
 type Node = { kind: Int, mode: Int, uid: Int, gid: Int, size: Int, atime: Int, mtime: Int, ctime: Int, link: String, layer: Int, at: Int, base: Int, nlink: Int, up: Int, rdev: Int, held: Int }
@@ -47,6 +48,12 @@ var LAYERS: List[Bytes] = []
 
 var HELD: List[Int] = []
 
+// Where a file has no pages: ranges of whole ones, in order and apart, that were
+// passed over or cut out and not written since. Most files have none.
+var HOLES: Map[Int, List[(Int, Int)]] = map.new()
+
+let PAGE = 4096
+
 var MAPPED: List[Int] = []
 
 var TURNED: List[Int] = []
@@ -71,6 +78,7 @@ fn start() -> Unit = {
   LAYERS = []
   HELD = []
   SEALS = map.new()
+  HOLES = map.new()
   NEXT = 2
   WATCHED = 0
   CHANGES = []
@@ -108,6 +116,7 @@ fn emptied() -> Unit = {
   NODES = map.new()
   KIDS = map.new()
   CHUNKS = map.new()
+  HOLES = map.new()
 }
 
 fn made(n: Node) -> Int = {
@@ -215,14 +224,70 @@ fn forget(ino: Int) -> Unit = {
     drop_chunks(ino, 0, node.size)
     NODES = map.remove(NODES, ino)
     KIDS = map.remove(KIDS, ino)
+    put_holes(ino, [])
+    put_holes(0 - ino, [])
     if map.len(SEALS) > 0 then SEALS = map.remove(SEALS, ino)
   }
 }
 
-fn drop_chunks(ino: Int, from: Int, size: Int) -> Unit =
-  for k in from..<(size + chunk() - 1) / chunk() {
+fn drop_chunks(ino: Int, from: Int, size: Int) -> Unit = {
+  let end = (size + chunk() - 1) / chunk()
+  // A file may be far longer than what it has.
+  if end - from > map.len(CHUNKS) then {
+    if map.len(CHUNKS) > 0 then CHUNKS = map.filter(CHUNKS, (key, _) => key < ino * 16777216 + from or key >= ino * 16777216 + end)
+  }
+  else for k in from..<end {
     CHUNKS = map.remove(CHUNKS, ino * 16777216 + k)
   }
+}
+
+fn holes(ino: Int) -> List[(Int, Int)] = if map.len(HOLES) == 0 then [] else map.get(HOLES, ino) ?? []
+
+fn put_holes(ino: Int, all: List[(Int, Int)]) -> Unit =
+  if all != [] then {
+    HOLES[ino] = all
+  } else if map.len(HOLES) > 0 then {
+    HOLES = map.remove(HOLES, ino)
+  }
+
+fn page_up(at: Int) -> Int = (at + PAGE - 1) / PAGE * PAGE
+
+// The whole pages from from up to to are not there from now on.
+fn opened(ino: Int, from: Int, to: Int) -> Unit =
+  if page_up(from) < to / PAGE * PAGE then {
+    put_holes(ino, room.with(holes(ino), page_up(from), to / PAGE * PAGE))
+    unpromised(ino, page_up(from), to / PAGE * PAGE)
+  }
+
+fn passed_over(ino: Int, from: Int, to: Int) -> Unit =
+  if page_up(from) < to / PAGE * PAGE then put_holes(ino, room.with(holes(ino), page_up(from), to / PAGE * PAGE))
+
+// Every page that has a byte of from up to to is there.
+fn closed(ino: Int, from: Int, to: Int) -> Unit =
+  if to > from and holes(ino) != [] then put_holes(ino, room.without(holes(ino), from / PAGE * PAGE, page_up(to)))
+
+// Pages that were set aside for a file (fallocate) take room, but until they are
+// written they are holes to whoever looks for its data.
+fn set_aside(ino: Int) -> List[(Int, Int)] = holes(0 - ino)
+
+fn promised(ino: Int, from: Int, to: Int) -> Unit = put_holes(0 - ino, room.with(set_aside(ino), from / PAGE * PAGE, page_up(to)))
+
+fn unpromised(ino: Int, from: Int, to: Int) -> Unit = if set_aside(ino) != [] then put_holes(0 - ino, room.without(set_aside(ino), from, to))
+
+// How many pages a file takes. One a mapping wrote to says so by what is in it.
+fn pages_of(ino: Int) -> Int = {
+  let end = page_up(get(ino).size)
+  let aside = set_aside(ino)
+  let missing = holes(ino) |> list.flat_map(((lo, hi)) => room.rest(aside, lo, int.min(hi, end)))
+  let past = aside |> list.fold(0, (sum, (lo, hi)) => sum + int.max(hi - int.max(lo, end), 0))
+  let shown = if missing == [] or not shares.any(shares.of_file(ino)) then 0 else missing |> list.fold(0, (sum, (lo, hi)) => sum + list.len(shown_in(ino, lo, hi)))
+  (end + past - list.fold(missing, 0, (sum, (lo, hi)) => sum + hi - lo)) / PAGE + shown
+}
+
+// The pages from from up to to that a mapping's frames have something in.
+fn shown_in(ino: Int, from: Int, to: Int) -> List[Int] =
+  shares.stretches_held(shares.of_file(ino), from, to) |> list.flat_map(((lo, hi)) =>
+    list.range(lo / PAGE, hi / PAGE) |> list.filter((k) => shares.read(shares.of_file(ino), k * PAGE, PAGE) != EMPTY))
 
 fn discard(ino: Int) -> Unit = {
   for name in names(ino) {
@@ -349,6 +414,8 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
     done = done + run
   }
   if shares.any(shares.of_file(ino)) then shares.wrote(shares.of_file(ino), at, src, from, count)
+  if at > n.size then passed_over(ino, n.size, at)
+  closed(ino, at, at + count)
   NODES[ino] = { ...n, size: int.max(n.size, at + count), mtime: now, ctime: now }
   turned(ino)
 }
@@ -362,7 +429,11 @@ fn unshared(ino: Int, now: Int) -> Unit = {
       var b = bytes.buf(n)
       frames.read(b, 0, f, n)
       let held = bytes.freeze(b)
-      if read(ino, k * frames.size(), n) != held then write(ino, k * frames.size(), held, 0, n, now)
+      let at = k * frames.size()
+      if read(ino, at, n) != held then for p in list.range(0, (n + PAGE - 1) / PAGE) {
+        let run = int.min(PAGE, n - p * PAGE)
+        if holes(ino) == [] or read(ino, at + p * PAGE, run) != bytes.slice(held, p * PAGE, p * PAGE + run) then write(ino, at + p * PAGE, held, p * PAGE, run, now)
+      }
     }
     frames.given(f)
   }
@@ -381,8 +452,13 @@ fn copied(from: Int, at: Int, to: Int, to_at: Int, count: Int, now: Int) -> Unit
     let there = to_at + done
     let run = int.min(int.min(chunk() - here % chunk(), chunk() - there % chunk()), count - done)
     let empty = hollow(from, src, here / chunk())
-    if empty and hollow(to, get(to), there / chunk()) then ()
-    else if empty and run == chunk() and there >= get(to).base then CHUNKS = map.remove(CHUNKS, to * 16777216 + there / chunk())
+    if empty and hollow(to, get(to), there / chunk()) then {
+      if there >= get(to).size then opened(to, there, there + run)
+    }
+    else if empty and run == chunk() and there >= get(to).base then {
+      CHUNKS = map.remove(CHUNKS, to * 16777216 + there / chunk())
+      opened(to, there, there + run)
+    }
     else {
       let some_of_it = read(from, here, run)
       write(to, there, some_of_it, 0, run, now)
@@ -396,27 +472,18 @@ fn copied(from: Int, at: Int, to: Int, to_at: Int, count: Int, now: Int) -> Unit
 
 var EMPTY: Bytes = bytes.zeros(4096)
 
-// Where from at on a file's next data begins, or its next hole, a page of zeros
-// counting as one; -1 when there is no such place before its end.
+// Where from at on a file's next data begins, or its next hole; -1 when there is
+// no such place before its end.
 fn next_part(ino: Int, at: Int, data: Bool) -> Int = {
-  let n = get(ino)
-  var cur = at
-  var found = -1
-  while found < 0 and cur < n.size {
-    let k = cur / chunk()
-    let start = cur / 4096 * 4096
-    if hollow(ino, n, k) then {
-      if data then cur = (k + 1) * chunk() else found = cur
-    }
-    else {
-      let full = match map.get(CHUNKS, ino * 16777216 + k) {
-        some(c) => bytes.slice(c, start % chunk(), start % chunk() + 4096) != EMPTY,
-        none => start < n.base,
-      }
-      if full == data then found = cur else cur = start + 4096
-    }
+  let size = get(ino).size
+  let shown = shares.any(shares.of_file(ino))
+  let gaps = holes(ino) |> list.filter(((_, hi)) => hi > at)
+    |> list.flat_map(((lo, hi)) => if shown then list.fold(shown_in(ino, lo, hi), [(lo, hi)], (left, k) => room.without(left, k * PAGE, k * PAGE + PAGE)) else [(lo, hi)])
+    |> list.filter(((lo, hi)) => hi > at and lo < size)
+  match list.first(gaps) {
+    none => if data then at else -1,
+    some((lo, hi)) => if lo > at then (if data then at else lo) else if not data then at else if hi < size then hi else -1,
   }
-  found
 }
 
 fn resize(ino: Int, size: Int, now: Int) -> Unit = {
@@ -436,6 +503,8 @@ fn resize(ino: Int, size: Int, now: Int) -> Unit = {
     drop_chunks(ino, first, n.size)
     if shares.any(shares.of_file(ino)) then shares.ends_at(shares.of_file(ino), size)
   }
+  if size > n.size then passed_over(ino, n.size, page_up(size)) else if holes(ino) != [] then put_holes(ino, room.without(holes(ino), page_up(size), page_up(n.size)))
+  if size < n.size then unpromised(ino, page_up(size), 9223372036854771712)
   NODES[ino] = { ...n, size: size, base: int.min(n.base, size), mtime: now, ctime: now }
 }
 
@@ -496,6 +565,9 @@ test "a copy of a file with holes has them too" {
   write(a, 200000, bytes.from_string("data"), 0, 4, 0)
   resize(a, 400000, 0)
   assert_eq((next_part(a, 0, true), next_part(a, 0, false), next_part(a, 200001, false), next_part(a, 210000, true)), (196608, 0, 200704, -1))
+  assert_eq(pages_of(a), 1)
+  closed(a, 4096, 12288)
+  assert_eq((next_part(a, 0, true), next_part(a, 4096, false), pages_of(a)), (4096, 12288, 3))
   copied(a, 0, b, 0, 400000, 0)
   assert_eq(get(b).size, 400000)
   assert_eq(bytes.to_string_lossy(read(b, 200000, 4)), "data")

@@ -166,7 +166,11 @@ effect fn read_some(d: Int, mut m: Buf, buf: Int, count: Int, at: Int) -> Int = 
   let v = state.desc(d)
   if v.kind < 0 or v.kind == state.path_kind() then -9
   else if v.kind == state.notice_kind() then notice_read(v, m, buf, count)
-  else if not user.takes(m, buf, count) then -14
+  else if not user.takes(m, buf, count) then {
+    // Of a file, as much as there is a place for.
+    let n = if v.kind == state.file_kind() then user.reach(m, buf, count, 3) else 0
+    if n == 0 then -14 else read_some(d, m, buf, n, at)!
+  }
   else if v.kind == state.file_kind() then {
     if not reads(v) then -9
     else {
@@ -628,8 +632,8 @@ fn node_of(d: Int) -> (Int, nodes.Node) = {
   else (100 + v.kind, { ...nodes.blank(nodes.character(), 432), nlink: 1, rdev: device(v) })
 }
 
-fn blocks(n: nodes.Node) -> Int =
-  if n.kind == nodes.directory() then 8 else if n.kind == nodes.symlink() then (if string.len(n.link) < 60 then 0 else 8) else (n.size + 4095) / 4096 * 8
+fn blocks(ino: Int, n: nodes.Node) -> Int =
+  if n.kind == nodes.directory() then 8 else if n.kind == nodes.symlink() then (if string.len(n.link) < 60 then 0 else 8) else if nodes.holes(ino) == [] and nodes.set_aside(ino) == [] then (n.size + 4095) / 4096 * 8 else nodes.pages_of(ino) * 8
 
 fn size_of(n: nodes.Node) -> Int = if n.kind == nodes.directory() then 4096 else if n.kind == nodes.symlink() then string.len(n.link) else n.size
 
@@ -655,7 +659,7 @@ fn stat_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   bytes.put_int(b, 32, n.rdev, I64Le)
   bytes.put_int(b, 48, size_of(n), I64Le)
   bytes.put_int(b, 56, 4096, I32Le)
-  bytes.put_int(b, 64, blocks(n), I64Le)
+  bytes.put_int(b, 64, blocks(ino, n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.mtime, n.ctime]) {
     bytes.put_int(b, 72 + k * 16, seconds_of(t), I64Le)
     bytes.put_int(b, 80 + k * 16, past_second(t), I64Le)
@@ -673,7 +677,7 @@ fn statx_bytes(ino: Int, n: nodes.Node) -> Bytes = {
   bytes.put_int(b, 28, n.kind + n.mode, U16Le)
   bytes.put_int(b, 32, shown_ino(ino), I64Le)
   bytes.put_int(b, 40, size_of(n), I64Le)
-  bytes.put_int(b, 48, blocks(n), I64Le)
+  bytes.put_int(b, 48, blocks(ino, n), I64Le)
   for (k, t) in list.enumerate([n.atime, n.ctime, n.ctime, n.mtime]) {
     bytes.put_int(b, 64 + k * 16, seconds_of(t), I64Le)
     bytes.put_int(b, 72 + k * 16, past_second(t), U32Le)

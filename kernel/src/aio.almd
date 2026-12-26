@@ -2,18 +2,22 @@
 // Linux's own asynchronous reads and writes (io_submit and its kin). Each is
 // done as it is submitted, and its result waits to be collected; a wait for a
 // descriptor to be ready stays until it is.
+import self.abi
 import self.files
 import self.maps
 import self.state
 import self.user
 
-type Done = { data: Int, block: Int, result: Int }
-
 type Waiting = { data: Int, block: Int, desc: Int, events: Int, tell: Int }
 
-type Context = { pid: Int, done: List[Done], waiting: List[Waiting] }
+// The results are in the ring, from the place the program or a call has read up
+// to (head, which is the guest's) up to tail.
+type Context = { space: Int, room: Int, tail: Int, waiting: List[Waiting] }
 
 var CONTEXTS: Map[Int, Context] = map.new()
+
+let MAGIC = 2701791393
+let HEADER = 32
 
 fn start() -> Unit = {
   CONTEXTS = map.new()
@@ -21,37 +25,55 @@ fn start() -> Unit = {
 
 fn any() -> Bool = map.len(CONTEXTS) > 0
 
-fn key(ctx: Int) -> Int = state.pid() * 4294967296 + ctx / 4096
+fn key(ctx: Int) -> Int = state.us().space * 4294967296 + ctx / 4096
 
-fn of(ctx: Int) -> Option[Context] = if ctx <= 0 or int.band(ctx, 4095) != 0 then none else map.get(CONTEXTS, key(ctx))
+fn found(ctx: Int) -> Option[Context] = map.get(CONTEXTS, key(ctx))
 
-// A context's number is the address of a page the library may look at for a
-// ring of results; it finds none there, and asks by system call.
-fn made(mut m: Buf, n: Int, at: Int) -> Int =
+fn of(m: Span, ctx: Int) -> Option[Context] = if ctx <= 0 or int.band(ctx, 4095) != 0 or not user.fits(m, ctx, HEADER) then none else found(ctx)
+
+// A context's number is the address of its ring of results, which a library may
+// read by itself.
+fn made(mut m: Buf, n: Int, at: Int) -> Int = {
+  let most = int.band(n, 4294967295)
   if not user.takes(m, at, 8) then -14
   // More than Linux could count the memory of, before more than it lets one have.
-  else if user.long(m, at) != 0 or int.band(n, 4294967295) == 0 or int.band(n, 4294967295) > 4194304 then -22
-  else if int.band(n, 4294967295) > 65536 then -11
+  else if user.long(m, at) != 0 or most == 0 or most > 4194304 then -22
+  else if most > 65536 then -11
   else {
-    let ctx = maps.map_memory(m, 0, 4096, 3, 34, -1, 0)
+    let size = user.page(HEADER + (int.max(most, 4) * 2 + 2) * 32)
+    let room = (size - HEADER) / 32
+    let ctx = maps.map_memory(m, 0, size, 3, 34, -1, 0)
     if ctx < 0 then ctx
     else {
-      CONTEXTS[key(ctx)] = { pid: state.pid(), done: [], waiting: [] }
+      maps.noted(ctx, ctx + size, (a) => { ...a, name: maps.RING })
+      CONTEXTS[key(ctx)] = { space: state.us().space, room: room, tail: 0, waiting: [] }
+      let _ = user.give(m, ctx, user.words([0, room, 0, 0, MAGIC, 1, 0, HEADER]))
       let _ = user.give_long(m, at, ctx)
       0
     }
   }
+}
 
-fn dropped(mut m: Buf, ctx: Int) -> Int =
-  if of(ctx) == none then -22
-  else {
+fn dropped(mut m: Buf, ctx: Int) -> Int = match of(m, ctx) {
+  none => -22,
+  some(c) => {
     CONTEXTS = map.remove(CONTEXTS, key(ctx))
-    maps.unmap(m, ctx, 4096)
-  }
+    maps.unmap(m, ctx, user.page(HEADER + c.room * 32))
+  },
+}
 
-fn ended(p: Int) -> Unit =
+// The ring was moved, and the context's number with it.
+fn moved(from: Int, to: Int) -> Unit = if any() then match found(from) {
+  some(c) => {
+    CONTEXTS = map.remove(CONTEXTS, key(from))
+    CONTEXTS[key(to)] = c
+  },
+  none => (),
+}
+
+fn ended(space: Int) -> Unit =
   if any() then {
-    CONTEXTS = map.filter(CONTEXTS, (_, c) => c.pid != p)
+    CONTEXTS = map.filter(CONTEXTS, (_, c) => c.space != space)
   }
 
 fn told(d: Int) -> Unit =
@@ -61,23 +83,20 @@ fn told(d: Int) -> Unit =
     state.came(state.object(v))
   }
 
-effect fn plain(mut m: Buf, op: Int, d: Int, buf: Int, n: Int, off: Int) -> Int = {
+effect fn plain(mut m: Buf, op: Int, d: Int, buf: Int, n: Int, off: Int) -> Int =
   if n <= 0 then 0
   else if op == 0 then files.read_some(d, m, buf, n, off)!
-  else if not user.fits(m, buf, n) then -14
   else {
-    let src = user.span(m, buf, buf + n)
-    files.write_some(d, src, 0, n, off)!
+    let there = if user.fits(m, buf, n) then n else if state.desc(d).kind == state.file_kind() then user.reach(m, buf, n, 2) else 0
+    if there == 0 then -14 else files.write_some(d, user.span(m, buf, buf + there), 0, there, off)!
   }
-}
 
 // The stretches of a vector one after another, up to the first that is not
 // done whole.
 effect fn pieces(mut m: Buf, d: Int, at: Int, n: Int, off: Int, writes: Bool) -> Int = {
   let op = if writes then 1 else 0
   var sum = 0
-  var k = if n < 0 or n > 1024 or not user.fits(m, at, n * 16) then n + 1 else 0
-  let unfit = k > n
+  var k = 0
   while k < n {
     let len = user.long(m, at + k * 16 + 8)
     let from = user.long(m, at + k * 16)
@@ -85,21 +104,64 @@ effect fn pieces(mut m: Buf, d: Int, at: Int, n: Int, off: Int, writes: Bool) ->
     sum = if r >= 0 then sum + r else if sum == 0 then r else sum
     k = if r < len then n else k + 1
   }
-  if n < 0 or n > 1024 then -22 else if unfit then -14 else sum
+  sum
 }
 
-fn finished(k: Int, d: Done) -> Unit = {
-  let c = map.get(CONTEXTS, k) ?? { pid: 0, done: [], waiting: [] }
-  CONTEXTS[k] = { ...c, done: c.done + [d] }
+fn beyond(at: Int, n: Int) -> Bool = at < 0 or at + n > abi.TASK_SIZE
+
+// What is wrong with a read or a write before it is begun.
+fn unfit(m: Span, op: Int, at: Int, n: Int, off: Int) -> Int = {
+  let each = if op < 7 or n < 0 or n > 1024 then [] else list.range(0, n)
+  if n < 0 or (op > 6 and n > 1024) then -22
+  else if op < 2 and beyond(at, n) then -14
+  else if op > 6 and not user.fits(m, at, n * 16) then -14
+  else if list.any(each, (k) => user.long(m, at + k * 16 + 8) < 0) then -22
+  else if list.any(each, (k) => beyond(user.long(m, at + k * 16), user.long(m, at + k * 16 + 8))) then -14
+  else if off < 0 then -22
+  else 0
 }
 
-fn waits_more(k: Int, w: Waiting) -> Unit = {
-  let c = map.get(CONTEXTS, k) ?? { pid: 0, done: [], waiting: [] }
-  CONTEXTS[k] = { ...c, waiting: c.waiting + [w] }
+fn put(ctx: Int, c: Context) -> Unit = {
+  CONTEXTS[key(ctx)] = c
+}
+
+fn head(m: Span, ctx: Int, c: Context) -> Int = user.word(m, ctx + 8) % c.room
+
+fn held(m: Span, ctx: Int, c: Context) -> Int = (c.tail - head(m, ctx, c) + c.room) % c.room
+
+fn finished(mut m: Buf, ctx: Int, data: Int, block: Int, result: Int) -> Unit = match found(ctx) {
+  some(c) => {
+    let next = (c.tail + 1) % c.room
+    let _ = user.give(m, ctx + HEADER + c.tail * 32, user.longs([data, block, result, 0]))
+    let _ = user.give_word(m, ctx + 12, next)
+    put(ctx, { ...c, tail: next })
+  },
+  none => (),
+}
+
+// What waits is looked at when a call asks for results, so while something does
+// the ring says that it is not to be read without one.
+fn waits_for(mut m: Buf, ctx: Int, still: List[Waiting]) -> Unit = match found(ctx) {
+  some(c) => {
+    let _ = user.give_word(m, ctx + 16, if still == [] then MAGIC else 0)
+    put(ctx, { ...c, waiting: still })
+  },
+  none => (),
+}
+
+fn waiting(ctx: Int) -> List[Waiting] = match found(ctx) {
+  some(c) => c.waiting,
+  none => [],
+}
+
+// Every result that may still come has a place in the ring.
+fn full(m: Span, ctx: Int) -> Bool = match found(ctx) {
+  some(c) => held(m, ctx, c) + list.len(c.waiting) >= c.room - 1,
+  none => false,
 }
 
 effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
-  if n < 0 or of(ctx) == none then -22
+  if n < 0 or of(m, ctx) == none then -22
   else {
     var count = 0
     var wrong = 0
@@ -117,9 +179,16 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
         else if tells and state.desc(tell).kind != state.event_kind() then wrong = if tell == 0 then -9 else -22
         else if not list.contains([0, 1, 2, 3, 5, 6, 7, 8], op) or user.long(m, block + 48) != 0 then wrong = -22
         else if (list.contains([0, 7], op) and ends == 1) or (list.contains([1, 8], op) and ends == 0) then wrong = -9
+        else if (op < 2 or op > 6) and unfit(m, op, user.long(m, block + 24), user.long(m, block + 32), user.long(m, block + 40)) != 0 then {
+          wrong = unfit(m, op, user.long(m, block + 24), user.long(m, block + 32), user.long(m, block + 40))
+        }
+        else if full(m, ctx) then wrong = -11
         else {
           let _ = user.give_word(m, block + 8, 0)
-          if op == 5 then waits_more(key(ctx), { data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell })
+          if op == 5 then {
+            let all = waiting(ctx) + [{ data: data, block: block, desc: state.desc_of(fd), events: user.at_u16(m, block + 24), tell: tell }]
+            waits_for(m, ctx, all)
+          }
           else {
             let d = state.desc_of(fd)
             let buf = user.long(m, block + 24)
@@ -127,7 +196,7 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
             let off = user.long(m, block + 40)
             // FSYNC, FDSYNC and NOOP have nothing left to do.
             let r = if op < 2 then plain(m, op, d, buf, size, off)! else if op > 6 then pieces(m, d, buf, size, off, op == 8)! else 0
-            finished(key(ctx), { data: data, block: block, result: r })
+            finished(m, ctx, data, block, r)
             told(tell)
             state.stir()
           }
@@ -141,18 +210,12 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
 
 fn ready(w: Waiting) -> Int = int.band(files.readiness(w.desc), int.bor(w.events, 24))
 
-fn waits_for(k: Int, still: List[Waiting]) -> Unit = {
-  let c = map.get(CONTEXTS, k) ?? { pid: 0, done: [], waiting: [] }
-  CONTEXTS[k] = { ...c, waiting: still }
-}
-
-fn settled(ctx: Int) -> Unit = match of(ctx) {
+fn settled(mut m: Buf, ctx: Int) -> Unit = match of(m, ctx) {
   some(c) if c.waiting != [] => {
     let came = c.waiting |> list.filter((w) => ready(w) != 0)
-    let still = c.waiting |> list.filter((w) => ready(w) == 0)
-    waits_for(key(ctx), still)
+    if came != [] then waits_for(m, ctx, c.waiting |> list.filter((w) => ready(w) == 0))
     for w in came {
-      finished(key(ctx), { data: w.data, block: w.block, result: ready(w) })
+      finished(m, ctx, w.data, w.block, ready(w))
       told(w.tell)
     }
   },
@@ -162,17 +225,23 @@ fn settled(ctx: Int) -> Unit = match of(ctx) {
 fn collected(mut m: Buf, ctx: Int, least: Int, most: Int, at: Int, timeout: Int) -> Int =
   if timeout != 0 and not user.fits(m, timeout, 16) then -14
   else {
-    settled(ctx)
+    settled(m, ctx)
     let wait = if timeout == 0 then some(-1) else user.time_at(m, timeout)
-    match (of(ctx), wait) {
+    match (of(m, ctx), wait) {
       (some(c), some(ns)) => if least < 0 or most < 0 or least > most then -22 else {
-        let n = int.min(list.len(c.done), most)
+        let n = int.min(held(m, ctx, c), most)
         let slept = if n >= least then 0 else state.pause(ns)
         if slept != 0 then slept
         else if not user.takes(m, at, n * 32) then -14
         else {
-          let _ = user.give(m, at, user.longs(list.take(c.done, n) |> list.flat_map((d) => [d.data, d.block, d.result, 0])))
-          CONTEXTS[key(ctx)] = { ...c, done: list.drop(c.done, n) }
+          let from = head(m, ctx, c)
+          for k in list.range(0, n) {
+            let one = ctx + HEADER + (from + k) % c.room * 32
+            let _ = user.give(m, at + k * 32, user.span(m, one, one + 32))
+          }
+          if n > 0 then {
+            let _ = user.give_word(m, ctx + 8, (from + n) % c.room)
+          }
           n
         }
       },
@@ -180,25 +249,24 @@ fn collected(mut m: Buf, ctx: Int, least: Int, most: Int, at: Int, timeout: Int)
     }
   }
 
-fn cancelled(m: Span, ctx: Int, block: Int) -> Int =
+fn cancelled(mut m: Buf, ctx: Int, block: Int) -> Int =
   if not user.fits(m, block, 64) then -14
-  else match of(ctx) {
+  else match of(m, ctx) {
     some(c) if list.any(c.waiting, (w) => w.block == block) => {
-      let still = c.waiting |> list.filter((w) => w.block != block)
-      let ends = c.waiting |> list.filter((w) => w.block == block)
-      waits_for(key(ctx), still)
-      for w in ends {
-        finished(key(ctx), { data: w.data, block: block, result: 0 })
+      waits_for(m, ctx, c.waiting |> list.filter((w) => w.block != block))
+      for w in c.waiting |> list.filter((w) => w.block == block) {
+        finished(m, ctx, w.data, block, 0)
       }
       -115
     },
     _ => -22,
   }
 
-test "results wait in the order they came" {
-  start()
-  finished(5, { data: 1, block: 10, result: 4 })
-  finished(5, { data: 2, block: 20, result: 5 })
-  let c = map.get(CONTEXTS, 5) ?? { pid: 0, done: [], waiting: [] }
-  assert_eq(c.done |> list.map((d) => d.data), [1, 2])
+test "a read or a write is refused before it is begun for what can be seen of it" {
+  let m = bytes.buf(0)
+  assert_eq(unfit(m, 0, 4096, 10, 0), 0)
+  assert_eq(unfit(m, 1, 4096, 10, -1), -22)
+  assert_eq(unfit(m, 0, 4096, -1, 0), -22)
+  assert_eq(unfit(m, 0, abi.TASK_SIZE, 1, 0), -14)
+  assert_eq(unfit(m, 7, 4096, 1025, 0), -22)
 }

@@ -70,6 +70,12 @@ fn stretches(object: Int, at: Int, count: Int) -> List[(Int, Int, Int)] = {
   out
 }
 
+// Where from from up to to the object has frames.
+fn stretches_held(object: Int, from: Int, to: Int) -> List[(Int, Int)] =
+  list.range(from / frames.size(), int.min((to + frames.size() - 1) / frames.size(), map.get(ENDS, object) ?? 0))
+    |> list.filter((k) => frame(object, k) != 0)
+    |> list.map((k) => (int.max(from, k * frames.size()), int.min(to, (k + 1) * frames.size())))
+
 // The object's bytes from at, where it has frames, over those in out at to.
 fn over(mut out: Buf, object: Int, at: Int, to: Int, count: Int) -> Unit =
   for (f, off, n) in stretches(object, at, count) {
