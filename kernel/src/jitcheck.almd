@@ -3,6 +3,7 @@ import self.frames
 import self.pages
 import self.jit
 import self.translate
+import datetime
 import io
 
 fn spot(k: Int) -> Int = 65536 + k * 8
@@ -49,7 +50,19 @@ fn label(k: Int) -> String =
   else if k == 35 then "reserved"
   else "v${(k - 36) / 2}.${if (k - 36) % 2 == 0 then "lo" else "hi"}"
 
-fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
+// The kernel's part when an instruction asks for the counter, as sched does it.
+// The translated code reads the clock itself, a moment earlier: its reading is
+// taken over if the clock did pass it between the two times, and only then.
+fn told(mut regs: Buf, theirs: Span, begin: Int, end: Int) -> Unit = {
+  if cpu.stop(regs) == cpu.counter_read() then {
+    let read = cpu.x(theirs, cpu.detail(regs))
+    let now = if begin <= read and read <= end then read else end
+    cpu.set_x(regs, cpu.detail(regs), now)
+    cpu.resume(regs)
+  }
+}
+
+effect fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
   var m = bytes.thaw(pages.fresh(0))
   pages.mark(m, 4096, 131072)
   for k in list.range(81920, 131072) {
@@ -80,13 +93,18 @@ fn chunk(lines: List[List[Int]], space: Int) -> (Int, Int, List[String]) = {
     cpu.store(theirs, spot(k), 4, list.get(nums, 0) ?? 0)
     // As the kernel does it: the registers are the first bytes of the memory.
     bytes.copy_from(theirs, got, 0, 0, cpu.size())
+    let begin = datetime.monotonic_ns()
     let ran = if base < 0 then 0 else jit.enter(space, theirs, theirs, cache, 1)
+    let end = datetime.monotonic_ns()
     if ran > 0 then bytes.copy_from(got, theirs, 0, 0, cpu.size())
     if ran == 0 then cpu.step(theirs, got)
     // A unit goes on past a branch forward to the end of the block it leads to,
     // so the same number of instructions is run one at a time.
     for _ in 0..<int.max(ran, 1) {
-      if cpu.stop(expected) == cpu.running() then cpu.step(m, expected)
+      if cpu.stop(expected) == cpu.running() then {
+        cpu.step(m, expected)
+        told(expected, got, begin, end)
+      }
     }
     if ran > 0 then {
       translated = translated + 1
@@ -122,7 +140,7 @@ effect fn main() -> Unit = {
       },
     }
     if list.len(group) >= 64 or (not going and group != []) then {
-      let (c, t, d) = chunk(group, space)
+      let (c, t, d) = chunk(group, space)!
       checked = checked + c
       translated = translated + t
       differ = differ + d

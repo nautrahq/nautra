@@ -31,6 +31,7 @@ import self.sysv
 import self.tickers
 import self.trace
 import self.user
+import self.vdso
 import self.vfs
 import datetime
 import env
@@ -243,6 +244,7 @@ fn leave_space(mut m: Buf) -> Bool = {
   } else {
     maps.emptied(m, s)
     state.drop_space(s)
+    vdso.forgotten(s)
     elsewhere.unstore(s)
     true
   }
@@ -1640,6 +1642,7 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       else {
         if now.state == state.waiting() then state.put_thread({ ...now, state: state.running() })
         pages.may_only_run(m, state.may_run(held))
+        vdso.told(m, held)
         let code = state.take_code(held)
         let before = code.ran + code.stepped
         let begin = datetime.monotonic_ns()
