@@ -98,6 +98,9 @@ fn through(ino: Int) -> Int = {
   if d.kind == state.dir_kind() then d.ino else ino
 }
 
+// What a descriptor's link in /proc is open on.
+fn shown_by(ino: Int) -> Int = state.desc(state.slot_of(procfs.pid_of(ino), procfs.entry_of(ino) - procfs.first_fd()) / 2).ino
+
 fn walk(from: Int, parts: List[String], follow: Bool, hops: Int) -> Result[Int, Int] = {
   var cur = from
   var ahead = parts
@@ -195,7 +198,7 @@ fn confined(base: Int, path: String, how: Int, follow: Bool) -> Result[Place, In
       else if next != 0 and node(next).kind == nodes.symlink() and (follow or rest != [] or slash) then {
         if asks(4) or (asks(2) and procfs.is(next) and procfs.pid_of(next) != 0) then wrong = 40
         else if magic(next) then {
-          if inside then wrong = 18
+          if inside or (asks(1) and not procfs.is(shown_by(next))) then wrong = 18
           else {
             last = { dir: cur, name: name, ino: next, slash: slash }
             cur = through(next)
@@ -234,37 +237,44 @@ fn located(from: Int, path: String, hops: Int) -> String = match place(from, pat
 
 fn at(path: String) -> Int = walk(nodes.root(), parts_of(path), true, 0) |> result.map(real) ?? 0
 
-fn mount_of(dir: Int) -> Option[(Mount, String)] = {
+fn mount_of(dir: Int) -> Option[Mount] = {
   var cur = dir
-  var tail = ""
-  var found: Option[(Mount, String)] = none
+  var found: Option[Mount] = none
   var going = MOUNTS != [] and not procfs.is(dir)
   while going {
     match list.find(list.reverse(MOUNTS), (m) => m.ino == cur) {
       some(m) => {
-        found = some((m, m.host + tail))
+        found = some(m)
         going = false
       },
       none => {
         let above = nodes.get(cur).up
-        if above == 0 or above == cur then going = false
-        else {
-          tail = "/" + nodes.name_in(above, cur) + tail
-          cur = above
-        }
+        if above == 0 or above == cur then going = false else cur = above
       },
     }
   }
   found
 }
 
+// The way from a mount down to a directory in it.
+fn way_down(top: Int, dir: Int) -> String = {
+  var cur = dir
+  var tail = ""
+  while cur != top {
+    let above = nodes.get(cur).up
+    tail = "/" + nodes.name_in(above, cur) + tail
+    cur = above
+  }
+  tail
+}
+
 fn frozen(dir: Int) -> Bool = procfs.is(dir) or (match mount_of(dir) {
-  some((m, _)) => m.readonly,
+  some(m) => m.readonly,
   none => false,
 })
 
 fn host_path(dir: Int, name: String) -> String = match mount_of(dir) {
-  some((m, path)) => if m.readonly then "" else path + "/" + name,
+  some(m) => if m.readonly or m.host == "" then "" else m.host + way_down(m.ino, dir) + "/" + name,
   none => "",
 }
 
@@ -324,6 +334,7 @@ fn unlink(dir: Int, name: String, directory: Bool, now: Int) -> Int = {
     let _ = nodes.detach(dir, name)
     nodes.put(ino, { ...nodes.get(ino), ctime: now })
     touched(dir, now)
+    if directory then nodes.keeps_up(ino, dir)
     if not directory then nodes.told(-1, "", ino, 4, 0)
     if not directory then nodes.told(dir, name, ino, 512, 0)
     nodes.forget(ino)
@@ -360,40 +371,59 @@ fn moved(a: Place, b: Place, now: Int) -> Unit = {
   nodes.told(-1, "", a.ino, 2048, 0)
 }
 
+fn other_mount(a: Int, b: Int) -> Bool =
+  procfs.is(a) != procfs.is(b) or (mount_of(a) |> option.map((m) => m.ino)) != (mount_of(b) |> option.map((m) => m.ino))
+
 fn rename(a: Place, b: Place, flags: Int, now: Int) -> Int = {
   let moving = node(a.ino)
   let dir = moving.kind == nodes.directory()
-  if (mount_of(a.dir) |> option.map(((m, _)) => m.ino)) != (mount_of(b.dir) |> option.map(((m, _)) => m.ino)) or procfs.is(a.dir) != procfs.is(b.dir) then 18
-  else if a.name == "" or b.name == "" then 16
+  let keeps = int.band(flags, 1) != 0
+  let swaps = int.band(flags, 2) != 0
+  let other = b.ino != 0 and is_dir(b.ino)
+  if a.name == "" then 16
+  else if b.name == "" then (if keeps then 17 else 16)
+  else if other_mount(a.dir, b.dir) then 18
   // Nothing is moved in /proc: what is there keeps its place.
   else if procfs.is(a.dir) and a.ino != 0 then (
     if procfs.fixed(a.dir) then 30 else if b.ino == 0 then 2 else if int.band(flags, 1) != 0 then 17 else if a.ino == b.ino then 0 else if procfs.pid_of(a.dir) != 0 then 1 else 13
   )
   else if frozen(a.dir) or frozen(b.dir) then 30
   else if a.ino == 0 then 2
-  else if held_back(a.dir, a.ino) != 0 then held_back(a.dir, a.ino)
-  else if not may(node(b.dir), 3) then 13
-  else if (a.slash or b.slash) and not dir then 20
-  else if int.band(flags, 1) != 0 and b.ino != 0 then 17
-  else if int.band(flags, 2) != 0 then {
-    if b.ino == 0 then 2
-    else {
-      let _ = nodes.detach(a.dir, a.name)
-      let _ = nodes.detach(b.dir, b.name)
-      nodes.attach(a.dir, a.name, b.ino)
-      nodes.attach(b.dir, b.name, a.ino)
-      moved(a, b, now)
-      moved(b, a, now)
-      0
-    }
-  }
-  else if a.ino == b.ino then 0
+  else if keeps and b.ino != 0 then 17
+  else if swaps and b.ino == 0 then 2
+  else if (swaps and b.slash and not other) or (not dir and (a.slash or (b.slash and not swaps))) then 20
+  // Neither may be above the other.
   else if dir and under(b.dir, a.ino) then 22
-  else if b.ino != 0 and dir and not is_dir(b.ino) then 20
-  else if b.ino != 0 and not dir and is_dir(b.ino) then 21
+  else if other and under(a.dir, b.ino) then (if swaps then 22 else 39)
+  else if a.ino == b.ino then 0
+  else if held_back(a.dir, a.ino) != 0 then held_back(a.dir, a.ino)
+  else if b.ino == 0 and not may(node(b.dir), 3) then 13
   else if b.ino != 0 and held_back(b.dir, b.ino) != 0 then held_back(b.dir, b.ino)
+  else if b.ino != 0 and not swaps and dir and not other then 20
+  else if b.ino != 0 and not swaps and not dir and other then 21
+  // One that goes to another directory has its way up written anew.
+  else if a.dir != b.dir and ((dir and not may(moving, 2)) or (swaps and other and not may(node(b.ino), 2))) then 13
   else if list.any(MOUNTS, (x) => x.ino == a.ino or x.ino == b.ino) then 16
-  else if b.ino != 0 and is_dir(b.ino) and nodes.count(b.ino) > 0 then 39
+  // Nothing is left behind to hide what lies below (RENAME_WHITEOUT), as on overlayfs.
+  else if int.band(flags, 4) != 0 then 22
+  else if swaps then {
+    let theirs = node(b.ino).nlink
+    let _ = nodes.detach(a.dir, a.name)
+    let _ = nodes.detach(b.dir, b.name)
+    if dir then nodes.put(a.ino, { ...nodes.get(a.ino), nlink: moving.nlink })
+    if other then nodes.put(b.ino, { ...nodes.get(b.ino), nlink: theirs })
+    nodes.attach(a.dir, a.name, b.ino)
+    nodes.attach(b.dir, b.name, a.ino)
+    for ino in [a.ino, b.ino] {
+      nodes.put(ino, { ...nodes.get(ino), ctime: now })
+    }
+    touched(a.dir, now)
+    touched(b.dir, now)
+    moved(a, b, now)
+    moved(b, a, now)
+    0
+  }
+  else if other and nodes.count(b.ino) > 0 then 39
   else {
     let from = host_path(a.dir, a.name)
     let to = host_path(b.dir, b.name)
@@ -626,11 +656,29 @@ fn furnished() -> Unit = {
   // The kernel can have huge pages, and has none of any size.
   let _ = directories("/sys/kernel/mm/hugepages")
   nodes.put(directories("/sys"), { ...nodes.get(directories("/sys")), mode: 365 })
+  // One processor, by itself in all it could share.
+  for (name, text) in [("online", "0"), ("possible", "0"), ("present", "0"), ("offline", ""), ("isolated", ""), ("kernel_max", "0")] {
+    let _ = add_file("/sys/devices/system/cpu/" + name, bytes.from_string(text + "\n"), 292)
+  }
+  for name in ["core_cpus", "core_siblings", "cluster_cpus", "package_cpus", "thread_siblings"] {
+    let _ = add_file("/sys/devices/system/cpu/cpu0/topology/" + name, bytes.from_string("1\n"), 292)
+    let _ = add_file("/sys/devices/system/cpu/cpu0/topology/" + name + "_list", bytes.from_string("0\n"), 292)
+  }
+  for (name, text) in [("core_id", "0"), ("physical_package_id", "0"), ("cluster_id", "-1")] {
+    let _ = add_file("/sys/devices/system/cpu/cpu0/topology/" + name, bytes.from_string(text + "\n"), 292)
+  }
   if nodes.child(nodes.root(), "tmp") == 0 then open_to_all(directories("/tmp"))
   for (path, text) in [("/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\tnautra\n"), ("/etc/hostname", "nautra\n"), ("/etc/resolv.conf", "nameserver 127.0.0.1\n")] {
     let _ = add_file(path, bytes.from_string(text), 420)
   }
+  own_mounts()
 }
+
+// The file systems that are not the image's.
+fn own_mounts() -> Unit =
+  for (path, readonly) in [("/dev", false), ("/dev/shm", false), ("/sys", true)] {
+    mount(directories(path), "", readonly)
+  }
 
 fn open_to_all(ino: Int) -> Unit = nodes.put(ino, { ...nodes.get(ino), mode: 1023 })
 

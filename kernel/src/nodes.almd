@@ -79,6 +79,7 @@ fn start() -> Unit = {
   HELD = []
   SEALS = map.new()
   HOLES = map.new()
+  ABOVE = map.new()
   NEXT = 2
   WATCHED = 0
   CHANGES = []
@@ -190,7 +191,7 @@ fn attach(dir: Int, name: String, ino: Int) -> Unit = {
   if node.kind == directory() then {
     NODES[ino] = { ...node, up: dir }
     add_links(dir, 1)
-  } else add_links(ino, 1)
+  } else NODES[ino] = { ...node, up: dir, nlink: node.nlink + 1 }
 }
 
 fn detach(dir: Int, name: String) -> Int = {
@@ -205,6 +206,15 @@ fn detach(dir: Int, name: String) -> Int = {
   } else add_links(ino, -1)
   ino
 }
+
+// The directory a removed one was in, which stays for as long as that is held.
+var ABOVE: Map[Int, Int] = map.new()
+
+fn keeps_up(ino: Int, dir: Int) -> Unit =
+  if get(ino).held > 0 then {
+    hold(dir)
+    ABOVE[ino] = dir
+  }
 
 fn hold(ino: Int) -> Unit = if has(ino) then {
   let node = get(ino)
@@ -226,6 +236,13 @@ fn forget(ino: Int) -> Unit = {
     KIDS = map.remove(KIDS, ino)
     put_holes(ino, [])
     put_holes(0 - ino, [])
+    match map.get(ABOVE, ino) {
+      some(dir) => {
+        ABOVE = map.remove(ABOVE, ino)
+        release(dir)
+      },
+      none => (),
+    }
     if map.len(SEALS) > 0 then SEALS = map.remove(SEALS, ino)
   }
 }
@@ -440,6 +457,13 @@ fn unshared(ino: Int, now: Int) -> Unit = {
 }
 
 // Whether the bytes of a file's chunk were never written, and read as zeros.
+// Someone reads the file: when that was is kept as relatime has it, at the first
+// time since it was changed and once a day.
+fn looked_at(ino: Int, now: Int) -> Unit = {
+  let n = get(ino)
+  if n.atime <= n.mtime or n.atime <= n.ctime or now - n.atime > 86400000000000 then NODES[ino] = { ...n, atime: now }
+}
+
 fn hollow(ino: Int, n: Node, k: Int) -> Bool = k * chunk() >= n.base and not map.contains(CHUNKS, ino * 16777216 + k) and not shares.any(shares.of_file(ino))
 
 // Bytes of one file to another, or to another place in it: what was never

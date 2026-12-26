@@ -2381,6 +2381,92 @@ def a_lock_and_other_waits_on_one_word():
 
 
 @check
+def signals_and_what_they_leave():
+    """Masks with the highest signal in them, a child's SIGCHLD, ignored signals, payloads and orphaned groups."""
+    said, some = [], {signal.SIGUSR1, signal.SIGRTMAX}
+    was = signal.pthread_sigmask(signal.SIG_BLOCK, some)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    none, soon = (ctypes.c_long * 1)(0), (ctypes.c_long * 2)(0, 1000)
+    number = 73 if os.uname().machine == "aarch64" else 271
+    libc.syscall(ctypes.c_long(number), ctypes.c_long(0), ctypes.c_long(0), soon, none, ctypes.c_long(8))
+    said.append(signal.pthread_sigmask(signal.SIG_BLOCK, []) >= some)
+    fd = libc.signalfd(-1, (ctypes.c_ulong * 1)((1 << 63) | (1 << 9)), 0o4000)
+    info = ctypes.create_string_buffer(struct.pack("<iiiiiiq", signal.SIGRTMAX, 77, -1, 0, os.getpid(), os.getuid(), 101), 128)
+    queue = 138 if number == 73 else 129
+    said.append(libc.syscall(ctypes.c_long(queue), ctypes.c_long(os.getpid()), ctypes.c_long(int(signal.SIGRTMAX)), info))
+    got = os.read(fd, 128)
+    said.append((struct.unpack_from("<Iii", got), struct.unpack_from("<iQ", got, 44)))
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCHLD])
+    pid = os.fork()
+    if pid == 0:
+        os._exit(3)
+    os.waitpid(pid, 0)
+    said += [signal.SIGCHLD in signal.sigpending(), (signal.sigtimedwait([signal.SIGCHLD], 1) or signal).si_status]
+    old = signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+    late = threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGUSR2))
+    late.start()
+    said.append(signal.sigtimedwait([signal.SIGUSR2], 0.4))
+    late.join()
+    signal.signal(signal.SIGUSR2, old)
+    signal.pthread_sigmask(signal.SIG_SETMASK, was)
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        lead = os.fork()
+        if lead == 0:
+            os.setpgid(0, 0)
+            member = os.fork()
+            if member == 0:
+                signal.signal(signal.SIGCONT, lambda *a: os.write(w, b"goes on "))
+                signal.signal(signal.SIGHUP, lambda *a: os.write(w, b"hung up "))
+                os.kill(os.getpid(), signal.SIGSTOP)
+                time.sleep(0.2)
+                os._exit(0)
+            os.waitpid(member, os.WUNTRACED)
+            os._exit(0)
+        os.waitpid(lead, 0)
+        os._exit(0)
+    os.close(w)
+    os.waitpid(pid, 0)
+    told = b""
+    while select.select([r], [], [], 5)[0]:
+        more = os.read(r, 99)
+        if not more:
+            break
+        told += more
+    return said + [sorted(told.split())]
+
+
+@check
+def names_that_change_places():
+    """renameat2: what it refuses, in what order, and what two directories that changed places are."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def rename(a, b, how=0):
+        r = libc.renameat2(-100, a.encode(), -100, b.encode(), how)
+        return errno.errorcode[ctypes.get_errno()] if r else "done"
+
+    said = []
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        os.makedirs("a/b/c")
+        os.mkdir("other")
+        open("f", "w").close()
+        os.link("f", "same")
+        said += [rename("a", "a/b", 2), rename("a/b", "a", 2), rename("a/b", "a"), rename("a", "a/b/c/d"), rename("a/b", "other/", 2), rename("f", "same", 2), rename("f", "same")]
+        said += [rename("a", "other/.", 1), rename("a", "other/."), rename("a", "other", 1), rename("a", "missing", 2), rename("a", "other", 3), rename("a", "other", 6), rename("f", "other"), rename("other", "f"), rename("f", "a/", 2)]
+        os.chdir("other")
+        said += [rename("../a", "../other", 2), os.getcwd() == d + "/a", os.path.isdir("../a/c"), os.stat("../a").st_nlink, os.stat("../other").st_nlink]
+        os.chdir(d)
+        for path in ("a/.", "a/..", "/"):
+            said.append(failure(os.rmdir, path))
+        os.chdir("/")
+    return said
+
+
+@check
 def what_a_unix_stream_joins():
     """Bytes of two messages are received as one, but not across files that came
     with one of them; files sent with no bytes are gone; an end that reads no more

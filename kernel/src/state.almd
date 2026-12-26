@@ -24,7 +24,7 @@ type Thread = { tid: Int, pid: Int, regs: Bytes, mask: Int, pending: Int, restor
 // between them is given below 0.
 type Pipe = { data: Bytes, readers: Int, writers: Int, room: Int, packets: List[Int] }
 
-type Info = { code: Int, pid: Int, uid: Int, value: Int }
+type Info = { err: Int, code: Int, pid: Int, uid: Int, value: Int }
 
 type Timer = { next: Int, every: Int, late: Int }
 
@@ -588,7 +588,7 @@ fn unstir(o: Int) -> Unit = {
 
 fn sig_bit(sig: Int) -> Int = int.bshl(1, sig - 1)
 
-fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { code: 0, pid: 0, uid: 0, value: 0 }
+fn info(who: Int, sig: Int) -> Info = map.get(INFOS, who * 64 + sig) ?? { err: 0, code: 0, pid: 0, uid: 0, value: 0 }
 
 // A signal of the later kind (32 and on) that came while one like it was waiting
 // waits behind it, with what it says; the earlier kind are one, however many came.
@@ -605,11 +605,22 @@ fn next_in_line() -> Unit =
     }
   }
 
+// One that goes on (SIGCONT) is no longer to stop.
+fn stops_undone(p: Int) -> Unit =
+  for t in threads_of(p) {
+    let q = thread(t)
+    if int.band(q.pending, STOPS) != 0 then THREADS[t] = { ...q, pending: int.band(q.pending, int.bnot(STOPS)) }
+  }
+
+// 19 to 22, as bits.
+let STOPS = 3932160
+
 fn raise_at(p: Int, sig: Int, what: Info) -> Unit = {
   let q = proc(p)
+  if sig == 18 then stops_undone(p)
   if q.pid != 0 and q.state != zombie() and sig >= 32 and is_waiting(p, sig) then LINE = LINE + [(p, sig, what)]
   else if q.pid != 0 and q.state != zombie() then {
-    let cleared = if sig == 18 then int.band(q.pending, int.bnot(int.bor(sig_bit(19), int.bor(sig_bit(20), int.bor(sig_bit(21), sig_bit(22)))))) else q.pending
+    let cleared = if sig == 18 then int.band(q.pending, int.bnot(STOPS)) else q.pending
     PROCS[p] = { ...q, pending: int.bor(cleared, sig_bit(sig)) }
     INFOS[p * 64 + sig] = what
     stir()

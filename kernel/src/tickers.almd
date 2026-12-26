@@ -39,7 +39,7 @@ fn work_due() -> Unit =
     let now = worked(p, k % 4)
     if t.next <= now then {
       if t.every > 0 then WORK[k] = { ...t, next: t.next + (1 + (now - t.next) / t.every) * t.every } else WORK = map.remove(WORK, k)
-      state.raise_at(p.pid, if k % 4 == 1 then 26 else 27, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p.pid, if k % 4 == 1 then 26 else 27, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     }
   }
 
@@ -51,10 +51,10 @@ fn over_limit() -> Unit = {
   let (soft, hard) = (list.first(own) ?? -1, list.get(own, 1) ?? -1)
   let seconds = worked(p, 2) / 1000000000
   if own != [] and p.state != state.zombie() then {
-    if hard >= 0 and seconds >= int.max(hard, 1) then state.raise_at(p.pid, 9, { code: 128, pid: 0, uid: 0, value: 0 })
+    if hard >= 0 and seconds >= int.max(hard, 1) then state.raise_at(p.pid, 9, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     else if soft >= 0 and seconds >= int.max(soft, 1) then {
       aside.put(aside.limits(), p.pid, [int.max(soft, 1) + 1] + list.drop(own, 1))
-      state.raise_at(p.pid, 24, { code: 128, pid: 0, uid: 0, value: 0 })
+      state.raise_at(p.pid, 24, { err: 0, code: 128, pid: 0, uid: 0, value: 0 })
     }
   }
 }
@@ -157,7 +157,7 @@ fn made_due() -> Unit =
         let over = if waits then t.over + times else times - 1
         TICKERS[k] = { ...t, next: if t.every > 0 then t.next + times * t.every else 0, over: over }
         if t.notify != 1 then {
-          let what = { code: -2, pid: t.id, uid: int.min(over, 2147483647), value: t.value }
+          let what = { err: 0, code: -2, pid: t.id, uid: int.min(over, 2147483647), value: t.value }
           if t.notify == 4 then state.raise_on(t.tid, t.sig, what) else state.raise_at(t.pid, t.sig, what)
         }
       },
