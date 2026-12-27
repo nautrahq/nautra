@@ -3,19 +3,18 @@ title: Build, ship and run WebAssembly workloads
 description: Build, ship and run WebAssembly workloads, with exactly what you grant them.
 template: splash
 hero:
-  title: Build, ship and run WebAssembly workloads
-  tagline: With exactly what you grant them. A workload starts with nothing, and the run line is the whole policy.
+  title: Run Linux apps on WebAssembly
+  tagline: In a browser tab, with no server behind it. Or from a terminal, with exactly what you grant.
   image:
-    alt: The Nautra nautilus
-    light: ../../assets/brand/nautra-symbol.svg
-    dark: ../../assets/brand/nautra-symbol-dark.svg
+    html: |
+      <video class="in-a-tab" src="/wordpress-in-a-tab.mp4" poster="/wordpress-in-a-tab.jpg" width="720" height="720" autoplay muted loop playsinline controls aria-label="WordPress starts in a browser tab, the network is cut, and a post is still published"></video>
   actions:
-    - text: Quick start
-      link: /get-started/quickstart/
+    - text: Open WordPress in a tab
+      link: https://sandbox-wordpress.nautra.dev/
       icon: right-arrow
       variant: primary
-    - text: Try it in the browser
-      link: /playground/
+    - text: Quick start
+      link: /get-started/quickstart/
       variant: secondary
     - text: GitHub
       link: https://github.com/nautrahq/nautra
@@ -24,6 +23,25 @@ hero:
 ---
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## In a browser tab
+
+The server runs in the tab. Nautra translates the image's arm64 code to
+WebAssembly as it runs, so nothing in it is rebuilt. Once it is up, cut the
+network and it keeps working.
+
+<CardGrid>
+	<LinkCard title="WordPress" description="PHP and SQLite. Log in and publish a post." href="https://sandbox-wordpress.nautra.dev/" />
+	<LinkCard title="Rails" description="Ruby and SQLite. Add, edit and delete a talk." href="https://sandbox-rails.nautra.dev/" />
+	<LinkCard title="Django" description="Python and SQLite. The admin, with a list of books." href="https://sandbox-django.nautra.dev/" />
+	<LinkCard title="Next.js" description="Node.js and SQLite. A to-do list." href="https://sandbox-nextjs.nautra.dev/" />
+</CardGrid>
+
+These need Chrome or Edge on a computer. The first visit downloads 31 to 87 MB,
+and starting takes 15 to 35 seconds. To type commands instead, open the
+[playground](/playground/), a Linux shell in the tab.
+
+## From a terminal
 
 ```text
 $ nautra build -t upper:v1 .
@@ -93,8 +111,6 @@ Docker's meaning; what cannot be is refused with the reason.
 ## Where to start
 
 <CardGrid>
-	<LinkCard title="Playground" description="Nautra in this browser: a Linux shell, with nothing to install." href="/playground/" />
-	<LinkCard title="WordPress, Rails, Django and Next.js in a tab" description="Linux images as they are, each at a link. Chrome or Edge, on a computer." href="https://sandbox.nautra.dev/" />
 	<LinkCard title="Install" description="A release, the container image, or from source." href="/get-started/install/" />
 	<LinkCard title="Quick start" description="Run a workload, grant it things, package it, publish it." href="/get-started/quickstart/" />
 	<LinkCard title="Coming from Docker" description="Each command and option you know, what nautra has for it, and what a container does that a workload here cannot." href="/guides/coming-from-docker/" />
