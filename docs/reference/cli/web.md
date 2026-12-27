@@ -70,9 +70,9 @@ Over https, or on `localhost`, which browsers want for a service worker. Paths
 under `/__nautra/` are the page's.
 
 **Who can open it.** A browser with WebAssembly's JSPI: Chrome and Firefox
-on a computer have been tried, and Edge is built on what Chrome is. The page says so in one that has not. It speaks
-English, Japanese and Chinese, and passes the choice to the application as
-`Accept-Language`.
+on a computer have been tried, and Edge is built on what Chrome is. The page
+says so in one that has not. It speaks English, Japanese and Chinese, and
+passes the choice to the application as `Accept-Language`.
 
 **What it holds.** Everything in the image can be read by anyone who can open
 the site, so an image with a secret in it is not for this; neither is a
