@@ -9,6 +9,10 @@ Of the memory it is the middle one: now and then a turn takes much less.
 What looks slower is measured again, with more turns, before it is called so.
 kernel/check/speed.txt names what is to be slower, with the reason.
 
+Less than about a tenth of the processor time cannot be told from chance, however
+many turns there are: python that makes no system call took from 0.96 to 1.09 times
+as long on one x86-64 machine with kernels built of neighbouring commits.
+
 start    a guest that does nothing.
 first    python, with none of it translated yet. (The kernel is: a release has it
          compiled in, and what is built here has not.)
@@ -29,7 +33,7 @@ parser.add_argument("before", help="the nautra to be compared with")
 parser.add_argument("--only", default="")
 parser.add_argument("--turns", type=int, default=5)
 parser.add_argument("--more", type=int, default=10, help="turns for what looks slower")
-parser.add_argument("--cpu", type=float, default=1.1, help="how many times the processor time is too much")
+parser.add_argument("--cpu", type=float, default=1.15, help="how many times the processor time is too much")
 parser.add_argument("--time", type=float, default=1.3, help="the same of the time that passes, which is less steady")
 parser.add_argument("--memory", type=float, default=1.15)
 parser.add_argument("--report", default="")

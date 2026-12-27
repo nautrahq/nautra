@@ -25,7 +25,7 @@ Every row has to hold, or the change waits.
 | Disk full | the guest is told, and goes on when there is room | `scripts/hard_times.py` |
 | Many at once | 16 guests side by side each have their own answer | `scripts/hard_times.py` |
 | Upgraded | what the last release kept is used, and going back to it works | `scripts/hard_times.py` |
-| Speed | none of ten kinds of work takes more than 1.1 times the processor time, 1.3 times the time or 1.15 times the memory: not of the commit before, and not of the last release | `scripts/speed.py` |
+| Speed | none of ten kinds of work takes more than 1.15 times the processor time or the memory, or 1.3 times the time: not of the commit before, and not of the last release | `scripts/speed.py` |
 
 A change that is to be slower says so in `kernel/check/speed.txt`, with the
 reason.
