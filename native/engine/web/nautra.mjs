@@ -568,6 +568,8 @@ export async function createLinux({ write = () => {}, output, shelf, layers, arg
       const k = layers.findIndex((l) => l.name === name && l.read);
       return BigInt(k);
     },
+    // What a page keeps of a folder it takes whole.
+    file_put: () => -38n,
     layer_size: (id) => BigInt(layers[Number(id)]?.size ?? -1),
     layer_read: suspending(async (id, out, to, from, count) => {
       const layer = layers[Number(id)];

@@ -12,3 +12,5 @@ mod trees;
 mod beneath;
 #[path = "../../../native/engine/pack.rs"]
 mod pack;
+#[path = "../../../native/engine/in_place.rs"]
+mod in_place;

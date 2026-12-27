@@ -42,6 +42,16 @@ Releases before this file was started are described on the
   ran, and was killed in a smaller container: nautra compiled its kernel for runs
   with a deadline then. It is compiled in the release now, as the one for runs
   with none was.
+- **A database under `-v` could lose what it had committed** when nautra was
+  killed. A file that was changed anywhere but at its end was emptied and
+  written again whole, at each `fsync`, and a kill in the middle left it short:
+  SQLite in WAL mode went back hundreds of transactions. Only the parts that
+  changed are written now, where they are. SQLite commits about seven times as
+  fast for it. `fsync` also waits for this machine's own, and says so when the
+  disk is full or refuses.
+- A Linux guest could crash, or never end, when a file of the translated code
+  nautra keeps had been damaged on the disk, and so could each run after it.
+  What is damaged is now passed over and made again.
 - **Linux guests start in Firefox every time.** Some starts of a large
   application failed there, at a different place each time. An application is
   also told that it is Firefox that asks: the editor of WordPress goes by it.

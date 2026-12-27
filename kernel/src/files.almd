@@ -456,7 +456,9 @@ effect fn write_some(d: Int, src: Span, from: Int, count: Int, at: Int) -> Int =
         nodes.write(v.ino, to, src, from, count, state.now())
         if at < 0 then moved(d, to + count)
         told(v, 2)
-        count
+        // O_DSYNC, which O_SYNC has in it.
+        let r = if int.band(v.flags, 4096) != 0 then vfs.synced(v.ino)! else 0
+        if r < 0 then r else count
       }
     }
   }

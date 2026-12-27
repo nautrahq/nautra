@@ -934,7 +934,7 @@ fn shown_goes(mut m: Buf, s: Int, of: Int) -> Unit = {
     let ino = inode_of(r.object)
     if r.writes and ino != 0 and (of == 0 or of == ino) then {
       stored(m, r)
-      nodes.changed(ino, 0)
+      nodes.changed(ino, r.off, int.min(r.off + r.size, length(r.object)))
     }
   }
 }
@@ -945,7 +945,7 @@ fn synced(mut m: Buf, at: Int, len: Int, flags: Int) -> Int = {
   for r in state.space(state.us().space).regions {
     if r.at < at + user.page(len) and at < r.at + r.size then {
       stored(m, r)
-      if r.writes and inode_of(r.object) != 0 then nodes.changed(inode_of(r.object), 0)
+      if r.writes and inode_of(r.object) != 0 then nodes.changed(inode_of(r.object), r.off, int.min(r.off + r.size, length(r.object)))
     }
   }
   if busy then -16 else if there(m, at, at + user.page(len)) then 0 else abi.ENOMEM

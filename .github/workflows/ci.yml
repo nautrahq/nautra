@@ -460,6 +460,39 @@ jobs:
       - name: The same without the network has to fail
         run: "! python3 scripts/real_use.py target/nautra --only apt --no-network"
 
+  hard-times:
+    name: hard-times (${{ matrix.os }})
+    needs: scope
+    if: needs.scope.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The musl target and its C compiler
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - run: bash scripts/install-almide.sh
+      - name: Built as a release is
+        run: .tools/almide/almide build src/main.almd --release --target-cpu portable --target linux-musl -o target/nautra
+      - name: The release before
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p target/before
+          tag=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          NAUTRA_INSTALL_DIR="$PWD/target/before" sh scripts/install.sh "$tag"
+          target/before/nautra --version
+      - name: Killed, damaged, full, many at once, and after another release
+        run: python3 scripts/hard_times.py target/nautra --older target/before/nautra
+
   kernel-cpu:
     needs: scope
     if: needs.scope.outputs.engine == 'true'
