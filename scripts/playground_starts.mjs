@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 
 const site = resolve(process.argv[2] ?? "site/public/playground");
 const asked_for = process.argv.slice(3);
-// "unchained" runs it the way WebKit does: no tail call from one translated region to the next.
+// "unchained" runs it the way WebKit and Firefox do: no tail call from one translated region to the next.
 const chain = !asked_for.includes("unchained");
 // "ruby" starts the image the playground starts with ?image=ruby.
 const ruby = asked_for.includes("ruby");
