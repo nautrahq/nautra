@@ -29,6 +29,7 @@ word for it.
 | `src/reference.almd` | image names `[registry/]name[:tag][@digest]` |
 | `src/oci.almd` | OCI wire types, with their wire names |
 | `src/store.almd` | the local store, an OCI image layout |
+| `src/saved.almd` | `nautra load`: the archive `docker save` writes, read once from a pipe into the store |
 | `src/image.almd` | Nautrafile, building an image, what an image asks for |
 | `src/registry.almd` | OCI Distribution: pull, push, authentication |
 | `src/credentials.almd` | registry logins: `auth.json`, one login to a registry, written readable by its owner alone |

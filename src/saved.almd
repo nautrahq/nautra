@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// Images as `docker save` (and `podman save`) writes them: a tar archive whose
+// manifest.json says, for each image, which file is its config, which are its
+// layers and what it is called.
+//
+// The archive is read once, front to back, and one file of it is held at a
+// time, so it can come through a pipe and be larger than memory. manifest.json
+// is last, so each file goes into the store as it comes, and what no image
+// named is taken out again.
+
+import fs
+import hex
+import json
+import path
+import zlib
+import self.oci
+import self.reference
+import self.store
+import self.tar
+
+local let CONFIG = "application/vnd.oci.image.config.v1+json"
+
+local let LAYER = "application/vnd.oci.image.layer.v1.tar"
+
+// The most one file of the archive may hold: what a pull takes for one blob.
+local let MOST_FILE = 1073741824
+
+local let NAMES = "manifest.json"
+
+local let NOT_SAVED = "this is not an image as `docker save` writes one"
+
+type File = { digest: String, size: Int, kind: String }
+
+type Head = { name: String, size: Int, kind: String, link: String }
+
+type Image = { config: String, layers: List[String], names: List[String] }
+
+type Loaded = { names: List[String], stored: oci.Descriptor }
+
+local fn text(head: Bytes, from: Int, width: Int) -> String = {
+  let field = bytes.to_string_lossy(bytes.slice(head, from, from + width))
+  (string.split_once(field, "\u{0}") |> option.map(((before, _)) => before)) ?? field
+}
+
+local fn number(head: Bytes, from: Int, width: Int) -> Int! =
+  int.parse_radix(string.trim(text(head, from, width)), 8) |> result.map_err((_) => NOT_SAVED)
+
+// One header, or none for the block of zeros that ends an archive. Its checksum
+// is what tells an archive from anything else that was sent here.
+fn head_of(block: Bytes) -> Head? ! = {
+  let all = bytes.to_list(block)
+  if list.all(all, (b) => b == 0) then ok(none) else {
+    let blanked = (all |> list.take(148)) + list.repeat(32, 8) + (all |> list.drop(156))
+    guard number(block, 148, 8)! == list.sum(blanked) else err(NOT_SAVED)
+    let front = text(block, 345, 155)
+    let name = text(block, 0, 100)
+    ok(some(Head {
+      name: string.strip_prefix(if string.starts_with(text(block, 257, 5), "ustar") and front != "" then "${front}/${name}" else name, "./") ?? name,
+      size: number(block, 124, 12)!,
+      kind: text(block, 156, 1),
+      link: text(block, 157, 100),
+    }))
+  }
+}
+
+// How a layer is compressed, by how it begins.
+local fn compressed(data: Bytes) -> String = {
+  let magic = hex.encode(bytes.slice(data, 0, int.min(4, bytes.len(data))))
+  if string.starts_with(magic, "1f8b") then "+gzip" else if magic == "28b52ffd" then "+zstd" else ""
+}
+
+local fn is_tar(data: Bytes) -> Bool = bytes.len(data) >= tar.BLOCK and text(data, 257, 5) == "ustar"
+
+fn images(names: String) -> List[Image]! = {
+  let doc = json.parse(names) |> result.map_err((e) => "${NOT_SAVED}: its ${NAMES} is not JSON: ${e}")!
+  let texts = (v: Value, key: String) => (value.get_array(v, key) ?? []) |> list.filter_map((item) => value.as_string(item)?)
+  let all = value.as_array(doc) |> result.map_err((_) => "${NOT_SAVED}: its ${NAMES} is not a list")!
+  ok(all |> list.map((v) => Image { config: value.get_string(v, "Config") ?? "", layers: texts(v, "Layers"), names: texts(v, "RepoTags") }))
+}
+
+// The file another name of the archive leads to: older Dockers write a layer
+// two images share once, and a link to it.
+local fn linked(from: String, to: String) -> String = match string.strip_prefix(to, "../") {
+  some(beside) => beside,
+  none => path.join(path.dirname(from), to),
+}
+
+local fn file_of(files: Map[String, File], links: Map[String, String], name: String) -> File! =
+  match map.get(files, map.get(links, name) ?? name) {
+    some(f) => ok(f),
+    none => err("the archive names ${oci.printable(name)} and does not hold it"),
+  }
+
+local effect fn name_all(store_dir: String, images: List[Image], files: Map[String, File], links: Map[String, String], wanted: String) -> List[Loaded] = {
+  var done: List[Loaded] = []
+  for one in images {
+    let called = if list.is_empty(one.names) then "an image with no name" else oci.printable(list.join(one.names, ", "))
+    guard not list.is_empty(one.names) else err("the archive holds an image with no name: save it by its name, `docker save NAME:TAG`, not by its id")!
+    let keys = one.names |> list.map((n) => reference.parse(n) |> result.map(reference.key))
+    let config = file_of(files, links, one.config) |> result.map_err((e) => "${called}: ${e}")!
+    let layers = one.layers |> list.map((l) => file_of(files, links, l) |> result.map_err((e) => "${called}: ${e}")!)!
+    let doc = json.parse(bytes.to_string_lossy(store.read_blob(store_dir, config.digest)!)) |> result.map_err((e) => "${called}: its config is not JSON: ${e}")!
+    let architecture = value.get_string(doc, "architecture") ?? ""
+    guard architecture == wanted else err("${called}: ${oci.built_for(architecture, wanted)}")!
+    guard not list.is_empty(layers) else err("${called}: it has no layers, so there is nothing in it")!
+    let manifest = oci.Manifest {
+      schemaVersion: 2,
+      mediaType: some(oci.MANIFEST),
+      config: store.descriptor(CONFIG, config.digest, config.size),
+      layers: layers |> list.map((f) => store.descriptor("${LAYER}${f.kind}", f.digest, f.size)),
+    }
+    let stored = store.put(store_dir, oci.MANIFEST, bytes.from_string(json.stringify(oci.Manifest.encode(manifest))))!
+    for key in keys { store.set_ref(store_dir, key!, stored)! }
+    done = done + [Loaded { names: keys |> list.filter_map((k) => k?), stored: stored }]
+  }
+  done
+}
+
+// Reads an archive into the store and names its images. `take` hands over the
+// next so many bytes of it, and no fewer.
+effect fn load(store_dir: String, wanted: String, take: (Int) -> Result[Bytes, String]) -> List[Loaded] = {
+  var fresh: List[String] = []
+  var files: Map[String, File] = map.new()
+  var links: Map[String, String] = map.new()
+  var names = ""
+  var reading = true
+  var failed = ""
+  while reading {
+    match next(take) {
+      err(e) => {
+        failed = if map.is_empty(files) then "nothing came to load: `docker save NAME | nautra load`, or -i FILE" else e
+        reading = false
+      },
+      ok(none) => { reading = false },
+      ok(some((head, data))) => match head.kind {
+        "" | "0" | "7" => if head.name == NAMES then { names = bytes.to_string_lossy(data) } else {
+          if string.starts_with(head.name, "blobs/sha256/") and store.digest_of(data) != "sha256:${path.basename(head.name)}" then {
+            failed = "${oci.printable(head.name)} does not hold what its name says; refusing the archive"
+            reading = false
+          } else {
+            // A layer comes as the plain tar it is from a Docker that keeps them
+            // unpacked. A site made of it is downloaded, by everyone who opens
+            // it, so it is kept compressed, at about a third.
+            let kept = if is_tar(data) then zlib.gzip(data)! else data
+            let digest = store.digest_of(kept)
+            if not store.has_blob(store_dir, digest)! then { fresh = fresh + [digest] }
+            let _ = store.put_blob(store_dir, kept)!
+            files = map.set(files, head.name, File { digest: digest, size: bytes.len(kept), kind: compressed(kept) })
+          }
+        },
+        "1" | "2" => { links = map.set(links, head.name, linked(head.name, head.link)) },
+        _ => (),
+      },
+    }
+  }
+  let done: Result[List[Loaded], String] = if failed != "" then err(failed) else match images(names) {
+    ok(all) => name_all(store_dir, all, files, links, wanted),
+    err(e) => err(if names == "" then "${NOT_SAVED}: it has no ${NAMES}" else e),
+  }
+  // What came with an image and is not of it, or came to nothing.
+  let left = store.unreached(store_dir)!
+  for digest in fresh {
+    if list.contains(left, string.strip_prefix(digest, "sha256:") ?? digest) then { let _ = fs.remove(store.blob_path(store_dir, digest)) }
+  }
+  done!
+}
+
+local effect fn next(take: (Int) -> Result[Bytes, String]) -> Option[(Head, Bytes)] = {
+  let block = take(tar.BLOCK) |> result.map_err((_) => "the archive ends before it is whole")!
+  match head_of(block)! {
+    none => none,
+    some(head) => {
+      let size = if head.kind == "" or head.kind == "0" or head.kind == "7" or head.kind == "x" or head.kind == "g" or head.kind == "L" or head.kind == "K" then head.size else 0
+      guard size >= 0 and size <= MOST_FILE else err("${oci.printable(head.name)} is said to be ${size} bytes, more than nautra takes for one file (${MOST_FILE}); refusing it")!
+      let data = take(size) |> result.map_err((_) => "the archive ends before it is whole")!
+      let _ = take((tar.BLOCK - size % tar.BLOCK) % tar.BLOCK) |> result.map_err((_) => "the archive ends before it is whole")!
+      some((head, data))
+    },
+  }
+}
+
+local fn member(name: String, data: Bytes) -> tar.Entry = tar.Entry { name: name, data: data, dir: false }
+
+// Hands over an archive as a pipe does, so many bytes at a time.
+local effect fn from(entries: List[tar.Entry]) -> (Int) -> Result[Bytes, String] = {
+  let whole = tar.archive(entries, 0)!
+  var at = 0
+  (n) => {
+    let begun = at
+    at = at + n
+    if at > bytes.len(whole) then err("the end") else ok(bytes.slice(whole, begun, at))
+  }
+}
+
+local fn config_for(architecture: String) -> Bytes = bytes.from_string("{\"architecture\":\"${architecture}\",\"os\":\"linux\",\"config\":{\"Cmd\":[\"true\"]}}")
+
+local fn listing(config: String, layers: String, names: String) -> tar.Entry =
+  member(NAMES, bytes.from_string("[{\"Config\":\"${config}\",\"RepoTags\":${names},\"Layers\":${layers}}]"))
+
+test "an image Docker saved is stored under its names, and nothing else of the archive is" {
+  let dir = fs.create_temp_dir("nautra-saved")!
+  let store_dir = path.join(dir, "store")
+  fs.mkdir_p(path.join(path.join(store_dir, "blobs"), "sha256"))!
+  fs.write_text(path.join(store_dir, "index.json"), "{\"schemaVersion\":2,\"manifests\":[]}")!
+  let config = config_for("arm64")
+  let layer = tar.archive([member("etc/a", bytes.from_string("a"))], 0)!
+  let blob = (data: Bytes) => "blobs/sha256/${string.replace(store.digest_of(data), "sha256:", "")}"
+  let got = load(store_dir, "arm64", from([member(blob(layer), layer), member(blob(config), config), member("index.json", bytes.from_string("{}")), listing(blob(config), "[\"${blob(layer)}\"]", "[\"my-app:latest\",\"localhost:5000/you/my-app:v1\"]")])!)!
+  assert_eq(got |> list.flat_map((one) => one.names), ["my-app:latest", "localhost:5000/you/my-app:v1"])
+  let m = store.read_manifest(store_dir, (store.resolve(store_dir, "my-app:latest")! |> option.map((d) => d.digest)) ?? "")!
+  assert(oci.is_linux(m))
+  assert_eq(m.layers |> list.map((l) => l.mediaType), ["${LAYER}+gzip"])
+  assert_eq(m.layers |> list.map((l) => zlib.gunzip(store.read_blob(store_dir, l.digest)!)!), [layer])
+  assert_eq(store.read_blob(store_dir, m.config.digest)!, config)
+  assert_eq(store.unreached(store_dir)!, [])
+  // As Docker wrote them before its version 25: a directory for each layer, and
+  // a link where two images share one.
+  let old = load(store_dir, "arm64", from([member("c.json", config), member("abc/layer.tar", layer), listing("c.json", "[\"abc/layer.tar\"]", "[\"old:1\"]")])!)!
+  assert_eq(old |> list.map((one) => one.stored.digest), got |> list.map((one) => one.stored.digest))
+  fs.remove_all(dir)!
+}
+
+test "an archive that is not whole, not an image or not for this kernel leaves nothing behind" {
+  let dir = fs.create_temp_dir("nautra-saved")!
+  let store_dir = path.join(dir, "store")
+  fs.mkdir_p(path.join(path.join(store_dir, "blobs"), "sha256"))!
+  fs.write_text(path.join(store_dir, "index.json"), "{\"schemaVersion\":2,\"manifests\":[]}")!
+  let config = config_for("amd64")
+  let why = (entries: List[tar.Entry]) => match load(store_dir, "arm64", from(entries)!) {
+    ok(_) => "loaded",
+    err(e) => e,
+  }
+  assert(string.contains(why([member("c.json", config), member("l.tar", config), listing("c.json", "[\"l.tar\"]", "[\"my-app:latest\"]")]), "docker build --platform linux/arm64"))
+  assert(string.contains(why([member("c.json", config_for("arm64")), listing("c.json", "[\"l.tar\"]", "[\"my-app:latest\"]")]), "does not hold it"))
+  assert(string.contains(why([member("c.json", config), listing("c.json", "[]", "null")]), "no name"))
+  assert(string.contains(why([member("blobs/sha256/${string.repeat("0", 64)}", config)]), "does not hold what its name says"))
+  assert(string.contains(why([member("a", config)]), "no manifest.json"))
+  assert(string.contains(match load(store_dir, "arm64", (_) => err("the end")) { ok(_) => "loaded", err(e) => e }, "nothing came"))
+  assert(string.contains(match load(store_dir, "arm64", (n) => ok(bytes.repeat(bytes.from_string("x"), n))) { ok(_) => "loaded", err(e) => e }, "docker save"))
+  assert_eq(store.list_refs(store_dir)!, [])
+  assert_eq(store.unreached(store_dir)!, [])
+  fs.remove_all(dir)!
+}

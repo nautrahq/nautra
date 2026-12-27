@@ -5,7 +5,8 @@ Write a site that runs a Linux image in the browser.
 ## Usage
 
 ```text
-Usage: nautra web -o DIR [--port PORT] [-m SIZE] [-e NAME=VALUE]… IMAGE
+Usage: nautra web -o DIR [--name TEXT] [--port PORT] [-m SIZE]
+                  [-e NAME=VALUE]… IMAGE
 
 Writes a site of static files that runs a Linux image (linux/arm64) in the
 browser of whoever opens it: no server runs it. The image is started as it
@@ -18,6 +19,8 @@ first when it names a registry and is not stored yet.
                       more than one
   -m, --memory SIZE   the image's memory, up to 2g (1g unless said)
   -e, --env NAME=VALUE  a variable, over the image's own
+      --name TEXT     what the page calls the application (the last part of
+                      the image's name unless said)
       --pull WHEN     always, missing (unless said) or never
   -q, --quiet         print DIR and nothing else
 
@@ -37,6 +40,15 @@ python3 -m http.server --bind 127.0.0.1 --directory site 8000
 Then open <http://localhost:8000/>. The page downloads the image, starts it,
 and shows what it serves; clicks, forms and logins reach the program in the
 tab.
+
+An application of your own, built with Docker on this machine
+([`nautra load`](load.md)):
+
+```bash
+docker build --platform linux/arm64 -t my-app .
+docker save my-app | nautra load
+nautra web -o site --name 'My App' my-app
+```
 
 An image that exposes more than one port, with a variable of its own:
 
@@ -81,4 +93,4 @@ that takes long, make an image that has done it.
 
 ## See also
 
-[Linux images](../../manuals/linux-images.md) · [`nautra run`](run.md)
+[Your application in a browser tab](../../guides/in-the-browser.md) · [Linux images](../../manuals/linux-images.md) · [`nautra load`](load.md) · [`nautra run`](run.md)

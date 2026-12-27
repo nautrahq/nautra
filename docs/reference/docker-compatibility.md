@@ -11,8 +11,8 @@ Docker is a trademark of Docker, Inc. Nautra is not affiliated with it.
 
 | | |
 |---|---|
-| Works as in Docker | `run`, `build`, `images`, `image ls`, `inspect`, `tag`, `rmi`, `pull`, `push`, `login`, `logout`, `ps`, `container ls`, `port`, `rename`, `logs`, `stop`, `kill`, `start`, `restart`, `wait`, `rm`, `system prune`, `container prune`, `image prune`, `builder prune`, `system df`, `info`, `version` |
-| Refused, with what there is instead | `exec`, `attach`, `cp`, `commit`, `save`, `load`, `export`, `import`, `search`, `network`, `volume`, `top`, `stats`, `pause`, `unpause` |
+| Works as in Docker | `run`, `build`, `images`, `image ls`, `inspect`, `tag`, `rmi`, `pull`, `push`, `load`, `login`, `logout`, `ps`, `container ls`, `port`, `rename`, `logs`, `stop`, `kill`, `start`, `restart`, `wait`, `rm`, `system prune`, `container prune`, `image prune`, `builder prune`, `system df`, `info`, `version` |
+| Refused, with what there is instead | `exec`, `attach`, `cp`, `commit`, `save`, `export`, `import`, `search`, `network`, `volume`, `top`, `stats`, `pause`, `unpause` |
 | The word is Docker's, for something near it | `diff`: what a run changed in its [staged directories](../manuals/storage.md#a-directory-whose-changes-wait) |
 | Not yet | `compose`, `create`, `update`, `events`, `history`, `manifest`, `context` |
 
