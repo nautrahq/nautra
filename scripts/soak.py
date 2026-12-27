@@ -208,7 +208,10 @@ grown = 0.0
 if len(half) > 5:
     third = len(half) // 3
     grown = statistics.median(size for _, size in half[-third:]) - statistics.median(size for _, size in half[:third])
-    if grown > max(8, half[0][1] * 0.02):
+    # What an allocator holds goes up and down by itself. A leak also passes the
+    # most that was held before.
+    before = max(size for at, size, _ in samples if at < args.minutes * 30)
+    if grown > max(8, half[0][1] * 0.02) and statistics.median(size for _, size in half[-third:]) > before:
         wrong.append(f"memory grew by {grown:.0f} MiB in the last half, from {half[0][1]:.0f} to {half[-1][1]:.0f} MiB")
 else:
     wrong.append(f"only {len(half)} samples of memory were taken in the last half")

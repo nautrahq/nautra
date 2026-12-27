@@ -7,6 +7,7 @@ import self.files
 import self.maps
 import self.state
 import self.user
+import self.vfs
 
 type Waiting = { data: Int, block: Int, desc: Int, events: Int, tell: Int }
 
@@ -194,8 +195,7 @@ effect fn submitted(mut m: Buf, ctx: Int, n: Int, at: Int) -> Int = {
             let buf = user.long(m, block + 24)
             let size = user.long(m, block + 32)
             let off = user.long(m, block + 40)
-            // FSYNC, FDSYNC and NOOP have nothing left to do.
-            let r = if op < 2 then plain(m, op, d, buf, size, off)! else if op > 6 then pieces(m, d, buf, size, off, op == 8)! else 0
+            let r = if op < 2 then plain(m, op, d, buf, size, off)! else if op > 6 then pieces(m, d, buf, size, off, op == 8)! else if op < 4 then vfs.synced(state.desc(d).ino)! else 0
             finished(m, ctx, data, block, r)
             told(tell)
             state.stir()

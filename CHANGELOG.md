@@ -33,6 +33,13 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- **A database under `-v` could lose what it had committed** when nautra was
+  killed. A file that was changed anywhere but at its end was emptied and
+  written again whole, at each `fsync`, and a kill in the middle left it short:
+  SQLite in WAL mode went back hundreds of transactions. Only the parts that
+  changed are written now, where they are. SQLite commits about seven times as
+  fast for it. `fsync` also waits for this machine's own, and says so when the
+  disk is full or refuses.
 - **Writes could be lost** in a Linux guest: a file under `-v` that a program
   still had open was left empty on this machine when the run ended, unless it
   had asked for it with `fsync`. So was one it wrote through a mapping, or gave

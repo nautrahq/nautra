@@ -1,16 +1,24 @@
 import self.nodes
 import fs
 
+@extern(rs, "host", "nk_file_put")
+@extern(wasm, "nautra_kernel", "file_put")
+fn host_put(path: Bytes, data: Bytes, at: Int, had: Int, size: Int, sync: Int) -> Int
 
 type Work =
   | Folder(String)
   | Written(String, Bytes)
-  // What a file has more than the so many bytes that the host's copy had.
-  | Longer(String, Int, Int)
+  // The parts of a file that changed, how long the host's copy was (below 0 when
+  // that is not known), and whether it is to be on the disk.
+  | Changed(String, Int, List[(Int, Int)], Int, Bool)
   | Removed(String, Bool)
   | Moved(String, String)
 
 var WORK: List[Work] = []
+
+// The files the host did not take all of, each with the error, until who writes
+// one asks for it to be on the disk.
+var FAILED: Map[Int, Int] = map.new()
 
 fn put(w: Work) -> Unit = {
   WORK = WORK + [w]
@@ -18,16 +26,61 @@ fn put(w: Work) -> Unit = {
 
 fn waiting() -> Bool = WORK != []
 
+fn failure(ino: Int) -> Int = {
+  let e = map.get(FAILED, ino) ?? 0
+  FAILED = map.remove(FAILED, ino)
+  e
+}
+
+// How much of a file is handed to the host at once.
+fn piece() -> Int = 1048576
+
+// The parts of a file, then its length: 0 or the host's error.
+fn parts_put(at: String, ino: Int, parts: List[(Int, Int)], had: Int, sync: Bool) -> Int = {
+  let path = bytes.from_string(at)
+  var was = had
+  var r = 0
+  for (lo, hi) in parts {
+    for k in list.range(0, (hi - lo + piece() - 1) / piece()) {
+      if r == 0 then {
+        let from = lo + k * piece()
+        r = host_put(path, nodes.read(ino, from, int.min(piece(), hi - from)), from, was, -1, 0)
+        was = -1
+      }
+    }
+  }
+  if r == 0 then host_put(path, bytes.new(), 0, was, nodes.get(ino).size, if sync then 1 else 0) else r
+}
+
+// What the host did not take is still to be written, over whatever it has now.
+fn left_over(ino: Int, parts: List[(Int, Int)], e: Int) -> Unit = {
+  FAILED[ino] = e
+  nodes.given_by_host(ino, -1)
+  for (lo, hi) in parts {
+    nodes.changed(ino, lo, hi)
+  }
+}
+
 effect fn carried(w: Work) -> Result[Unit, String] = match w {
   Folder(at) => fs.mkdir_p(at),
   Written(at, data) => fs.write_bytes(at, data),
-  Longer(at, ino, had) => {
-    // The host's copy may have been taken away or changed meanwhile.
-    let there = match fs.stat(at) {
-      ok(s) => s.size,
-      err(_) => -1,
+  Changed(at, ino, parts, had, sync) => {
+    let r = parts_put(at, ino, parts, had, sync)
+    let known = map.contains(FAILED, ino)
+    if r == 0 then ok(())
+    // The host's copy was taken away or changed meanwhile, or the host leaves it
+    // to us: all of it is written.
+    else if r == -38 or r == -116 then match fs.write_bytes(at, nodes.contents(ino)) {
+      ok(_) => ok(()),
+      err(e) => {
+        left_over(ino, parts, -5)
+        if known then ok(()) else err(e)
+      },
     }
-    if there == had then fs.append_bytes(at, nodes.read(ino, had, nodes.get(ino).size - had)) else fs.write_bytes(at, nodes.contents(ino))
+    else {
+      left_over(ino, parts, r)
+      if known then ok(()) else err("${at}: not all of it is written to this machine (error ${0 - r})")
+    }
   },
   Removed(at, all) => if all then fs.remove_all(at) else fs.remove(at),
   Moved(from, to) => fs.rename(from, to),
