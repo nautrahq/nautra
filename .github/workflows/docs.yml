@@ -1,7 +1,7 @@
 name: Docs
 
 # The documentation in docs/, as a site on GitHub Pages
-# (https://nautra.dev/). A push to main that touches the pages
+# (https://nautrahq.github.io/nautra/). A push to main that touches the pages
 # or the site builds it and publishes it. A pull request that touches them
 # builds it and publishes nothing, so a page that does not build, or a link
 # that leads nowhere, is found before it is merged.
