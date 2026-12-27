@@ -82,6 +82,9 @@ local let AHEAD_MS = 30000
 // that may never end, and takes minutes on a small machine.
 local let CARRIED_MS = 1800000
 
+// Beside what was translated here: why what the image carries was not used.
+local let NOT_USED = "not-used"
+
 local fn ahead_dir(store_dir: String, digest: String) -> String =
   path.join(path.join(store_dir, "translated"), string.strip_prefix(digest, "sha256:") ?? digest)
 
@@ -102,6 +105,10 @@ local effect fn translate_ahead(store_dir: String, digest: String, quiet: Bool) 
       err(_) => (),
     }
     let _ = fs.remove_all("${ahead_dir(store_dir, digest)}.making")
+    match fs.read_text(path.join(ahead_dir(store_dir, digest), NOT_USED)) {
+      ok(why) => eprintln("nautra: ${why}"),
+      err(_) => (),
+    }
     if carried and not fs.is_dir(ahead_dir(store_dir, digest)) then eprintln("nautra: the image's translated code was not compiled: out of memory, perhaps. Runs translate the code again until `nautra rmi` and a pull that has more")
   }
 }
@@ -160,6 +167,7 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
   let _ = fs.remove_all(making)
   engine.make_private_dir(making)!
   let carried = carries(store_dir, digest)!
+  var said = ""
   let found: Result[Bool, String] = if carried then unpack_carried(store_dir, digest, making) else ok(false)
   match found {
     ok(true) => {
@@ -169,8 +177,8 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
     },
     _ => {
       match found {
-        err(why) => eprintln("nautra: ${oci.printable(why)}; translating it here"),
-        ok(_) => if carried then eprintln("nautra: the image's translated code is for another version of nautra; translating it here"),
+        err(why) => { said = "${oci.printable(why)}; its own command is translated here" },
+        ok(_) => if carried then { said = "the image's translated code is for another version of nautra; its own command is translated here" },
       }
       // Nothing of a pack that was refused half read is kept.
       let _ = fs.remove_all(making)
@@ -179,6 +187,8 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
       let _ = engine.nt_bundle("${making}\n0\n0")
     },
   }
+  // What this process prints is not seen: the one that started it says it.
+  if said != "" then fs.write_text(path.join(making, NOT_USED), said)!
   fs.rename(making, dir)!
   0
 }

@@ -603,6 +603,23 @@ expect("what an image carries stays out of what images share", shared() == befor
 layers = json.loads((home / "store/blobs/sha256" / digest).read_text())["layers"]
 expect("and its kernel is given its own layers alone", {p.name for p in (home / "cache/linux/of" / digest / "plain").iterdir()} == {l["digest"][7:] + ".tar" for l in layers})
 
+# The same image as another version of nautra would have made it: its code is for a
+# kernel this one does not have.
+blobs = home / "store/blobs/sha256"
+manifest = json.loads((blobs / digest).read_text())
+config = json.loads((blobs / manifest["config"]["digest"][7:]).read_text())
+plain = [gzip.decompress((blobs / l["digest"][7:]).read_bytes()) for l in manifest["layers"]]
+plain[-1] = re.sub(rb"kernel translated-[0-9a-f]{16}", b"kernel translated-" + b"0" * 16, plain[-1])
+config["rootfs"]["diff_ids"][-1] = config["config"]["Labels"]["dev.nautra.translated"] = "sha256:" + hashlib.sha256(plain[-1]).hexdigest()
+with tarfile.open(work / "other.tar", "w") as archive:
+    names = [f"{k}/layer.tar" for k in range(len(plain))]
+    for name, data in [("config.json", json.dumps(config).encode()), *zip(names, plain), ("manifest.json", json.dumps([{"Config": "config.json", "RepoTags": ["carried:other"], "Layers": names}]).encode())]:
+        entry = tarfile.TarInfo(name); entry.size = len(data); archive.addfile(entry, io.BytesIO(data))
+taken = subprocess.run([str(nautra), "load", "-i", "other.tar"], cwd=work, env=env, capture_output=True, text=True)
+expect("code for another version's kernel is not used, and nautra says so", taken.returncode == 0 and "for another version of nautra" in taken.stderr, (taken.stdout, taken.stderr))
+code, out, err, _ = run("carried:other", *sums)
+expect("and the image runs", (code, out) == (0, "2666646666700000\n"), (code, out, err))
+
 stores = home / "cache/compiled"
 index = next(stores.glob("translated-*/index"), home / "none")
 # The same kernel with a section of no meaning is another kernel: what the first
