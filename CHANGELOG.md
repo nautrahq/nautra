@@ -43,6 +43,11 @@ Releases before this file was started are described on the
 - A Linux guest could crash, or never end, when a file of the translated code
   nautra keeps had been damaged on the disk, and so could each run after it.
   What is damaged is now passed over and made again.
+- **Linux guests start in Firefox every time.** Some starts of a large
+  application failed there, at a different place each time. An application is
+  also told that it is Firefox that asks: the editor of WordPress goes by it.
+- A page made by `nautra web` could stay in the language before when another was
+  chosen while a page was on its way. It is loaded again.
 - **Writes could be lost** in a Linux guest: a file under `-v` that a program
   still had open was left empty on this machine when the run ended, unless it
   had asked for it with `fsync`. So was one it wrote through a mapping, or gave

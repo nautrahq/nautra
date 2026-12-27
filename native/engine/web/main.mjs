@@ -142,6 +142,7 @@ async function answer({ data, ports: [port] }) {
   }
   try {
     const { body, headers } = data.value;
+    if (/text\/html/.test(headers.accept)) told = current();
     const result = await call('http', { ...data.value, headers: { ...headers, 'accept-language': asked() } }, body ? [body] : []);
     port.postMessage({ result }, [result.body]);
   } catch (cause) {
@@ -151,12 +152,19 @@ async function answer({ data, ports: [port] }) {
 
 // The path asked for and not yet shown: a reload in between would drop it.
 let wanted = null;
+// The language the application was last asked for a page in. A page on its way when another is chosen
+// comes in the one before, and takes the place of the reload: it is loaded again, once for each choice.
+let told = null;
+let chosen = false;
 function visit(path) {
   wanted = path;
   $('app').src = path;
 }
 function follow() {
   wanted = null;
+  const late = chosen && told !== current();
+  chosen = false;
+  if (late) return $('app').contentWindow.location.reload();
   let at;
   try {
     at = $('app').contentWindow.location;
@@ -214,6 +222,7 @@ const show = () => $('language').style.setProperty('--chosen', Object.keys(LANGU
 $('language').innerHTML = Object.entries(LANGUAGES).map(([tag, text]) => `<label lang="${tag}"><input type="radio" name="language" value="${tag}"${tag === current() ? ' checked' : ''}>${text}</label>`).join('');
 $('language').addEventListener('change', event => {
   choose(event.target.value);
+  chosen = true;
   show();
   speak();
   // The application is told by the request.

@@ -20,7 +20,7 @@ a tool for a colleague, an example beside its documentation.
 | hold no secret | whoever can open the site can read everything in the image |
 | forget what is written | a reload starts it again from the image |
 
-Those who open it need Chrome or Edge on a computer. They download the image
+Those who open it need Chrome, Edge or Firefox on a computer. They download the image
 once, so its size is what they wait for first.
 
 ## Build the image
