@@ -73,11 +73,13 @@ jobs:
         run: |
           before=$(wc -c < target/nautra)
           target/nautra __kernel_code native/engine/kernel.cwasm
+          target/nautra __kernel_code native/engine/kernel-deadline.cwasm deadline
           test -s native/engine/kernel.cwasm
+          test -s native/engine/kernel-deadline.cwasm
           .tools/almide/almide build src/main.almd --release --target-cpu portable ${{ matrix.link }} -o target/nautra
           after=$(wc -c < target/nautra)
           echo "$before -> $after bytes"
-          test "$after" -gt $((before + $(wc -c < native/engine/kernel.cwasm) / 2))
+          test "$after" -gt $((before + $(cat native/engine/kernel.cwasm native/engine/kernel-deadline.cwasm | wc -c) / 2))
       - name: The Linux binary is linked against nothing
         if: runner.os == 'Linux'
         run: |

@@ -192,17 +192,28 @@ static KERNEL: &[u8] = include_bytes!("engine/kernel.wasm");
 /// slower, and is compiled on the machine when it is first asked for.
 static KERNEL_WIDE: &[u8] = include_bytes!("engine/kernel-wide.wasm");
 static KERNEL_CODE: &[u8] = include_bytes!("engine/kernel.cwasm");
+/// The kernel compiled for runs with a deadline, which is other code. Compiling
+/// it takes nearly 2 GB, more than many a container has.
+static KERNEL_DEADLINE_CODE: &[u8] = include_bytes!("engine/kernel-deadline.cwasm");
 
 fn kernel_code(engine: &Engine, bytes: &[u8]) -> Option<Module> {
-    let (digest, code) = (KERNEL_CODE.get(..32)?, KERNEL_CODE.get(32..)?);
-    if code.is_empty() || bytes != KERNEL || digest != ring::digest::digest(&ring::digest::SHA256, KERNEL).as_ref() {
+    if bytes != KERNEL {
         return None;
     }
-    unsafe { Module::deserialize(engine, code) }.ok()
+    let own = ring::digest::digest(&ring::digest::SHA256, KERNEL);
+    // wasmtime takes only what was compiled for this engine's settings.
+    [KERNEL_CODE, KERNEL_DEADLINE_CODE].into_iter().find_map(|made| {
+        let (digest, code) = (made.get(..32)?, made.get(32..)?);
+        if code.is_empty() || digest != own.as_ref() {
+            return None;
+        }
+        unsafe { Module::deserialize(engine, code) }.ok()
+    })
 }
 
-pub fn nt_kernel_code(out: &str) -> String {
-    let mut config = config_for(false, false, true);
+pub fn nt_kernel_code(request: &str) -> String {
+    let (out, deadline) = request.split_once('\n').map_or((request, false), |(out, kind)| (out, kind == "deadline"));
+    let mut config = config_for(false, deadline, true);
     if !cfg!(target_os = "macos") {
         let abi = if cfg!(target_env = "musl") { "musl" } else { "gnu" };
         if let Err(error) = config.target(&format!("{}-unknown-linux-{abi}", std::env::consts::ARCH)) {
