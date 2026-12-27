@@ -60,7 +60,7 @@ word for it.
 | `examples/` | guest programs in Almide, built to `target/wasm`: what the integration suite runs |
 | `examples/go/`, `examples/rust/` | examples in those languages, one directory each with a README and a Nautrafile, built by `scripts/build-examples.sh go rust` to `target/wasm/<language>`; `scripts/integration.py` holds each to what its README shows. `examples/rust/sqlite` and `examples/rust/duckdb` compile C and C++ (`wasi-sdk = true` in their `Cargo.toml`): they are built only when `WASI_SDK_PATH` names a wasi-sdk, and their checks are skipped when they were not built |
 | `docs/` | the documentation: `get-started/`, `guides/`, `manuals/`, `reference/` (one page per command in `reference/cli/`), and the ADRs |
-| `site/` | the documentation as a site (Astro Starlight, as Almide's is), published to <https://nautrahq.github.io/nautra/> by `.github/workflows/docs.yml`. It holds no page but the front page: `site/scripts/sync-docs.mjs` copies the pages from `docs/` at build time, turning each first line into a title and each link between `.md` files into a route |
+| `site/` | the documentation as a site (Astro Starlight, as Almide's is), published to <https://nautra.dev/> by `.github/workflows/docs.yml`. It holds no page but the front page: `site/scripts/sync-docs.mjs` copies the pages from `docs/` at build time, turning each first line into a title and each link between `.md` files into a route |
 | `scripts/install.sh` | installs a release: the archive for this machine, checked against the release's checksum list |
 | `CHANGELOG.md` | what a person using nautra would notice, newest first |
 

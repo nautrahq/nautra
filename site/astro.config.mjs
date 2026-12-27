@@ -6,18 +6,16 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
-// Where the site is served: https://nautrahq.github.io/nautra/. `base` is also
-// written in scripts/sync-docs.mjs and in the links of the front page
-// (src/content/docs/index.mdx); a move to another address changes all three.
-const site = 'https://nautrahq.github.io';
-const base = '/nautra';
+// Where the site is served, at the root of its own address. GitHub Pages holds
+// the address in the repository's settings, and sends the one before it,
+// https://nautrahq.github.io/nautra/, here.
+const site = 'https://nautra.dev';
 
 // The commands in the order `nautra help` lists them, not the alphabet's.
 const commands = ['run', 'replay', 'ps', 'port', 'rename', 'logs', 'stop', 'kill', 'start', 'restart', 'wait', 'rm', 'build', 'images', 'inspect', 'tag', 'rmi', 'system', 'info', 'pull', 'push', 'web', 'login', 'logout', 'version', 'help'];
 
 export default defineConfig({
 	site,
-	base,
 	integrations: [
 		starlight({
 			title: 'Nautra',
@@ -32,10 +30,10 @@ export default defineConfig({
 			customCss: ['./src/styles/nautra.css'],
 			lastUpdated: false,
 			head: [
-				{ tag: 'meta', attrs: { property: 'og:image', content: `${site}${base}/og.png` } },
+				{ tag: 'meta', attrs: { property: 'og:image', content: `${site}/og.png` } },
 				{ tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
 				{ tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
-				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: `${base}/apple-touch-icon.png` } },
+				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' } },
 			],
 			sidebar: [
 				{

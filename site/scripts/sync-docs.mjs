@@ -27,7 +27,6 @@ const out = path.join(site, 'src', 'content', 'docs');
 // Where the site is served from and where its source is. The first is the
 // `base` of astro.config.mjs, and is written here once more because a page's
 // links are made before Astro runs.
-const BASE = '/nautra';
 const GITHUB = 'https://github.com/nautrahq/nautra';
 
 // docs/README.md is the index for a reader on GitHub; the site's front page
@@ -46,7 +45,7 @@ function pages(dir, found = []) {
 // The route of a page: its path without `.md`, a README being its directory.
 function route(rel) {
 	const slug = rel.replace(/\.md$/, '').replace(/(^|\/)README$/, '');
-	return slug === '' ? `${BASE}/` : `${BASE}/${slug}/`;
+	return slug === '' ? '/' : `/${slug}/`;
 }
 
 // What a link in the page `from` leads to on the site.
@@ -60,7 +59,7 @@ function target(from, link) {
 	const hash = anchor ? `#${anchor}` : '';
 	const rel = abs.replace(/^docs\//, '');
 	if (abs.startsWith('docs/') && abs.endsWith('.md') && !skipped(rel)) return route(rel) + hash;
-	if (abs === 'docs/README.md') return `${BASE}/${hash}`;
+	if (abs === 'docs/README.md') return `/${hash}`;
 	const kind = fs.statSync(onDisk).isDirectory() ? 'tree' : 'blob';
 	return `${GITHUB}/${kind}/main/${abs}${hash}`;
 }

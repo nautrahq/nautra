@@ -27,7 +27,7 @@ A pull request runs only the CI jobs its files can affect; a push to `main`
 runs them all. The rules are in `scripts/ci_scope.py`: a file no rule names
 runs everything.
 
-The pages are published at <https://nautrahq.github.io/nautra/> from `docs/`.
+The pages are published at <https://nautra.dev/> from `docs/`.
 To read them as the site shows them, with Node 22.23.4 or newer:
 
 ```bash

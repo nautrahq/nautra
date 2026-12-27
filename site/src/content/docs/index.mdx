@@ -11,11 +11,11 @@ hero:
     dark: ../../assets/brand/nautra-symbol-dark.svg
   actions:
     - text: Quick start
-      link: /nautra/get-started/quickstart/
+      link: /get-started/quickstart/
       icon: right-arrow
       variant: primary
-    - text: Install
-      link: /nautra/get-started/install/
+    - text: Try it in the browser
+      link: /playground/
       variant: secondary
     - text: GitHub
       link: https://github.com/nautrahq/nautra
@@ -41,7 +41,7 @@ Nautra is to WebAssembly what a container engine is to Linux containers: it
 packages a `.wasm` binary as an image, moves it through any OCI registry, and
 runs it. An ordinary Linux image runs too, with `--linux`, on a kernel of
 nautra's own and under the same grants: see
-[Linux images](/nautra/manuals/linux-images/).
+[Linux images](/manuals/linux-images/).
 
 ## Docker's commands, Docker's options
 
@@ -65,7 +65,7 @@ Docker's meaning; what cannot be is refused with the reason.
 | On purpose, closer | a port is on this machine unless an address is written; a name without a registry is local |
 | A Wasm workload | no shell, no second process or thread, no UDP yet; a Linux image runs with `--linux` |
 
-<LinkCard title="Docker compatibility, in full" href="/nautra/reference/docker-compatibility/" />
+<LinkCard title="Docker compatibility, in full" href="/reference/docker-compatibility/" />
 
 <CardGrid>
 	<Card title="It starts with nothing" icon="approve-check">
@@ -93,11 +93,13 @@ Docker's meaning; what cannot be is refused with the reason.
 ## Where to start
 
 <CardGrid>
-	<LinkCard title="Install" description="A release, the container image, or from source." href="/nautra/get-started/install/" />
-	<LinkCard title="Quick start" description="Run a workload, grant it things, package it, publish it." href="/nautra/get-started/quickstart/" />
-	<LinkCard title="Coming from Docker" description="Each command and option you know, what nautra has for it, and what a container does that a workload here cannot." href="/nautra/guides/coming-from-docker/" />
-	<LinkCard title="Building a workload" description="Getting a .wasm file out of Go, Rust and other languages." href="/nautra/guides/workloads/" />
-	<LinkCard title="Examples" description="Programs in Go and Rust: a filter, a file converter, SQLite and DuckDB with no server, an HTTP service, tools for an agent." href="/nautra/guides/examples/" />
-	<LinkCard title="Command line reference" description="Every command, one page each." href="/nautra/reference/cli/" />
-	<LinkCard title="Security model" description="What is confined, by what, and what nautra promises." href="/nautra/manuals/security/" />
+	<LinkCard title="Playground" description="Nautra in this browser: a Linux shell, with nothing to install." href="/playground/" />
+	<LinkCard title="WordPress, Rails, Django and Next.js in a tab" description="Linux images as they are, each at a link. Chrome or Edge, on a computer." href="https://sandbox.nautra.dev/" />
+	<LinkCard title="Install" description="A release, the container image, or from source." href="/get-started/install/" />
+	<LinkCard title="Quick start" description="Run a workload, grant it things, package it, publish it." href="/get-started/quickstart/" />
+	<LinkCard title="Coming from Docker" description="Each command and option you know, what nautra has for it, and what a container does that a workload here cannot." href="/guides/coming-from-docker/" />
+	<LinkCard title="Building a workload" description="Getting a .wasm file out of Go, Rust and other languages." href="/guides/workloads/" />
+	<LinkCard title="Examples" description="Programs in Go and Rust: a filter, a file converter, SQLite and DuckDB with no server, an HTTP service, tools for an agent." href="/guides/examples/" />
+	<LinkCard title="Command line reference" description="Every command, one page each." href="/reference/cli/" />
+	<LinkCard title="Security model" description="What is confined, by what, and what nautra promises." href="/manuals/security/" />
 </CardGrid>

@@ -22,7 +22,7 @@
   <a href="#イメージ">イメージ</a> ·
   <a href="#レジストリ">レジストリ</a> ·
   <a href="#現状">現状</a> ·
-  <a href="https://nautrahq.github.io/nautra/">ドキュメント</a> ·
+  <a href="https://nautra.dev/">ドキュメント</a> ·
   <a href="./docs/adr/">設計</a> ·
   <a href="./LICENSE">ライセンス</a>
 </p>
@@ -50,7 +50,7 @@ Nautra は、Linux コンテナに対するコンテナエンジンの役割を�
 
 開発元は [Aid-On](https://github.com/Aid-On) です。[Almide](https://github.com/almide/almide) で書かれ、[wasmtime](https://wasmtime.dev) の上で動きます。Nautra は [Porta](https://github.com/almide/porta) から派生しました。Porta はホストのカーネルでネイティブプロセスを閉じ込めます。Nautra が扱う単位は Wasm バイナリです。
 
-このページは要約です。詳しくはドキュメント（英語）にあります。サイトは **<https://nautrahq.github.io/nautra/>**、元の Markdown は [docs/](docs/README.md) です。[クイックスタート](docs/get-started/quickstart.md)、[Docker から来た人向けの対応表](docs/guides/coming-from-docker.md)、Go や Rust での[ワークロードの作り方](docs/guides/workloads.md)、コマンドとファイルごとの[リファレンス](docs/reference/cli/README.md)があります。[examples/](examples/README.md) には Go と Rust で書いた例があります（フィルタ、画像変換、組み込みデータベース、HTTP サービス、エージェント用のツール）。データベースの例には、WASI 向けにビルドした SQLite と DuckDB そのものも含まれます。
+このページは要約です。詳しくはドキュメント（英語）にあります。サイトは **<https://nautra.dev/>**、元の Markdown は [docs/](docs/README.md) です。[クイックスタート](docs/get-started/quickstart.md)、[Docker から来た人向けの対応表](docs/guides/coming-from-docker.md)、Go や Rust での[ワークロードの作り方](docs/guides/workloads.md)、コマンドとファイルごとの[リファレンス](docs/reference/cli/README.md)があります。[examples/](examples/README.md) には Go と Rust で書いた例があります（フィルタ、画像変換、組み込みデータベース、HTTP サービス、エージェント用のツール）。データベースの例には、WASI 向けにビルドした SQLite と DuckDB そのものも含まれます。
 
 ## クイックスタート
 
