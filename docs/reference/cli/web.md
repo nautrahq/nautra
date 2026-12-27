@@ -57,8 +57,8 @@ and not `https://example.com/demo/`: the application believes it is at `/`.
 Over https, or on `localhost`, which browsers want for a service worker. Paths
 under `/__nautra/` are the page's.
 
-**Who can open it.** A browser with WebAssembly's JSPI: Chrome, Edge and
-Firefox, tried on a computer. The page says so in one that has not. It speaks
+**Who can open it.** A browser with WebAssembly's JSPI: Chrome and Firefox
+on a computer have been tried, and Edge is built on what Chrome is. The page says so in one that has not. It speaks
 English, Japanese and Chinese, and passes the choice to the application as
 `Accept-Language`.
 
