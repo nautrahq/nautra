@@ -13,8 +13,7 @@ use wasmtime_wasi::{clocks::WasiClocksView, p2::bindings::clocks::monotonic_cloc
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
 
-type Carried = (f64, f64, f64, f64, f64, f64, f64, f64);
-type Entry = TypedFunc<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>;
+type Entry = TypedFunc<(i32, i64, i64, i64, i64), i64>;
 
 #[derive(Default, Clone, Copy)]
 struct Quick(u64);
@@ -993,7 +992,7 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         if slot >= caller.data().translated.modules.len() as u64 {
             continue;
         }
-        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>(&mut *caller, &k.to_string())?;
+        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64), i64>(&mut *caller, &k.to_string())?;
         table.set(&mut *caller, slot, Ref::Func(Some(*run.func())))?;
         caller.data_mut().translated.modules[slot as usize] = Some(run);
     }
@@ -1451,13 +1450,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                         run
                     }
                 };
-                let c: Carried = {
-                    let data = memory.data(&caller);
-                    let r = |n: usize| f64::from_bits(long(data, rbase + n * 8).unwrap_or(0) as u64);
-                    (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
-                };
-                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
-                let total = budget - (gave.0 >> 1);
+                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0)).await?;
+                let total = budget - (gave >> 1);
                 if total <= done {
                     probe(10);
                     break;

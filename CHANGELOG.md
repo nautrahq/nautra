@@ -20,6 +20,9 @@ Releases before this file was started are described on the
 - A Linux guest in the browser takes less memory: translated code that has not
   been used for a while is given up, and less of it is made. A Rails application
   took about 510 MB in Chrome where it took 650.
+- A Linux guest calls functions faster: goroutines that take turns do so in a
+  fifth less time, small allocations in Go too, and regular expressions and
+  SQLite in Python take about a tenth less or better.
 
 ### Fixed
 
