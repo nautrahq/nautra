@@ -77,6 +77,10 @@ fn printable(s: String) -> String = string.filter(s, (c) => {
   code >= 32 and not (code >= 127 and code <= 159) and not (code >= 8234 and code <= 8238) and not (code >= 8294 and code <= 8297)
 })
 
+// Why an image for another processor does not run, and how to have one that does.
+fn built_for(architecture: String, wanted: String) -> String =
+  "it is built for ${if architecture == "" then "no processor it names" else string.take(printable(architecture), 32)}, and a Linux image runs here as linux/${wanted}. If it is yours, build it for that: docker build --platform linux/${wanted}"
+
 // Whether a descriptor names its blob as nautra checks one: `sha256:` and 64
 // hexadecimal digits. The store finds a blob by this name, so anything else
 // is refused before it is used as one.

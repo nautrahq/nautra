@@ -78,7 +78,7 @@ These have nothing to stand for, and nautra says so when you type them:
 | `docker network`, `volume` | there is nothing to create | `--allow-net`, `-v` |
 | `docker search` | there is no default registry | name the registry |
 | `docker commit` | an image is one binary and never changes | `nautra build` |
-| `docker save`, `load` | an image moves through a registry | `nautra push`, `nautra pull`; the store at `~/.nautra/store` is a standard OCI image layout |
+| `docker save` | an image leaves through a registry | `nautra push`; the store at `~/.nautra/store` is a standard OCI image layout |
 | `docker stats`, `top` | | `nautra ps`, `nautra inspect RUN` |
 
 ## Options of `run`

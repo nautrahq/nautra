@@ -2996,10 +2996,13 @@ def web_checks(n, registry, work):
     own = site / "__nautra"
     told = json.loads((own / "site.json").read_text())
     layers = told.pop("layers")
-    expect("the site starts the image as it says itself, and with the line's variables", told == {"name": one, "args": ["/entry", "serve"], "env": ["A=1", "B=x=y", "C=3"], "user": "app", "workdir": "/srv", "port": 3000, "memoryMiB": 512}, told)
+    expect("the site starts the image as it says itself, and with the line's variables", told == {"name": "web", "args": ["/entry", "serve"], "env": ["A=1", "B=x=y", "C=3"], "user": "app", "workdir": "/srv", "port": 3000, "memoryMiB": 512}, told)
     back = [b"".join((own / name).read_bytes() for name in layer["files"]) for layer in layers]
     expect("its layers are the ones that were published, byte for byte", back == [large, plain] and [layer["gzip"] for layer in layers] == [True, False] and [layer["size"] for layer in layers] == [len(large), len(plain)] and [layer["digest"] for layer in layers] == ["sha256-" + hashlib.sha256(data).hexdigest() for data in (large, plain)])
     expect("no file is larger than hosts of static files take", max(path.stat().st_size for path in site.rglob("*") if path.is_file()) <= piece)
+    titled = work / "site-titled"
+    check("a site is given a name", n("web", "-o", titled, "--name", "Our wiki", one), 0)
+    expect("and says it", json.loads((titled / "__nautra" / "site.json").read_text())["name"] == "Our wiki")
     named = re.findall(r"""(?:from |src="|href="|URL\(|fetchOk\(|register\()['"]?/?(?:__nautra/|\./)?([\w-]+\.(?:mjs|json|js|css|svg|wasm))\b""", "".join(path.read_text() for path in [site / "index.html", *own.glob("*.mjs")]))
     expect("every file the page asks for is in the site", {"main.mjs", "worker.mjs", "kernel.wasm", "nautra-sw.js"} <= set(named) and all((own / name).is_file() or (site / name).is_file() for name in named), named)
     check("a site made before is replaced", n("web", "-q", "-o", site, "--port", "80", two), 0, out=f"{site}\n")
