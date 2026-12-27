@@ -147,8 +147,10 @@ the same (`scripts/real_use.py`):
 Alpine, Debian, Ubuntu, Python, Ruby, Node.js, redis, Go and Caddy images,
 with nothing but the default settings. `scripts/soak.py` keeps redis and a
 Python server under load for an hour each, and they have to answer every
-request rightly without growing. Those runs have been started by hand: a daily
-schedule is set, but GitHub has not started a run from it yet.
+request rightly without growing. It runs each day.
+
+[What a Linux guest is held to](../reference/what-is-tested.md) has the whole
+list, with what does not work and what is not tested.
 
 `scripts/rails.py` installs Rails in `ruby:3.4-alpine`, building its C
 extensions, makes an application with a scaffold, migrates its database and
