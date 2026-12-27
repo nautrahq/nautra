@@ -36,11 +36,13 @@ fn start() -> Unit = {
   DEAD = []
 }
 
-fn none_of() -> Trace = { tid: 0, by: 0, seized: false, options: 0, phase: runs(), word: 0, told: true, message: 0, sig: 0, what: { err: 0, code: 0, pid: 0, uid: 0, value: 0 }, how: 0, given: 0, inside: false, ahead: false, asked: false, listens: false, ending: false, stepped: false, paused: false, passed: false }
+// What is said of a thread that is not traced, which is nearly every one: it is
+// asked for several times at each call.
+let NONE: Trace = { tid: 0, by: 0, seized: false, options: 0, phase: 0, word: 0, told: true, message: 0, sig: 0, what: { err: 0, code: 0, pid: 0, uid: 0, value: 0 }, how: 0, given: 0, inside: false, ahead: false, asked: false, listens: false, ending: false, stepped: false, paused: false, passed: false }
 
 fn any() -> Bool = map.len(TRACES) > 0
 
-fn of(t: Int) -> Trace = map.get(TRACES, t) ?? none_of()
+fn of(t: Int) -> Trace = if any() then map.get(TRACES, t) ?? NONE else NONE
 
 fn is(t: Int) -> Bool = any() and map.contains(TRACES, t)
 
@@ -82,7 +84,7 @@ fn grouped(t: Int, sig: Int) -> Unit =
   }
   else stop(t, group(), sig, 0, 0, nothing())
 
-fn began(t: Int, by: Int, seized: Bool, options: Int) -> Unit = put({ ...none_of(), tid: t, by: by, seized: seized, options: options })
+fn began(t: Int, by: Int, seized: Bool, options: Int) -> Unit = put({ ...NONE, tid: t, by: by, seized: seized, options: options })
 
 // The child of a watched thread is watched too, when the tracer asked for
 // that, and both stand still at its birth.

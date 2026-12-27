@@ -160,6 +160,7 @@ fn start() -> Unit = {
   OTHERS = map.new()
   RUNS = map.new()
   RUNNING = map.new()
+  RUNS_AS_TOLD = -1
   OPENED = map.new()
   SPACES = map.new()
   CODES = map.new()
@@ -402,12 +403,24 @@ fn may_run(s: Int) -> List[(Int, Int)] = match map.get(RUNNING, s) {
   },
 }
 
+// The space whose stretches pages.almd has, as they are now.
+var RUNS_AS_TOLD: Int = -1
+
+// What of a space may be run, unless that is what pages.almd was told last.
+fn may_run_now(s: Int) -> Option[List[(Int, Int)]] =
+  if s == RUNS_AS_TOLD then none
+  else {
+    RUNS_AS_TOLD = s
+    some(may_run(s))
+  }
+
 fn runs_otherwise(s: Int) -> Unit = {
   RUNNING = map.remove(RUNNING, s)
+  if s == RUNS_AS_TOLD then RUNS_AS_TOLD = -1
 }
 
 fn drop_space(s: Int) -> Unit = {
-  RUNNING = map.remove(RUNNING, s)
+  runs_otherwise(s)
   SPACES = map.remove(SPACES, s)
   let had = map.get(CODES, s) ?? 0
   CODES = map.remove(CODES, s)

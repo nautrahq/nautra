@@ -1672,7 +1672,10 @@ effect fn going(first_regs: Bytes, keep_to: String) -> Int = {
       else if trace.held(now.tid) or state.us().state == state.stopped() or (now.state == state.waiting() and not due(now) and (now.futex != 0 or now.seen == state.clock())) then ()
       else {
         if now.state == state.waiting() then state.put_thread({ ...now, state: state.running() })
-        pages.may_only_run(m, state.may_run(held))
+        match state.may_run_now(held) {
+          some(all) => pages.may_only_run(m, all),
+          none => (),
+        }
         vdso.told(m, held)
         let code = state.take_code(held)
         let before = code.ran + code.stepped

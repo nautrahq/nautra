@@ -65,6 +65,7 @@ export default defineConfig({
 							items: [{ label: 'Overview', slug: 'reference/cli' }, ...commands.map((command) => `reference/cli/${command}`)],
 						},
 						'reference/docker-compatibility',
+						'reference/what-is-tested',
 						'reference/nautrafile',
 						'reference/nautra-toml',
 						'reference/audit-record',
