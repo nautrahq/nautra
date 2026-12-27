@@ -2266,13 +2266,15 @@ fn step(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, q
 // program has been seen to reach, or none when it is not to be part of the unit.
 var INNER: Map[Int, List[Piece]] = map.new()
 
-fn most_inner() -> Int = 160
+fn most_inner() -> Int = 48
 
 // The blocks of such functions the unit has so far, each with its length. They
 // have a budget of their own: the unit is to be no smaller for what it calls.
+// It is a small one: 160 instructions a function and 512 a unit were no faster
+// and held 45 MiB more in a first run (ADR-0015).
 var TAKEN: Map[Int, Int] = map.new()
 
-fn most_taken() -> Int = 512
+fn most_taken() -> Int = 128
 
 fn most_taken_places() -> Int = 8
 

@@ -173,8 +173,9 @@ Two goroutines handing a number back and forth stay in translated code (5.5 bill
 | A unit has the small functions it calls as its own | 46,700 | 1,920 |
 | No registers are carried from unit to unit | 42,400 | 1,810 |
 
-- A function is part of the unit that calls it when it is small (160 instructions, with what it calls) and every way it has been seen to go ends in its return. The call is then a branch and the return a comparison. A way it was not seen to go leaves the unit, and the return there passes the unit that waits: right, but slower.
+- A function is part of the unit that calls it when it is small (48 instructions, with what it calls) and every way it has been seen to go ends in its return. The call is then a branch and the return a comparison. A way it was not seen to go leaves the unit, and the return there passes the unit that waits: right, but slower.
 - Such a copy has a budget apart from the unit's own blocks, and nothing outside enters the unit by it. Without the first the caller itself was cut in pieces, and without the second the function never got a unit of its own; either made small allocations a fifth slower than before.
+- Such copies come to 128 instructions a unit at most. With 160 a function and 512 a unit the switch took 1 % fewer instructions and no less time, and a first run of Python with HTTP and TLS held 582 MiB at most where it held 561 before and holds 536 now (macOS, median of three).
 - Only where the unit comes at least a quarter as often as at its start: copies everywhere made the first `python3 -c 'print(1)'` 1.6 → 2.1 s, and this leaves it where it was.
 - Carrying the eight registers (above) paid while every call was a Wasm call. With the short ones gone it cost more than it saved: they were what the compiler kept writing to its stack and reading back. `cc1` on one file takes 9 % fewer instructions than before and the same time.
 - Keeping pages gave nothing by itself, since the processor does the two loads beside the rest, and 2 to 5 % once calls were out of the way.
