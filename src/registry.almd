@@ -229,7 +229,7 @@ fn pick(index: oci.Index, wanted: String) -> oci.Descriptor! = {
       _ => {
         let all = index.manifests |> list.map(architecture) |> list.unique
         let shown = list.take(all, 8) |> list.map((a) => string.take(oci.printable(a), 32))
-        err("this image is published for ${list.join(shown, ", ")}${if list.len(all) > 8 then " and ${list.len(all) - 8} more" else ""}, not for ${if wanted == "wasm" then "WebAssembly" else "linux/${wanted}"}")
+        err("this image is published for ${list.join(shown, ", ")}${if list.len(all) > 8 then " and ${list.len(all) - 8} more" else ""}, not for ${if wanted == "wasm" then "WebAssembly" else "linux/${wanted}. If it is yours, build it for that: docker build --platform linux/${wanted}"}")
       },
     },
   }

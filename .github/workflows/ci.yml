@@ -153,6 +153,15 @@ jobs:
         run: |
           target/nautra web -o target/site mirror.gcr.io/library/nginx:alpine
           node scripts/web_starts.mjs target/site / 'Welcome to nginx'
+      # The same from Docker's own store, with no registry: this Docker's
+      # archive is what `nautra load` has to read.
+      - name: An image Docker has goes into a site
+        run: |
+          docker pull --quiet --platform linux/arm64 mirror.gcr.io/library/nginx:alpine
+          docker tag mirror.gcr.io/library/nginx:alpine from-docker
+          docker save from-docker | target/nautra load
+          target/nautra web -o target/site-loaded from-docker
+          node scripts/web_starts.mjs target/site-loaded / 'Welcome to nginx'
       # What a host checks before it lets nautra execute code for it, run as
       # a user that is not root, with no KVM and no daemon
       # (scripts/host-check.py). Each architecture's outcome is kept, and the

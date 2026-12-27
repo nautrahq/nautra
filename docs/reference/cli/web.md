@@ -38,6 +38,15 @@ Then open <http://localhost:8000/>. The page downloads the image, starts it,
 and shows what it serves; clicks, forms and logins reach the program in the
 tab.
 
+An application of your own, built with Docker on this machine
+([`nautra load`](load.md)):
+
+```bash
+docker build --platform linux/arm64 -t my-app .
+docker save my-app | nautra load
+nautra web -o site my-app
+```
+
 An image that exposes more than one port, with a variable of its own:
 
 ```bash
@@ -81,4 +90,4 @@ that takes long, make an image that has done it.
 
 ## See also
 
-[Linux images](../../manuals/linux-images.md) · [`nautra run`](run.md)
+[Linux images](../../manuals/linux-images.md) · [`nautra load`](load.md) · [`nautra run`](run.md)

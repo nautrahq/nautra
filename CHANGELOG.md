@@ -15,8 +15,14 @@ Releases before this file was started are described on the
   The image is kept in the browser's storage and read from there in parts, so
   that it is downloaded once and takes no memory of its own.
 
+- [`nautra load`](docs/reference/cli/load.md) takes in what `docker save` writes, so
+  an image built on this machine runs here, or goes into a site, without a
+  registry: `docker save my-app | nautra load`.
+
 ### Changed
 
+- An image for another processor is refused with the line that builds one for this
+  kernel: `docker build --platform linux/arm64`.
 - A Linux guest in the browser takes less memory: translated code that has not
   been used for a while is given up, and less of it is made. A Rails application
   took about 510 MB in Chrome where it took 650.

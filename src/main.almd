@@ -27,6 +27,7 @@ import self.oci
 import self.reference
 import self.registry
 import self.runs
+import self.saved
 import self.staged
 import self.store
 import self.web
@@ -313,7 +314,7 @@ local effect fn linux_stored(text: String, pull: String, fetch: (String, referen
   let stored = match kept {
     some(d) => d,
     none => {
-      guard r.registry != "" else err("no Linux image named ${reference.key(r)}: name a registry to pull from, for example docker.io/${reference.key(r)}")!
+      guard r.registry != "" else err("no Linux image named ${reference.key(r)}: if Docker has it, `docker save ${reference.key(r)} | nautra load`; to pull it, name its registry, for example docker.io/${reference.key(r)}")!
       guard pull != "never" else err("no Linux image named ${reference.key(r)} is stored, and --pull never says not to fetch it")!
       fetch(store_dir, r)!
     },
@@ -1871,6 +1872,39 @@ local effect fn cmd_pull(args: List[String]) -> Int = {
   0
 }
 
+// Takes in images as `docker save` writes them, from a file or from what is
+// piped here, and says what Docker says: the name of each.
+local effect fn cmd_load(args: List[String]) -> Int = {
+  let w = words(args, ["-q", "--quiet"], ["-i", "--input", "--platform"], "load")!
+  guard list.is_empty(w.names) else err("load takes no names, they are in the archive: `docker save NAME | nautra load`, or -i FILE")!
+  let platform = valued(w, ["--platform"]) ?? "linux/${linux.ARCHITECTURE}"
+  guard platform == "linux/${linux.ARCHITECTURE}" else err("--platform ${platform}: a Linux image runs here as linux/${linux.ARCHITECTURE}")!
+  let store_dir = store.open()!
+  let loaded = match valued(w, ["-i", "--input"]) {
+    some(file) => {
+      let whole = fs.read_bytes(file) |> result.map_err((e) => "cannot read ${file}: ${e}")!
+      var at = 0
+      saved.load(store_dir, linux.ARCHITECTURE, (n) => {
+        let from = at
+        at = at + n
+        if at > bytes.len(whole) then err("the end") else ok(bytes.slice(whole, from, at))
+      })!
+    },
+    none => {
+      let input = io.stdin()!
+      let done: Result[List[saved.Loaded], String] = saved.load(store_dir, linux.ARCHITECTURE, (n) => io.read_exact(input, n))
+      // What pads the archive is read too: a `docker save` that nobody listens
+      // to says that its pipe broke.
+      if result.is_ok(done) then { let _ = io.read_to_end(input) }
+      done!
+    },
+  }
+  for one in loaded {
+    for name in one.names { println(if has(w, ["-q", "--quiet"]) then name else "Loaded image: ${name}") }
+  }
+  0
+}
+
 // Writes a Linux image as a site that runs it in the browser. Nothing of it is
 // run here, so nothing is translated ahead for this machine.
 local effect fn cmd_web(args: List[String]) -> Int = {
@@ -2043,6 +2077,7 @@ local effect fn dispatch(args: List[String]) -> Int = {
     "rm" => cmd_rm(said)!,
     "pull" => cmd_pull(said)!,
     "push" => cmd_push(said)!,
+    "load" => cmd_load(said)!,
     "web" => cmd_web(said)!,
     "login" => cmd_login(said)!,
     "logout" => cmd_logout(said)!,

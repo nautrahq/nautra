@@ -87,6 +87,7 @@ fn usage() -> String = """
     info                                    what there is here: runs, images, where they are kept
     pull IMAGE                              fetch an image from an OCI registry
     push IMAGE                              publish an image to an OCI registry
+    load                                    take in what `docker save` writes
     web -o DIR IMAGE                        a site that runs a Linux image in the browser
     login [-u USER] REGISTRY                store a login for a registry
     logout REGISTRY                         forget a registry's login
@@ -279,6 +280,18 @@ fn of(command: String) -> String? = match command {
 
     -q, --quiet         print the name and nothing else
   """),
+  "load" => some("""
+  Usage: docker save IMAGE | nautra load [-q]
+         nautra load [-q] -i FILE
+
+  Takes in the Linux images (linux/arm64) of an archive that `docker save` or
+  `podman save` wrote, and prints the name of each: an image built on this
+  machine runs here, or goes into a site, without a registry in between.
+
+    -i, --input FILE    the archive, in place of standard input
+    -q, --quiet         print the names and nothing else
+        --platform linux/arm64   accepted: it is the one platform there is
+  """),
   "web" => some("""
   Usage: nautra web -o DIR [--port PORT] [-m SIZE] [-e NAME=VALUE]… IMAGE
 
@@ -450,7 +463,7 @@ fn elsewhere(command: String) -> String? = match command {
   "compose" | "up" | "down" => some("a workload and its tools are written in nautra.toml and run with `nautra run -f nautra.toml`; several services side by side are each their own `nautra run -d`"),
   "network" | "volume" => some("there is nothing to create: a run is granted destinations with --allow-net and directories with -v"),
   "search" => some("nautra has no registry of its own to search; an image is named with its registry, REGISTRY/NAME"),
-  "save" | "load" | "export" | "import" => some("an image moves through a registry (`nautra push`, `nautra pull`); the store at $NAUTRA_HOME/store is a standard OCI image layout"),
+  "save" | "export" | "import" => some("an image leaves through a registry (`nautra push`), and one Docker has comes in by `docker save IMAGE | nautra load`; the store at $NAUTRA_HOME/store is a standard OCI image layout"),
   "commit" => some("an image is one Wasm binary and never changes; `nautra build` makes a new one"),
   "prune" => some("it is `nautra system prune`, as in Docker; `nautra container prune` is the ended runs alone, and `nautra image prune` the blobs alone"),
   "ls" => some("stored images are listed by `nautra images`, or `nautra image ls`"),
@@ -459,7 +472,7 @@ fn elsewhere(command: String) -> String? = match command {
 }
 
 test "every command the overview names has a usage of its own" {
-  for command in ["run", "replay", "build", "images", "inspect", "tag", "rmi", "system", "info", "pull", "push", "login", "logout", "ps", "port", "rename", "logs", "stop", "kill", "start", "restart", "wait", "rm", "version", "help"] {
+  for command in ["run", "replay", "build", "images", "inspect", "tag", "rmi", "system", "info", "pull", "push", "load", "web", "login", "logout", "ps", "port", "rename", "logs", "stop", "kill", "start", "restart", "wait", "rm", "version", "help"] {
     assert(option.is_some(of(command)))
     assert(string.contains(usage(), "\n  ${command} "))
   }

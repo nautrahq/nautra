@@ -27,7 +27,7 @@ local fn texts(config: Value, key: String) -> List[String] =
 // the line, or its own when the line has none.
 fn launch(doc: Value, said: List[String]) -> Launch! = {
   let architecture = value.get_string(doc, "architecture") ?? ""
-  guard architecture == ARCHITECTURE else err("the image is for '${string.take(oci.printable(architecture), 32)}', and a Linux image runs as ${ARCHITECTURE}")
+  guard architecture == ARCHITECTURE else err(oci.built_for(architecture, ARCHITECTURE))
   let config = value.get(doc, "config") ?? value.object([])
   let args = texts(config, "Entrypoint") + (if list.is_empty(said) then texts(config, "Cmd") else said)
   guard not list.is_empty(args) else err("the image names no command of its own: write one after it")
