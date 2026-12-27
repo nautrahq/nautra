@@ -3,19 +3,18 @@ title: Build, ship and run WebAssembly workloads
 description: Build, ship and run WebAssembly workloads, with exactly what you grant them.
 template: splash
 hero:
-  title: Build, ship and run WebAssembly workloads
-  tagline: With exactly what you grant them. A workload starts with nothing, and the run line is the whole policy.
+  title: Run Linux apps on WebAssembly
+  tagline: In a browser tab, with no server behind it. Or from a terminal, with exactly what you grant.
   image:
-    alt: The Nautra nautilus
-    light: ../../assets/brand/nautra-symbol.svg
-    dark: ../../assets/brand/nautra-symbol-dark.svg
+    html: |
+      <video class="in-a-tab" src="/wordpress-in-a-tab.mp4" poster="/wordpress-in-a-tab.jpg" width="720" height="720" autoplay muted loop playsinline controls aria-label="WordPress starts in a browser tab, the network is cut, and a post is still published"></video>
   actions:
-    - text: Quick start
-      link: /nautra/get-started/quickstart/
+    - text: Open WordPress in a tab
+      link: https://sandbox-wordpress.nautra.dev/
       icon: right-arrow
       variant: primary
-    - text: Install
-      link: /nautra/get-started/install/
+    - text: Quick start
+      link: /get-started/quickstart/
       variant: secondary
     - text: GitHub
       link: https://github.com/nautrahq/nautra
@@ -24,6 +23,25 @@ hero:
 ---
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## In a browser tab
+
+The server runs in the tab. Nautra translates the image's arm64 code to
+WebAssembly as it runs, so nothing in it is rebuilt. Once it is up, cut the
+network and it keeps working.
+
+<CardGrid>
+	<LinkCard title="WordPress" description="PHP and SQLite. Log in and publish a post." href="https://sandbox-wordpress.nautra.dev/" />
+	<LinkCard title="Rails" description="Ruby and SQLite. Add, edit and delete a talk." href="https://sandbox-rails.nautra.dev/" />
+	<LinkCard title="Django" description="Python and SQLite. The admin, with a list of books." href="https://sandbox-django.nautra.dev/" />
+	<LinkCard title="Next.js" description="Node.js and SQLite. A to-do list." href="https://sandbox-nextjs.nautra.dev/" />
+</CardGrid>
+
+These need Chrome or Edge on a computer. The first visit downloads 31 to 87 MB,
+and starting takes 15 to 35 seconds. To type commands instead, open the
+[playground](/playground/), a Linux shell in the tab.
+
+## From a terminal
 
 ```text
 $ nautra build -t upper:v1 .
@@ -41,7 +59,7 @@ Nautra is to WebAssembly what a container engine is to Linux containers: it
 packages a `.wasm` binary as an image, moves it through any OCI registry, and
 runs it. An ordinary Linux image runs too, with `--linux`, on a kernel of
 nautra's own and under the same grants: see
-[Linux images](/nautra/manuals/linux-images/).
+[Linux images](/manuals/linux-images/).
 
 ## Docker's commands, Docker's options
 
@@ -65,7 +83,7 @@ Docker's meaning; what cannot be is refused with the reason.
 | On purpose, closer | a port is on this machine unless an address is written; a name without a registry is local |
 | A Wasm workload | no shell, no second process or thread, no UDP yet; a Linux image runs with `--linux` |
 
-<LinkCard title="Docker compatibility, in full" href="/nautra/reference/docker-compatibility/" />
+<LinkCard title="Docker compatibility, in full" href="/reference/docker-compatibility/" />
 
 <CardGrid>
 	<Card title="It starts with nothing" icon="approve-check">
@@ -93,11 +111,11 @@ Docker's meaning; what cannot be is refused with the reason.
 ## Where to start
 
 <CardGrid>
-	<LinkCard title="Install" description="A release, the container image, or from source." href="/nautra/get-started/install/" />
-	<LinkCard title="Quick start" description="Run a workload, grant it things, package it, publish it." href="/nautra/get-started/quickstart/" />
-	<LinkCard title="Coming from Docker" description="Each command and option you know, what nautra has for it, and what a container does that a workload here cannot." href="/nautra/guides/coming-from-docker/" />
-	<LinkCard title="Building a workload" description="Getting a .wasm file out of Go, Rust and other languages." href="/nautra/guides/workloads/" />
-	<LinkCard title="Examples" description="Programs in Go and Rust: a filter, a file converter, SQLite and DuckDB with no server, an HTTP service, tools for an agent." href="/nautra/guides/examples/" />
-	<LinkCard title="Command line reference" description="Every command, one page each." href="/nautra/reference/cli/" />
-	<LinkCard title="Security model" description="What is confined, by what, and what nautra promises." href="/nautra/manuals/security/" />
+	<LinkCard title="Install" description="A release, the container image, or from source." href="/get-started/install/" />
+	<LinkCard title="Quick start" description="Run a workload, grant it things, package it, publish it." href="/get-started/quickstart/" />
+	<LinkCard title="Coming from Docker" description="Each command and option you know, what nautra has for it, and what a container does that a workload here cannot." href="/guides/coming-from-docker/" />
+	<LinkCard title="Building a workload" description="Getting a .wasm file out of Go, Rust and other languages." href="/guides/workloads/" />
+	<LinkCard title="Examples" description="Programs in Go and Rust: a filter, a file converter, SQLite and DuckDB with no server, an HTTP service, tools for an agent." href="/guides/examples/" />
+	<LinkCard title="Command line reference" description="Every command, one page each." href="/reference/cli/" />
+	<LinkCard title="Security model" description="What is confined, by what, and what nautra promises." href="/manuals/security/" />
 </CardGrid>

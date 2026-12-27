@@ -47,3 +47,12 @@
 .sl-markdown-content table code {
 	white-space: nowrap;
 }
+
+/* The film on the front page: WordPress in a tab, in place of a picture. */
+.hero .in-a-tab {
+	width: min(100%, 30rem);
+	height: auto;
+	margin-inline: auto;
+	border: 1px solid var(--sl-color-gray-5);
+	border-radius: 1rem;
+}
