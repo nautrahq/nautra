@@ -23,6 +23,9 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- **Linux guests start in Firefox every time.** Some starts of a large
+  application failed there, at a different place each time. An application is
+  also told that it is Firefox that asks: the editor of WordPress goes by it.
 - **Writes could be lost** in a Linux guest: a file under `-v` that a program
   still had open was left empty on this machine when the run ended, unless it
   had asked for it with `fsync`. So was one it wrote through a mapping, or gave

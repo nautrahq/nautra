@@ -82,9 +82,12 @@ function pipe() {
 // (bugs.webkit.org/show_bug.cgi?id=325447), which is how one translated region goes on to the
 // next. There, a region is told that there is no next one, and returns to the loop below, which
 // calls it: a plain call between instances is safe.
+// Firefox 162 is told the same: where one region goes on to the next by itself, the guest now and
+// then computes something wrong. Three at a time, about four starts of Rails in ten failed, and
+// none of 12 without.
 // Every browser on iOS is WebKit; only Chromium's also say Chrome.
 const agent = globalThis.navigator?.userAgent ?? "";
-const tailCalls = !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent));
+const tailCalls = !/Firefox\//.test(agent) && !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent));
 
 // The loop, in Wasm: going back to JavaScript after every region is several times slower, and a
 // carried register is an f64 that a JavaScript engine may change when its bits are a NaN's.

@@ -41,9 +41,9 @@ const words = {
   shown: { en: 'Showing', ja: '表示中', zh: '显示中' },
   stopped: { en: 'Stopped', ja: '停止', zh: '已停止' },
   noJspi: {
-    en: 'This browser lacks a WebAssembly feature that Nautra needs (JSPI). Please open this page in a recent Chrome or Edge on a computer.',
-    ja: 'このブラウザには、Nautra の実行に必要な WebAssembly の機能（JSPI）がありません。パソコンの新しい Chrome か Edge で開いてください。',
-    zh: '此浏览器缺少 Nautra 所需的 WebAssembly 功能（JSPI）。请在电脑上用新版 Chrome 或 Edge 打开。'
+    en: 'This browser lacks a WebAssembly feature that Nautra needs (JSPI). Please open this page in a recent Chrome, Edge or Firefox on a computer.',
+    ja: 'このブラウザには、Nautra の実行に必要な WebAssembly の機能（JSPI）がありません。パソコンの新しい Chrome、Edge、Firefox で開いてください。',
+    zh: '此浏览器缺少 Nautra 所需的 WebAssembly 功能（JSPI）。请在电脑上用新版 Chrome、Edge 或 Firefox 打开。'
   },
   noWorker: {
     en: 'Service workers are not available here. If this is a private window, please use a normal one.',

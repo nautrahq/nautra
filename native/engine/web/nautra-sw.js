@@ -68,6 +68,8 @@ async function answer(request, url) {
   const server = await host();
   if (!server) return Response.error();
   const headers = Object.fromEntries(request.headers);
+  // Firefox leaves it out here, and applications decide by it (WordPress, whether its editor works).
+  headers['user-agent'] ??= navigator.userAgent;
   headers.host = url.host;
   headers['x-forwarded-proto'] = url.protocol.slice(0, -1);
   headers['x-forwarded-host'] = url.host;
