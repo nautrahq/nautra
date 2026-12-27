@@ -13,8 +13,7 @@ use wasmtime_wasi::{clocks::WasiClocksView, p2::bindings::clocks::monotonic_cloc
 use super::compiled::{self, Mark};
 use super::ModuleCtx;
 
-type Carried = (f64, f64, f64, f64, f64, f64, f64, f64);
-type Entry = TypedFunc<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>;
+type Entry = TypedFunc<(i32, i64, i64, i64, i64), i64>;
 
 #[derive(Default, Clone, Copy)]
 struct Quick(u64);
@@ -98,11 +97,32 @@ type Job = Box<dyn FnOnce(bool) + Send>;
 
 #[derive(Default)]
 struct Queue {
-    urgent: std::collections::VecDeque<Job>,
-    later: std::collections::VecDeque<Job>,
+    urgent: std::collections::VecDeque<(usize, Job)>,
+    later: std::collections::VecDeque<(usize, Job)>,
     closed: bool,
     left: bool,
     running: usize,
+    at_once: usize,
+    threads: usize,
+}
+
+/// How many bytes of Wasm are compiled at once for each thread there is, or one
+/// unit if that is larger. A unit has 30 KB on average, and what Cranelift holds
+/// goes by the size of what it compiles: this keeps the large ones from being
+/// compiled all together.
+const FOR_A_THREAD: usize = 48 << 10;
+
+impl Queue {
+    /// The next job, unless it is to wait for those that run.
+    fn next(&mut self) -> Option<(usize, Job)> {
+        let size = self.urgent.back().or_else(|| self.later.front())?.0;
+        if self.running > 0 && self.at_once + size > self.threads * FOR_A_THREAD {
+            return None;
+        }
+        self.running += 1;
+        self.at_once += size;
+        self.urgent.pop_back().or_else(|| self.later.pop_front())
+    }
 }
 
 #[derive(Default)]
@@ -112,7 +132,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn submit(&mut self, urgent: bool, job: Job) {
+    fn submit(&mut self, urgent: bool, size: usize, job: Job) {
         if self.workers.is_empty() {
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
             let most = std::env::var("NAUTRA_COMPILE_THREADS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(usize::MAX);
@@ -123,10 +143,11 @@ impl Pool {
         }
         let (lock, ready) = &*self.shared;
         let Ok(mut queue) = lock.lock() else { return };
+        queue.threads = self.workers.len();
         if urgent {
-            queue.urgent.push_back(job);
+            queue.urgent.push_back((size, job));
         } else {
-            queue.later.push_back(job);
+            queue.later.push_back((size, job));
         }
         ready.notify_one();
     }
@@ -150,11 +171,11 @@ impl Pool {
             return false;
         }
         queue.left = true;
-        let mut queued: Vec<Job> = queue.urgent.drain(..).collect();
+        let mut queued: Vec<(usize, Job)> = queue.urgent.drain(..).collect();
         queued.extend(queue.later.drain(..));
         let behind = queue.running > 0 || !queued.is_empty();
         drop(queue);
-        for job in queued.drain(..) {
+        for (_, job) in queued.drain(..) {
             job(false);
         }
         behind
@@ -164,14 +185,13 @@ impl Pool {
 fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
     let (lock, ready) = shared;
     loop {
-        let (job, whole) = {
+        let (size, job, whole) = {
             let Ok(mut queue) = lock.lock() else { return };
             loop {
-                if let Some(job) = queue.urgent.pop_back().or_else(|| queue.later.pop_front()) {
-                    queue.running += 1;
-                    break (job, !queue.left);
+                if let Some((size, job)) = queue.next() {
+                    break (size, job, !queue.left);
                 }
-                if queue.closed {
+                if queue.closed && queue.urgent.is_empty() && queue.later.is_empty() {
                     return;
                 }
                 queue = match ready.wait(queue) {
@@ -180,25 +200,24 @@ fn work(shared: &(std::sync::Mutex<Queue>, std::sync::Condvar)) {
                 };
             }
         };
-        let running = Running(shared);
+        let running = Running(shared, size);
         job(whole);
-        drop(running);
         // What a unit took to compile goes back before the next one: held until
         // there was nothing left to do, it was 40 to 60 MiB more at the most.
         give_back();
+        drop(running);
     }
 }
 
-struct Running<'a>(&'a (std::sync::Mutex<Queue>, std::sync::Condvar));
+struct Running<'a>(&'a (std::sync::Mutex<Queue>, std::sync::Condvar), usize);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         let (lock, ready) = self.0;
         let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.running -= 1;
-        if queue.closed {
-            ready.notify_all();
-        }
+        queue.at_once -= self.1;
+        ready.notify_all();
     }
 }
 
@@ -993,7 +1012,7 @@ async fn link(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, module: &Modul
         if slot >= caller.data().translated.modules.len() as u64 {
             continue;
         }
-        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64, f64, f64, f64, f64, f64, f64, f64, f64), (i64, f64, f64, f64, f64, f64, f64, f64, f64)>(&mut *caller, &k.to_string())?;
+        let run = instance.get_typed_func::<(i32, i64, i64, i64, i64), i64>(&mut *caller, &k.to_string())?;
         table.set(&mut *caller, slot, Ref::Func(Some(*run.func())))?;
         caller.data_mut().translated.modules[slot as usize] = Some(run);
     }
@@ -1367,6 +1386,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                 let kept = caller.data().translated.kept.clone();
                 let engine = caller.engine().clone();
                 let (sent, made) = std::sync::mpsc::channel();
+                let size = wasm.len();
                 let job: Job = Box::new(move |whole| {
                     if let Some(dir) = &kept {
                         private_dir(dir);
@@ -1382,7 +1402,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                     PROBE[14].fetch_add(begun.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let _ = sent.send(made);
                 });
-                caller.data_mut().translated.pool.submit(true, job);
+                caller.data_mut().translated.pool.submit(true, size, job);
                 if let Some(dir) = caller.data().translated.kept.clone() {
                     let state = &caller.data().translated;
                     let known: Vec<Known> = learned.iter().filter(|(space, known)| known.heads().any(|head| state.slot(*space, head).is_none())).map(|(_, known)| known.clone()).collect();
@@ -1451,13 +1471,8 @@ pub(super) fn add_to_linker(linker: &mut Linker<ModuleCtx>) -> Result<(), Error>
                         run
                     }
                 };
-                let c: Carried = {
-                    let data = memory.data(&caller);
-                    let r = |n: usize| f64::from_bits(long(data, rbase + n * 8).unwrap_or(0) as u64);
-                    (r(0), r(1), r(2), r(3), r(19), r(20), r(21), r(31))
-                };
-                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0, c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)).await?;
-                let total = budget - (gave.0 >> 1);
+                let gave = run.call_async(&mut caller, (mbase as u32 as i32, fbase as i64, budget - done, pc, 0)).await?;
+                let total = budget - (gave >> 1);
                 if total <= done {
                     probe(10);
                     break;

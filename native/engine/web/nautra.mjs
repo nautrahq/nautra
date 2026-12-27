@@ -4,8 +4,6 @@ import { createShelf, PAST } from "./shelf.mjs";
 const SUCCESS = 0, BADF = 8, NOENT = 44, INVAL = 28, NOTDIR = 54, ROFS = 69;
 const PAYLOAD = 12;
 const AT_PC = 256, AT_STOP = 280, AT_CACHE = 400, CACHE_SLOTS = 65536;
-// The guest registers a translated region takes and passes on as arguments (kernel/src/translate.almd).
-const CARRIED = [0, 1, 2, 3, 19, 20, 21, 31];
 const enc = new TextEncoder();
 
 class Exit extends Error {
@@ -86,13 +84,12 @@ function pipe() {
 const agent = globalThis.navigator?.userAgent ?? "";
 const tailCalls = !(/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent));
 
-// The loop, in Wasm: going back to JavaScript after every region is several times slower, and a
-// carried register is an f64 that a JavaScript engine may change when its bits are a NaN's.
+// The loop, in Wasm: going back to JavaScript after every region is several times slower.
 //   none(pc) = -1                    what a region is given for find where it may not go on
 //   go(mem, size, regs, budget, done, cache, slot):
 //     loop
-//       twice what was left, one more when the kernel goes on, and the carried registers =
-//         code[slot](mem, size, budget - done, regs.pc, 0, the carried registers)
+//       twice what was left, one more when the kernel goes on =
+//         code[slot](mem, size, budget - done, regs.pc, 0)
 //       total = budget - what was left
 //       if total <= done, return done;  done = total
 //       if done >= budget or regs.stop, return done
@@ -101,14 +98,13 @@ const uleb = (n) => (n < 128 ? [n] : [(n & 127) | 128, ...uleb(n >> 7)]);
 const section = (id, body) => [id, ...uleb(body.length), ...body];
 const named = (s) => [s.length, ...enc.encode(s)];
 const func = (locals, body) => [...uleb(locals.length + body.length + 1), ...locals, ...body, 0x0b];
-const I32 = 0x7f, I64 = 0x7e, F64 = 0x7c;
-const EIGHT = CARRIED.map(() => F64);
+const I32 = 0x7f, I64 = 0x7e;
 const get = (n) => [0x20, n], set = (n) => [0x21, n], tee = (n) => [0x22, n];
 const load = (offset) => [0x29, 3, ...uleb(offset)];
 const leave = [0x04, 0x40, ...get(4), 0x0f, 0x0b]; // if: return done
 const LOOP = new Uint8Array([
   0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-  ...section(1, [3, 0x60, 13, I32, I64, I64, I64, I64, ...EIGHT, 9, I64, ...EIGHT, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
+  ...section(1, [3, 0x60, 5, I32, I64, I64, I64, I64, 1, I64, 0x60, 1, I64, 1, I32, 0x60, 7, I32, I64, I32, I64, I64, I32, I32, 1, I64]),
   ...section(2, [3, ...named("env"), ...named("memory"), 2, 0, 0, ...named("env"), ...named("code"), 1, 0x70, 0, 0, ...named("env"), ...named("find"), 0, 1]),
   ...section(3, [2, 1, 2]),
   ...section(7, [2, ...named("none"), 0, 1, ...named("go"), 0, 2]),
@@ -118,8 +114,8 @@ const LOOP = new Uint8Array([
       0x03, 0x40,
       ...get(2), ...load(AT_PC), ...set(8),
       ...get(3),
-      ...get(0), ...get(1), ...get(3), ...get(4), 0x7d, ...get(8), 0x42, 0, ...CARRIED.flatMap((n) => [...get(2), 0x2b, 3, ...uleb(n * 8)]), ...get(6), 0x11, 0, 0,
-      ...CARRIED.map(() => 0x1a), 0x42, 1, 0x87, 0x7d, ...set(7),
+      ...get(0), ...get(1), ...get(3), ...get(4), 0x7d, ...get(8), 0x42, 0, ...get(6), 0x11, 0, 0,
+      0x42, 1, 0x87, 0x7d, ...set(7),
       ...get(7), ...get(4), 0x57, ...leave,
       ...get(7), ...set(4),
       ...get(4), ...get(3), 0x59, ...leave,

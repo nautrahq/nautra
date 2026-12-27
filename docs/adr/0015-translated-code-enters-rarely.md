@@ -154,13 +154,35 @@ Each step on top of the one before, a Mac M4 Pro, whole process, billions:
 | A page in reach costs no jump, a branch on a condition is one | 125 | 34 to 36 |
 | A block goes on past a forward branch | 120 | 33 |
 
-Calls as Wasm calls gave nothing when tried alone, above. They do here because the caller goes on in the block after the call, without the cache, the way in and the dispatch, and because the eight registers come back in registers.
+Calls as Wasm calls gave nothing when tried alone, above. They do here because the caller goes on in the block after the call, without the cache, the way in and the dispatch, and because the eight registers come back in registers (no longer so, see below).
 
 What the compiler does with a unit that is one loop: everything that does not change in it is worked out on the way in, for whichever block then runs, constants handed to an exit included. Stopping that everywhere made real loops slower (153 to 157), so only a unit that never goes back is no longer a loop.
 
 Leaving flags out was tried above and gave little. Of 408,785 states of one instruction none can show whether it is right, so `kernel/check/programs.py` makes short programs that `runcheck` runs both ways.
 
 Rails (`scripts/rails.py`), three pairs run at the same time on a busy machine, seconds to the first answer: 761 and 626 with nothing translated before, 741 and 541, 787 and 621 with what was kept.
+
+### Measured on goroutines that take turns, on macOS
+
+Two goroutines handing a number back and forth stay in translated code (5.5 billion instructions, 0.2 million of them stepped) and yet took 2,260 ns a turn, where Linux on one CPU takes about 200. The guest's part is about 2,750 instructions, the host's was 54,500. Of samples of the host's code, 26 % were in the way into a unit and 30 % in what is around calls and returns.
+
+| Step, each on the one before | host instructions a turn | ns |
+| --- | --- | --- |
+| Before | 54,500 | 2,260 |
+| A block keeps the page a base register led to last, a unit the stack pointer's | 53,500 | 2,300 |
+| A unit has the small functions it calls as its own | 46,700 | 1,920 |
+| No registers are carried from unit to unit | 42,400 | 1,810 |
+
+- A function is part of the unit that calls it when it is small (48 instructions, with what it calls) and every way it has been seen to go ends in its return. The call is then a branch and the return a comparison. A way it was not seen to go leaves the unit, and the return there passes the unit that waits: right, but slower.
+- Such a copy has a budget apart from the unit's own blocks, and nothing outside enters the unit by it. Without the first the caller itself was cut in pieces, and without the second the function never got a unit of its own; either made small allocations a fifth slower than before.
+- Such copies come to 128 instructions a unit at most. With 160 a function and 512 a unit the switch took 1 % fewer instructions and no less time, and a first run of Python with HTTP and TLS held 582 MiB at most where it held 561 before and holds 536 now (macOS, median of three).
+- That was not enough on Linux, where `linux_guest` still saw 492 to 514 MiB for the 472 to 479 before (496 are allowed). What Cranelift holds goes by the size of what it compiles, and several large units could be compiled together. Now 48 KB of Wasm are compiled at once for each thread there is, or one unit if it is larger: the first run above holds 515 to 533 MiB (resident, three threads) where it held 558 to 584, and takes 10.1 s where it took 9.8.
+- Only where the unit comes at least a quarter as often as at its start: copies everywhere made the first `python3 -c 'print(1)'` 1.6 → 2.1 s, and this leaves it where it was.
+- Carrying the eight registers (above) paid while every call was a Wasm call. With the short ones gone it cost more than it saved: they were what the compiler kept writing to its stack and reading back. `cc1` on one file takes 9 % fewer instructions than before and the same time.
+- Keeping pages gave nothing by itself, since the processor does the two loads beside the rest, and 2 to 5 % once calls were out of the way.
+- Tried and dropped: no code motion out of loops for the whole engine (59,000 instructions), naming constants to the compiler ahead of their use, units of 1,024 instructions.
+
+`runcheck` could not see any of this: it had no record of what had run, so no function was ever taken in. It now has one in every other group, and its programs call from a function and go over the end of a page. Three planted mistakes (a return to the wrong place, an unchecked page, a pair over a page's end) are each found in 8,000 programs.
 
 ## What is kept
 
