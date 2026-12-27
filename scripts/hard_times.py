@@ -207,20 +207,36 @@ def hurt():
     wrong, count = [], 0
     for turn in range(args.rounds * 2):
         time.sleep(1)
+        # What is kept of many regions together is made again from the rest.
+        if turn % 2:
+            for file in (own / "cache" / "compiled").glob("translated-*/index/*.*"):
+                file.unlink()
         files = [f for f in (own / "cache" / "compiled").rglob("*") if f.is_file() and f.stat().st_size and not f.name.startswith(("module-", "."))]
         for file in rng.sample(files, max(1, len(files) // 4)):
-            size, how = file.stat().st_size, rng.randrange(4)
-            file.chmod(0o600)
-            with open(file, "r+b") as f:
-                if how == 0:
-                    f.truncate(rng.randrange(size))
-                elif how == 1:
-                    f.truncate(0)
-                else:
-                    for _ in range(1 if how == 2 else 40):
-                        f.seek(rng.randrange(size))
-                        f.write(rng.randbytes(1))
-            count += 1
+            # nautra may have found it damaged, and taken it away.
+            try:
+                size, how = file.stat().st_size, rng.randrange(5)
+                file.chmod(0o600)
+                with open(file, "r+b") as f:
+                    if how == 0:
+                        f.truncate(rng.randrange(size))
+                    elif how == 1:
+                        f.truncate(0)
+                    elif how == 4:
+                        # A number that is another number, in an index or in code.
+                        held = bytearray(f.read())
+                        digits = [k for k, b in enumerate(held) if 48 <= b < 56]
+                        for k in rng.sample(digits, min(len(digits), 20)):
+                            held[k] ^= 1
+                        f.seek(0)
+                        f.write(held)
+                    else:
+                        for _ in range(1 if how == 2 else 40):
+                            f.seek(rng.randrange(size))
+                            f.write(rng.randbytes(1))
+                count += 1
+            except FileNotFoundError:
+                pass
         got = run(PYTHON, "python3", "-c", sums, at=own)
         if got[:2] != (0, right):
             wrong.append((turn, got))
