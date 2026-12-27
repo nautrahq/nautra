@@ -894,6 +894,17 @@ fn parse(line: &str) -> Option<Known> {
     Some(Known { wasm, guest, k, at: std::sync::Arc::new(Covered { heads, spans }) })
 }
 
+/// The module a line of an index names, when it is a line as `line` writes one.
+pub(super) fn unit_of(text: &str) -> Option<String> {
+    let known = parse(text)?;
+    (line(&known).trim_end() == text).then(|| compiled::written(&known.wasm))
+}
+
+/// Where what this program's kernels translate is kept, by name.
+pub(super) fn own_dirs(together: &[u8], wide: &[u8]) -> Vec<String> {
+    vec![Keeps::Together.dir(together), Keeps::Wide.dir(wide)]
+}
+
 fn line(known: &Known) -> String {
     let heads: Vec<String> = known.at.heads.iter().map(|h| h.to_string()).collect();
     let spans: Vec<String> = known.at.spans.iter().map(|(lo, hi)| format!("{lo}-{hi}")).collect();
@@ -1174,6 +1185,15 @@ pub(super) fn build_bundles(dir: &Path, engine: &wasmtime::Engine) {
         .unwrap_or_default();
     for sh in shards {
         let known = read_shard(dir, sh);
+        // A bundle made for runs of the other kind is compiled for this one too:
+        // the same units in the same order, so that it stays the same module.
+        for kind in ["bundle", "extra"] {
+            if let Some((digest, seen, base, _)) = read_bundle(dir, sh, kind) {
+                if let Some(regions) = known.get(base..seen).filter(|_| !compiled::has_small(dir, engine, &digest)) {
+                    build_bundle(dir.to_path_buf(), engine.clone(), sh, regions.to_vec(), seen, base, kind);
+                }
+            }
+        }
         let main = read_bundle(dir, sh, "bundle").map(|(_, seen, _, _)| seen).unwrap_or(0);
         let covered = read_bundle(dir, sh, "extra").filter(|(_, seen, base, _)| *base == main && *seen > main).map(|(_, seen, _, _)| seen).unwrap_or(main);
         if let Some((regions, base, kind)) = bundle_job(&known, main, covered) {
