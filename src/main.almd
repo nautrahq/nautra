@@ -101,6 +101,8 @@ local effect fn translate_ahead(store_dir: String, digest: String, quiet: Bool) 
       },
       err(_) => (),
     }
+    let _ = fs.remove_all("${ahead_dir(store_dir, digest)}.making")
+    if carried and not fs.is_dir(ahead_dir(store_dir, digest)) then eprintln("nautra: the image's translated code was not compiled: out of memory, perhaps. Runs translate the code again until `nautra rmi` and a pull that has more")
   }
 }
 
@@ -2230,7 +2232,7 @@ local effect fn dispatch(args: List[String]) -> Int = {
     // (authenticator.almd).
     "__auth" => authenticator.run()!,
     "__kernel_code" => {
-      let said_back = engine.nt_kernel_code(list.get(said, 0) ?? "")
+      let said_back = engine.nt_kernel_code(said |> list.join("\n"))
       guard said_back == "" else err(said_back)!
       0
     },

@@ -38,6 +38,10 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- The first run of a Linux image with `--timeout` took nearly 2 GB, whatever it
+  ran, and was killed in a smaller container: nautra compiled its kernel for runs
+  with a deadline then. It is compiled in the release now, as the one for runs
+  with none was.
 - **Linux guests start in Firefox every time.** Some starts of a large
   application failed there, at a different place each time. An application is
   also told that it is Firefox that asks: the editor of WordPress goes by it.
