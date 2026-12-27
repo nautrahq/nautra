@@ -40,6 +40,38 @@ jobs:
           set -o pipefail
           git diff --name-only --no-renames HEAD^1 HEAD | tee /dev/stderr | python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
 
+  # Nautra's own tests, apart from the job that builds and runs what is
+  # shipped: they take 35 to 57 minutes, and the two in a row ran past the
+  # limit on x86-64.
+  unit:
+    needs: scope
+    if: needs.scope.outputs.suite == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.97 or newer
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('almide.toml', 'examples/rust/*/Cargo.lock') }}
+      - name: Almide
+        run: bash scripts/install-almide.sh
+      - name: Check
+        run: .tools/almide/almide check src/main.almd
+      - name: Unit tests
+        run: .tools/almide/almide test
+
   linux:
     needs: scope
     if: needs.scope.outputs.suite == 'true'
@@ -51,11 +83,10 @@ jobs:
         # (Amazon Bedrock AgentCore Runtime); x86-64 is what the rest do.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    # About 20 minutes as a rule. The first run after a Rust example changes,
-    # and the first on a branch with no cache of its own (main after a merge),
-    # compiles DuckDB again: 45 minutes before the integration suite starts on
-    # x86-64. A job that is cut short saves no cache, so the next one is as
-    # slow; the limit leaves room for it.
+    # About 35 minutes on x86-64, 25 on arm64. The first run after a Rust
+    # example changes compiles DuckDB again, some 17 minutes more. A job that
+    # is cut short saves no cache, so the next one is as slow; the limit
+    # leaves room for it.
     timeout-minutes: 90
     services:
       registry:
@@ -82,10 +113,6 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('almide.toml', 'examples/rust/*/Cargo.lock') }}
       - name: Almide
         run: bash scripts/install-almide.sh
-      - name: Check
-        run: .tools/almide/almide check src/main.almd
-      - name: Unit tests
-        run: .tools/almide/almide test
       # Built as a release is (release.yml: optimized, and linked statically
       # against musl), so what is run here is what a tag would ship.
       - name: Build
