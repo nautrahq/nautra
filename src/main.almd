@@ -1908,7 +1908,7 @@ local effect fn cmd_load(args: List[String]) -> Int = {
 // Writes a Linux image as a site that runs it in the browser. Nothing of it is
 // run here, so nothing is translated ahead for this machine.
 local effect fn cmd_web(args: List[String]) -> Int = {
-  let w = words(args, ["-q", "--quiet"], ["-o", "--output", "--port", "-m", "--memory", "-e", "--env", "--pull"], "web")!
+  let w = words(args, ["-q", "--quiet"], ["-o", "--output", "--port", "-m", "--memory", "-e", "--env", "--name", "--pull"], "web")!
   let name = match w.names {
     [one] => one,
     _ => err("web takes one image: nautra web -o DIR IMAGE")!,
@@ -1923,6 +1923,7 @@ local effect fn cmd_web(args: List[String]) -> Int = {
   }
   guard memory >= 16777216 and memory <= web.MOST_MEMORY else err("-m takes from 16m to 2g here: the image and its memory share one tab")!
   let said = each(w, ["-e", "--env"]) |> list.map((text) => web.variable(text)!)!
+  let title = web.title(reference.parse(name)!, valued(w, ["--name"]))!
   let fetch = (dir: String, r: reference.Reference) => {
     if not quiet then eprintln("pulling ${reference.key(r)}")
     registry.pull(dir, r, linux.ARCHITECTURE)
@@ -1932,7 +1933,7 @@ local effect fn cmd_web(args: List[String]) -> Int = {
   let doc = config_doc(store_dir, manifest)!
   let launch = linux.launch(doc, []) |> result.map_err((e) => "${key}: ${e}")!
   let port = web.port(doc, valued(w, ["--port"])) |> result.map_err((e) => "${key}: ${e}")!
-  let size = web.write(store_dir, manifest, { ...launch, env: web.together(launch.env, said) }, name, port, memory, out)!
+  let size = web.write(store_dir, manifest, { ...launch, env: web.together(launch.env, said) }, title, port, memory, out)!
   if not quiet then eprintln("nautra: ${human_size(size)} of image, port ${port}. Serve ${out} at the root of a site; everything in the image can be read there")
   println(out)
   0

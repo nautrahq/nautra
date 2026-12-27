@@ -293,7 +293,8 @@ fn of(command: String) -> String? = match command {
         --platform linux/arm64   accepted: it is the one platform there is
   """),
   "web" => some("""
-  Usage: nautra web -o DIR [--port PORT] [-m SIZE] [-e NAME=VALUE]… IMAGE
+  Usage: nautra web -o DIR [--name TEXT] [--port PORT] [-m SIZE]
+                    [-e NAME=VALUE]… IMAGE
 
   Writes a site of static files that runs a Linux image (linux/arm64) in the
   browser of whoever opens it: no server runs it. The image is started as it
@@ -306,6 +307,8 @@ fn of(command: String) -> String? = match command {
                         more than one
     -m, --memory SIZE   the image's memory, up to 2g (1g unless said)
     -e, --env NAME=VALUE  a variable, over the image's own
+        --name TEXT     what the page calls the application (the last part of
+                        the image's name unless said)
         --pull WHEN     always, missing (unless said) or never
     -q, --quiet         print DIR and nothing else
 

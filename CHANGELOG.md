@@ -13,7 +13,8 @@ Releases before this file was started are described on the
   files that runs a Linux image in the browser of whoever opens it, with no
   server: `nautra web -o site docker.io/library/redmine:6-alpine`.
   The image is kept in the browser's storage and read from there in parts, so
-  that it is downloaded once and takes no memory of its own.
+  that it is downloaded once and takes no memory of its own. `--name` says what
+  the page calls the application.
 
 - [`nautra load`](docs/reference/cli/load.md) takes in what `docker save` writes, so
   an image built on this machine runs here, or goes into a site, without a

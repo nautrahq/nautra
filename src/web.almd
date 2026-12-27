@@ -10,6 +10,7 @@ import self.engine
 import self.image
 import self.linux
 import self.oci
+import self.reference
 import self.store
 
 // What the page keeps to itself, beside the application's own paths.
@@ -45,6 +46,18 @@ fn port(doc: Value, said: Option[String]) -> Int! = match said {
       _ => err("the image exposes ports ${ports |> list.map(int.to_string) |> list.join(", ")}: name the one that answers a browser with --port")!,
     }
   },
+}
+
+// What the page calls the application: the words said for it, or the last part
+// of the image's name. Whoever opens the site has no use for the registry it
+// came from, nor for its tag.
+fn title(r: reference.Reference, said: Option[String]) -> String! = match said {
+  some(text) => {
+    let shown = string.trim(oci.printable(text))
+    guard shown != "" and string.len(shown) <= 80 else err("--name takes what the page calls the application, up to 80 characters")
+    ok(shown)
+  },
+  none => ok(path.basename(r.repository)),
 }
 
 // A variable is written into the site as it is said. The name alone, which on
@@ -96,7 +109,7 @@ effect fn write(store_dir: String, m: oci.Manifest, launch: linux.Launch, name: 
     total = total + bytes.len(data)
   }
   let site = value.object([
-    ("name", value.string(oci.printable(name))),
+    ("name", value.string(name)),
     ("args", words(launch.args)),
     ("env", words(launch.env |> list.map((e) => "${e.name}=${e.value}"))),
     ("user", value.string(launch.user)),
@@ -121,6 +134,14 @@ test "the port is the one named, or the only one the image exposes" {
   assert(result.is_err(port(value.object([]), none)))
   assert(result.is_err(port(exposing([]), some("0"))))
   assert(result.is_err(port(exposing([]), some("http"))))
+}
+
+test "the page is called what was said, or the image's own short name" {
+  assert_eq(title(reference.parse("localhost:5066/you/notes:v2")!, none), ok("notes"))
+  assert_eq(title(reference.parse("my-app")!, none), ok("my-app"))
+  assert_eq(title(reference.parse("my-app")!, some(" 営業メモ ")), ok("営業メモ"))
+  assert(result.is_err(title(reference.parse("my-app")!, some("  "))))
+  assert(result.is_err(title(reference.parse("my-app")!, some(string.repeat("a", 81)))))
 }
 
 test "a variable of the line takes the place of the image's, and always says its value" {
