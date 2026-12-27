@@ -6,7 +6,7 @@
     python3 scripts/ci_scope.py --test
 
 Prints two lines for $GITHUB_OUTPUT:
-    suite=true|false    the `linux` job: unit tests, examples, integration
+    suite=true|false    the `unit` and `linux` jobs: unit tests, examples, integration
     engine=true|false   the jobs that run the engine and nautra's kernel
 
 A file is left out only when a rule below names it. One that no rule names,

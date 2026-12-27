@@ -304,8 +304,9 @@ expect("a slow connection holds up no other, and none fills memory", out.split("
 # 40 MiB more than before page tables (ADR-0013 §3): each access carries its
 # look into the remembered pages, so translated code is about a fifth larger,
 # and Cranelift holds more while it compiles it (the largest anonymous run in
-# held_by: 116 to 150 MiB before, 163 to 173 after).
-expect(f"nautra held {peak} MiB at most meanwhile", 0 < peak < 256 + 240, held_by)
+# held_by: 116 to 150 MiB before, 163 to 173 after). It is 439 to 496 MiB in
+# 86 runs of CI, 474 in the middle: an upload held whole, 48 MiB, still shows.
+expect(f"nautra held {peak} MiB at most meanwhile", 0 < peak < 256 + 256, held_by)
 big = "0123456789abcdef" * (12 << 16)
 code, out, err, _ = run("-i", image, "sh", "-c", "sleep 2; wc -c", stdin=big)
 expect("standard input larger than a window arrives whole", out.strip() == str(len(big)), (code, out, err))
