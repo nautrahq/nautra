@@ -17,15 +17,21 @@ permissions:
   contents: read
 
 jobs:
-  # A pull request runs the jobs its files can affect (scripts/ci_scope.py);
-  # a push to main runs them all. The links between the pages are checked
-  # here, on every change: it takes a second and needs nothing built.
+  # A run has the jobs its files can affect (scripts/ci_scope.py): for a pull
+  # request the files it changes, and on main everything changed since the last
+  # commit whose run passed. Not since the push before: that one's run may have
+  # failed, or given way to this one while it waited, and what it changed would
+  # go untested. The links between the pages are checked here, on every change:
+  # it takes a second and needs nothing built.
   scope:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      suite: ${{ steps.files.outputs.suite || 'true' }}
-      engine: ${{ steps.files.outputs.engine || 'true' }}
+      suite: ${{ steps.files.outputs.suite || steps.since.outputs.suite || 'true' }}
+      engine: ${{ steps.files.outputs.engine || steps.since.outputs.engine || 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +45,18 @@ jobs:
         run: |
           set -o pipefail
           git diff --name-only --no-renames HEAD^1 HEAD | tee /dev/stderr | python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+      # With no such commit to be had, nothing is said and every job runs.
+      - id: since
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" -q '.workflow_runs[0].head_sha // empty' || true)
+          if [ -n "$passed" ] && git fetch --quiet --depth=1 origin "$passed"; then
+            echo "changed since $passed, which passed:"
+            git diff --name-only --no-renames "$passed" HEAD | tee /dev/stderr | python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
+          fi
 
   # Nautra's own tests, apart from the job that builds and runs what is
   # shipped: they take 35 to 57 minutes, and the two in a row ran past the
