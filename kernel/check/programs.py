@@ -3,12 +3,15 @@
 # programs.py COUNT [SEED]: short programs for runcheck.almd. They make flags and
 # read them in every way, near and far, branch forward, go round loops, call and
 # return, and read and write memory, so that what a translated block takes for
-# granted about the next one is put to the test.
+# granted about the next one is put to the test. One of the two functions may call
+# the other. x23 and x24 are on the two sides of where a page of the table ends,
+# and move, so that a page an access went to last is not always the next one's.
 import random, sys
 
 count, seed = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 1
 pick = random.Random(seed)
-# x26 counts a loop, x27 a second, x28 is where the memory is, x30 the way back, x18 is left alone.
+# x26 counts a loop, x27 a second, x28 is where the memory is, x30 the way back, x25 keeps
+# it over a call from a function, x18 is left alone.
 regs = [0, 1, 2, 3, 4, 5, 8, 9, 19, 20, 21, 22]
 
 
@@ -61,6 +64,22 @@ def plain():
     ])()
 
 
+def moving():
+    size, base = pick.randrange(4), pick.choice([23, 23, 24, 24, 31])
+    near = lambda: (pick.randrange(-64, 65) & 0x1FF) << 12
+    step = (pick.choice([-32, -16, 16, 32]) & 0x1FF) << 12
+    load = pick.getrandbits(1) << 22
+    return pick.choice([
+        lambda: 0x39000000 | size << 30 | load | pick.randrange(24) << 10 | base << 5 | r(),
+        lambda: 0x38000000 | size << 30 | load | near() | base << 5 | r(),
+        lambda: 0x38000400 | size << 30 | load | pick.getrandbits(1) << 11 | step | base << 5 | r(),
+        lambda: 0xA9000000 | load | (pick.randrange(-6, 7) & 0x7F) << 15 | 9 << 10 | base << 5 | 8,
+        lambda: 0xA8800000 | load | pick.getrandbits(1) << 24 | (pick.choice([-2, 2]) & 0x7F) << 15 | 9 << 10 | base << 5 | 8,
+        lambda: 0x3C800000 | load | near() | base << 5 | pick.randrange(8),
+        lambda: 0x91000000 | pick.getrandbits(1) << 30 | pick.choice([8, 16, 48]) << 10 | base << 5 | base,
+    ])()
+
+
 def body(n, leaf):
     """n words, whose branches go forward inside it; leaf says no call is in it."""
     out = []
@@ -92,7 +111,7 @@ def body(n, leaf):
             else:
                 out += [0xD1000400 | counter << 5 | counter, 0xB5000000 | (back & 0x7FFFF) << 5 | counter]
         else:
-            out.append(plain())
+            out.append(moving() if pick.random() < 0.4 else plain())
     return out
 
 
@@ -100,6 +119,8 @@ for _ in range(count):
     main = body(pick.randrange(6, 40), False)
     # A branch may not land inside a loop's own words, so it lands at the end at most.
     subs = [body(pick.randrange(2, 14), True) + [0xD65F03C0] for _ in range(2)]
+    if pick.random() < 0.5:
+        subs[0] = [0xAA1E03F9] + subs[0][:-1] + [("call", 1, False), 0xAA1903FE, 0xD65F03C0]
     # The last word is no instruction. A branch before it goes round what is called.
     size = len(main) + 1 + sum(map(len, subs))
     words = main + [0x14000000 | (size - len(main))] + subs[0] + subs[1]

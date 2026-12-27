@@ -18,62 +18,37 @@ fn l_rb() -> Int = 0
 fn l_left() -> Int = 2
 fn l_pc() -> Int = 3
 fn l_depth() -> Int = 4
-fn l_a() -> Int = 14
-fn l_t() -> Int = 15
-fn l_u() -> Int = 16
-fn l_v() -> Int = 17
-fn l_w() -> Int = 18
-fn l_lim() -> Int = 19
-fn l_f() -> Int = 20
-fn l_s() -> Int = 21
-fn l_p() -> Int = 22
-fn l_q() -> Int = 23
-fn l_r1() -> Int = 24
-fn l_r2() -> Int = 25
-fn carried_regs() -> List[Int] = [0, 1, 2, 3, 19, 20, 21, 31]
+// The i64 locals after the five parameters.
+fn l_a() -> Int = 5
+fn l_t() -> Int = 6
+fn l_u() -> Int = 7
+fn l_v() -> Int = 8
+fn l_w() -> Int = 9
+fn l_lim() -> Int = 10
+fn l_f() -> Int = 11
+fn l_s() -> Int = 12
+fn l_p() -> Int = 13
+fn l_q() -> Int = 14
+fn l_r1() -> Int = 15
+fn l_r2() -> Int = 16
 
-fn carried_at(n: Int) -> Int = list.index_of(carried_regs(), n) ?? -1
+// A register while its block has it at hand. Between blocks all of them are in
+// m, so that a unit takes nothing over and gives nothing back.
+fn l_cache(n: Int) -> Int = 17 + n
 
-fn carried(n: Int) -> Bool = carried_at(n) >= 0
-
-fn l_cache(n: Int) -> Int = if carried(n) then 65 + carried_at(n) else 26 + n
-
-fn spill_carried(mut out: Buf) -> Unit =
-  for n in carried_regs() {
-    g(out, l_rb())
-    g(out, l_cache(n))
-    wasm.access(out, 55, 3, home(n))
-  }
-
-// From unit to unit the carried registers go as f64s, bit for bit. An engine
-// has registers of their own for those, where the integers past the first few
-// would each be written to the stack and read back.
-fn pass_carried(mut out: Buf) -> Unit =
-  for n in carried_regs() {
-    g(out, l_cache(n))
-    o(out, 191)
-  }
-
-fn take_carried(mut out: Buf) -> Unit =
-  for n in carried_regs() {
-    g(out, 5 + carried_at(n))
-    o(out, 189)
-    s(out, l_cache(n))
-  }
-
-fn l_pg() -> Int = 61
-fn l_fr() -> Int = 62
-fn l_ma() -> Int = 63
-fn l_tt() -> Int = 64
-fn l_fu() -> Int = 73
-fn l_fw() -> Int = 74
-// The i64 locals after the thirteen parameters: 13 to 74, the
-// carried registers from 65.
-fn extra_locals() -> Int = 62
+fn l_pg() -> Int = 50
+fn l_fr() -> Int = 51
+fn l_ma() -> Int = 52
+fn l_tt() -> Int = 53
+fn l_fu() -> Int = 54
+fn l_fw() -> Int = 55
+fn l_key(slot: Int) -> Int = 56 + slot
+fn l_way(slot: Int) -> Int = 60 + slot
+fn extra_locals() -> Int = 59
 
 // The one i32 local, after the i64s: where an access's entry of the
 // remembered pages is in m (within).
-fn l_rb_e() -> Int = 13 + extra_locals()
+fn l_rb_e() -> Int = 5 + extra_locals()
 fn cached_flags() -> Int = 32
 
 fn most_blocks() -> Int = 64
@@ -105,7 +80,7 @@ fn regstore(mut out: Buf, at: Int) -> Unit = {
 fn home(n: Int) -> Int = if n == cached_flags() then 264 else n * 8
 
 fn cached(mut out: Buf, n: Int) -> Unit =
-  if (bits.byte(out, n)) != 0 or carried(n) then g(out, l_cache(n))
+  if (bits.byte(out, n)) != 0 then g(out, l_cache(n))
   else {
     regload(out, home(n))
     wasm.tee(out, l_cache(n))
@@ -124,7 +99,7 @@ fn flush(mut out: Buf, regs: List[Int]) -> Unit = for n in regs {
 }
 
 // The registers the block that st is the state of has changed.
-fn changed(st: Span) -> List[Int] = list.range(0, 33) |> list.filter((n) => bits.byte(st, n) >= 3 and not carried(n))
+fn changed(st: Span) -> List[Int] = list.range(0, 33) |> list.filter((n) => bits.byte(st, n) >= 3)
 
 // A mark on the usual way: what it wrote need not be written again.
 fn mark_here(mut out: Buf, pc: Int, j: Int) -> Unit = {
@@ -176,20 +151,13 @@ fn mark(mut out: Buf, pc: Int, j: Int) -> Unit = {
 fn at_left() -> Int = 408
 
 // A unit gives back twice the instructions it had left to run, one more when
-// all the units that called it are to end as well and the kernel goes on, and
-// the carried registers, which the kernel does not look at: they are in the
-// state by then. Takes what was left from the stack.
+// all the units that called it are to end as well and the kernel goes on.
+// Takes what was left from the stack.
 fn go_out(mut out: Buf) -> Unit = {
   k(out, 1)
   o(out, 134)
   k(out, 1)
   o(out, 132)
-  for _ in carried_regs() {
-    o(out, 68)
-    for _ in list.range(0, 8) {
-      o(out, 0)
-    }
-  }
   o(out, 15)
 }
 
@@ -204,7 +172,6 @@ fn state_size() -> Int = 48
 fn own_flush(mut out: Buf) -> Unit = {
   let dirty = changed(out)
   flush(out, dirty)
-  spill_carried(out)
 }
 
 fn leave(mut out: Buf, pc: Int, j: Int) -> Unit = {
@@ -237,8 +204,75 @@ fn exit_when(mut out: Buf, here: Int, j: Int, extra: Int) -> Unit = {
 // that entry. Page 0 is never remembered (its entry is 0, no key), so an
 // address below 4096, which is never the guest's, is always looked up. A page
 // is remembered for reading and for writing apart, as its rights are.
-fn within(mut out: Buf, n: Int, writes: Bool, here: Int, j: Int) -> Unit = {
-  let aligned = int.min(n, 8)
+//
+// A program reaches most of what it does through a register it has just used,
+// and there in the same page. So a block keeps the entry each of the last few
+// such registers led to, base being the register's number or -1: the page in
+// l_key and what is added to its addresses in l_way. An access through one of
+// them asks that first, which loads nothing. What is kept is an entry as it was
+// read, so it is as good as the table until the kernel runs, and that is never
+// within a block. What the stack pointer led to is kept from block to block, until
+// another unit is called.
+fn within(mut out: Buf, n: Int, writes: Bool, base: Int, here: Int, j: Int) -> Unit = {
+  let slot = slot_of(out, base)
+  let known = slot == 3 or (slot >= 0 and (not writes or kept_to_write(out, slot)))
+  if known then {
+    g(out, l_a())
+    g(out, l_way(slot))
+    o(out, 124)
+    s(out, l_ma())
+    g(out, l_a())
+    k(out, int.bor(-65536, int.min(n, 8) - 1))
+    o(out, 131)
+    g(out, l_key(slot))
+    o(out, 82)
+    past_page(out, n)
+    o(out, 4)
+    o(out, 64)
+    asked_of_table(out, n, writes, slot, writes or slot == 3 or kept_to_write(out, slot), here, j, 1)
+    o(out, 11)
+  } else {
+    let into = if base < 0 then -1 else if slot >= 0 then slot else bits.byte(out, 47)
+    asked_of_table(out, n, writes, into, writes, here, j, 0)
+    if into >= 0 then {
+      bytes.put_int(out, 44 + into, base + 1 + (if writes then 64 else 0), U8)
+      if slot < 0 then bytes.put_int(out, 47, (into + 1) % 3, U8)
+    }
+  }
+}
+
+// Where a block keeps the page register n led to: 3 is the stack pointer's, the
+// others are named in the block's state with 64 for a page that may be written.
+fn slot_of(st: Span, n: Int) -> Int =
+  if n == 31 then 3
+  else if n < 0 then -1
+  else list.find([0, 1, 2], (x) => int.band(bits.byte(st, 44 + x), 63) == n + 1) ?? -1
+
+fn kept_to_write(st: Span, slot: Int) -> Bool = bits.byte(st, 44 + slot) >= 64
+
+// No page: an address without its last sixteen bits is never this.
+fn no_page() -> Int = 32768
+
+fn forget_stack(mut out: Buf) -> Unit = {
+  k(out, no_page())
+  s(out, l_key(3))
+}
+
+// Of n bytes held to a multiple of 8 only, whether they go past the page's end
+// as well, with the i32 on the stack.
+fn past_page(mut out: Buf, n: Int) -> Unit = if n > 8 then {
+  g(out, l_a())
+  k(out, 65535)
+  o(out, 131)
+  k(out, 65536 - n)
+  o(out, 86)
+  o(out, 114)
+}
+
+// The access asks the space's table: of pages to write if to_write, any of which
+// may be read as well. Its entry goes to slot, if that is not below 0. extra is
+// how many blocks deeper than the access this is.
+fn asked_of_table(mut out: Buf, n: Int, writes: Bool, slot: Int, to_write: Bool, here: Int, j: Int, extra: Int) -> Unit = {
   g(out, l_mb())
   g(out, l_a())
   k(out, 12)
@@ -251,24 +285,25 @@ fn within(mut out: Buf, n: Int, writes: Bool, here: Int, j: Int) -> Unit = {
   g(out, l_a())
   g(out, l_rb_e())
   wasm.access(out, 41, 3, pages.remembered() + 8)
+  if slot >= 0 then wasm.tee(out, l_way(slot))
   o(out, 124)
   s(out, l_ma())
   g(out, l_rb_e())
-  wasm.access(out, 41, 3, if writes then pages.remembered_to_write() else pages.remembered())
-  g(out, l_a())
-  k(out, int.bor(-65536, aligned - 1))
-  o(out, 131)
-  k(out, 32768)
-  o(out, 132)
-  o(out, 82)
-  if n > aligned then {
-    g(out, l_a())
-    k(out, 65535)
-    o(out, 131)
-    k(out, 65536 - n)
-    o(out, 86)
-    o(out, 114)
+  wasm.access(out, 41, 3, if to_write then pages.remembered_to_write() else pages.remembered())
+  if slot >= 0 then {
+    k(out, no_page())
+    o(out, 133)
+    wasm.tee(out, l_key(slot))
   }
+  g(out, l_a())
+  k(out, int.bor(-65536, int.min(n, 8) - 1))
+  o(out, 131)
+  if slot < 0 then {
+    k(out, no_page())
+    o(out, 132)
+  }
+  o(out, 82)
+  past_page(out, n)
   o(out, 4)
   o(out, 64)
   g(out, l_mb())
@@ -279,7 +314,7 @@ fn within(mut out: Buf, n: Int, writes: Bool, here: Int, j: Int) -> Unit = {
   wasm.tee(out, l_ma())
   k(out, 0)
   o(out, 83)
-  exit_when(out, here, j, 1)
+  exit_when(out, here, j, 1 + extra)
   o(out, 11)
 }
 
@@ -290,7 +325,7 @@ let WRITES = 65536
 // they leave its page, the page has no frame (the interpreter gives it one) or
 // its rights do not allow it. n has WRITES added for a store. The tables are
 // pages.almd's. A page found takes its entry
-// among those within() remembers, so the code each access carries is only the
+// among those an access remembers, so the code each access carries is only the
 // call; one whose pieces differ in rights is looked up each time.
 fn lookup() -> Bytes = {
   var out = bytes.new_buf()
@@ -1346,7 +1381,7 @@ fn literal(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     let n = if vector then int.bshl(4, opc) else (if opc == 1 then 8 else 4)
     k(out, a)
     s(out, l_a())
-    within(out, n, false, here, j)
+    within(out, n, false, -1, here, j)
     if vector then vload(out, t, n, 0)
     else {
       gload(out, n, opc == 2, 0)
@@ -1378,7 +1413,7 @@ fn pair(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       o(out, 124)
     }
     s(out, l_a())
-    within(out, w * 2, not loading, here, j)
+    within(out, w * 2, not loading, n, here, j)
     if vector then {
       if loading then {
         vload(out, t, w, 0)
@@ -1453,7 +1488,7 @@ fn single(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
       },
     }
     s(out, l_a())
-    if not prefetch then within(out, w, if vector then bits.bit(i, 22) == 0 else opc == 0, here, j)
+    if not prefetch then within(out, w, if vector then bits.bit(i, 22) == 0 else opc == 0, n, here, j)
     if vector then {
       if bits.bit(i, 22) == 1 then vload(out, t, w, 0) else vstore(out, t, w, 0)
     } else if not prefetch then match opc {
@@ -2196,9 +2231,9 @@ fn admits(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int,
   if list.contains(seen, h) or not readable(m, h) then false
   else if h != start and map.contains(done, h) then false
   else if not near(h, places) and list.len(places) >= most_places() then false
-  else list.fold(found, 0, (a, p) => a + p.len) < unit_budget()
+  else list.fold(found, 0, (a, p) => if map.contains(TAKEN, p.head) then a else a + p.len) < unit_budget()
 
-fn called(m: Span, p: Piece) -> List[Int] = {
+fn called(p: Piece) -> List[Int] = {
   let i = p.last
   if bits.field(i, 26, 6) == 37 then [target(p.end - 4, bits.field(i, 0, 26), 26)] else []
 }
@@ -2217,11 +2252,79 @@ fn step(m: Span, start: Int, heat: Map[Int, Int], done: Map[Int, Int], h: Int, q
   else match block(m, h, bytes.zeros(48)) {
     none => gather(m, start, heat, done, queue, later, seen + [h], places, found),
     some(p) => {
-      let callees = called(m, p)
+      let callees = called(p)
+      // Where the unit seldom comes, a call stays one.
+      let often = h == start or (map.get(heat, h) ?? 0) * 4 >= (map.get(heat, start) ?? 1)
+      let more = list.flat_map(if often then callees else [], (t) => list.filter(inner(m, t, heat, done, []), (q) => not list.contains(seen, q.head) and q.head != h)) |> taken
       let own = list.filter(p.next + list.map(p.sides, ((_, t)) => t), (t) => not list.contains(callees, t))
       let (warm, cold) = list.partition(own, (t) => (map.get(heat, t) ?? 0) * 2 >= (map.get(heat, start) ?? 1))
-      gather(m, start, heat, done, queue + warm, later + cold, seen + [h], placed(places + [h]), found + [p])
+      gather(m, start, heat, done, queue + warm, later + cold, seen + [h] + list.map(more, (q) => q.head), placed(places + [h]), found + [p] + more)
     },
+  }
+
+// The functions called from the unit being made, each as the blocks of it a
+// program has been seen to reach, or none when it is not to be part of the unit.
+var INNER: Map[Int, List[Piece]] = map.new()
+
+fn most_inner() -> Int = 48
+
+// The blocks of such functions the unit has so far, each with its length. They
+// have a budget of their own: the unit is to be no smaller for what it calls.
+// It is a small one: 160 instructions a function and 512 a unit were no faster
+// and held 45 MiB more in a first run (ADR-0015).
+var TAKEN: Map[Int, Int] = map.new()
+
+fn most_taken() -> Int = 128
+
+fn most_taken_places() -> Int = 8
+
+fn taken(more: List[Piece]) -> List[Piece] =
+  if list.fold(more, map.fold(TAKEN, 0, (a, (_, n)) => a + n), (a, q) => a + q.len) > most_taken() or list.len(placed(map.keys(TAKEN) + list.map(more, (q) => q.head))) > most_taken_places() then []
+  else {
+    for q in more {
+      TAKEN[q.head] = q.len
+    }
+    more
+  }
+
+// The blocks of the function at t, for a unit that calls it to have as its own:
+// the call is then a jump and the return another, where a unit of its own has a
+// way in and a way out to go through. Only a function that is small and
+// whose ways, as far as they have been gone, all end in a return: one that went
+// on in another unit would return from there past the one that called. A block
+// may so be in more than one unit. under is the functions this is asked for.
+fn inner(m: Span, t: Int, heat: Map[Int, Int], done: Map[Int, Int], under: List[Int]) -> List[Piece] =
+  if list.contains(under, t) or list.len(under) >= 3 then []
+  else match map.get(INNER, t) {
+    some(had) => had,
+    none => {
+      let found = if seen_run(t, heat, done) then reached(m, [t], heat, done, under + [t], [], []) else []
+      INNER[t] = found
+      found
+    },
+  }
+
+fn seen_run(pc: Int, heat: Map[Int, Int], done: Map[Int, Int]) -> Bool = map.contains(heat, pc) or map.contains(done, pc)
+
+fn reached(m: Span, queue: List[Int], heat: Map[Int, Int], done: Map[Int, Int], under: List[Int], seen: List[Int], found: List[Piece]) -> List[Piece] =
+  match queue {
+    [] => found,
+    [h, ..rest] => if list.contains(seen, h) then reached(m, rest, heat, done, under, seen, found)
+      else if not readable(m, h) then []
+      else match block(m, h, bytes.zeros(48)) {
+        none => [],
+        some(p) => {
+          let own = list.fold(found, p.len, (a, q) => a + q.len)
+          let wished = list.flat_map(called(p), (t) => list.filter(inner(m, t, heat, done, under), (q) => not list.contains(seen, q.head)))
+          let ways = (if not p.tail or is_call(p.last) then [p.end] else p.next) + list.map(p.sides, ((_, t)) => t)
+          let ends_here = p.tail and p.next == [] and not is_return(p.last)
+          // One it calls that is too much stays a call.
+          let deeper = if list.fold(wished, own, (a, q) => a + q.len) > most_inner() then [] else wished
+          let now = found + [p] + deeper
+          if not p.tail or ends_here or own > most_inner() then []
+          else reached(m, rest + list.filter(ways, (w) => seen_run(w, heat, done)), heat, done, under, seen + [h] + list.map(deeper, (q) => q.head), now)
+        },
+      },
   }
 
 fn is_choice(i: Int) -> Bool = bits.field(i, 24, 8) == 84 or bits.field(i, 25, 6) == 26 or bits.field(i, 25, 6) == 27
@@ -2293,16 +2396,11 @@ fn called_unit(mut code: Buf, leaves: Int) -> Unit = {
   g(code, l_depth())
   k(code, 1)
   o(code, 124)
-  pass_carried(code)
   g(code, l_a())
   o(code, 167)
   o(code, 17)
   wasm.uleb(code, 0)
   wasm.uleb(code, 0)
-  for n in list.reverse(carried_regs()) {
-    o(code, 189)
-    s(code, l_cache(n))
-  }
   s(code, l_t())
   g(code, l_t())
   k(code, 1)
@@ -2311,7 +2409,6 @@ fn called_unit(mut code: Buf, leaves: Int) -> Unit = {
   o(code, 4)
   o(code, 64)
   g(code, l_t())
-  pass_carried(code)
   o(code, 15)
   o(code, 11)
   g(code, l_t())
@@ -2320,6 +2417,7 @@ fn called_unit(mut code: Buf, leaves: Int) -> Unit = {
   s(code, l_left())
   regload(code, 256)
   s(code, l_pc())
+  forget_stack(code)
   o(code, 11)
 }
 
@@ -2337,7 +2435,6 @@ fn returned(mut code: Buf) -> Unit = {
   g(code, l_left())
   k(code, 1)
   o(code, 134)
-  pass_carried(code)
   o(code, 15)
   o(code, 11)
 }
@@ -2348,8 +2445,18 @@ fn joined(spans: List[(Int, Int)]) -> List[(Int, Int)] = list.fold(spans, [], (a
   _ => acc + [(a, b)],
 })
 
+// Whether the call p ends in stays in its unit, and where the return p ends in
+// may go in it.
+fn stays(p: Piece, kept_calls: List[(Int, Int)]) -> Bool = list.any(called(p), (t) => list.contains(kept_calls, (t, p.end)))
+
+fn returns_to(p: Piece, kept_calls: List[(Int, Int)]) -> List[Int] =
+  if not is_return(p.last) then []
+  else list.filter_map(kept_calls, ((t, back)) => if list.any(map.get(INNER, t) ?? [], (q) => q.head == p.head) then some(back) else none) |> list.unique
+
 fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, Int]) -> Option[Built] = {
   JOINS = heat
+  INNER = map.new()
+  TAKEN = map.new()
   let pieces = gather(m, start, heat, done, [start], [], [], [], [])
   JOINS = map.new()
   if pieces == [] then none
@@ -2362,12 +2469,14 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     let places = placed(heads)
     let groups = list.map(places, (a) => (a, list.enumerate(pieces) |> list.filter(((_, p)) => (list.find(places, (b) => int.abs(p.head - b) < reach()) ?? start) == a)))
     let index_of = list.enumerate(pieces) |> list.fold(map.new(), (acc, (idx, p)) => map.set(acc, p.head, idx))
+    // The calls that stay in the unit, each as (the function, where it returns to).
+    let kept_calls = list.flat_map(pieces, (p) => list.filter_map(called(p), (t) => if p.tail and (map.get(INNER, t) ?? []) != [] and map.contains(index_of, p.end) and list.all(map.get(INNER, t) ?? [], (q) => map.contains(index_of, q.head)) then some((t, p.end)) else none))
     // What does not change in a loop is worked out before it, in a unit on every
     // way in for the one block that then runs. So a unit is a loop around its
     // blocks only when one of them goes back to another.
-    let again = list.enumerate(pieces) |> list.any(((idx, p)) => list.any(list.map(p.sides, ((_, t)) => t) + (if not p.tail then [] else if is_call(p.last) then [p.end] else p.next), (t) => (map.get(index_of, t) ?? n) <= idx))
+    let again = list.enumerate(pieces) |> list.any(((idx, p)) => list.any(list.map(p.sides, ((_, t)) => t) + (if not p.tail then [] else if stays(p, kept_calls) then called(p) else if is_call(p.last) then [p.end] else if is_return(p.last) then returns_to(p, kept_calls) else p.next), (t) => (map.get(index_of, t) ?? n) <= idx))
     var code = bytes.new_buf()
-    take_carried(code)
+    forget_stack(code)
     o(code, 2)
     o(code, 64)
     o(code, if again then 3 else 2)
@@ -2445,10 +2554,17 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
         k(code, p.len)
         o(code, 125)
         s(code, l_left())
-        let calls = is_call(last)
+        let calls = is_call(last) and not stays(p, kept_calls)
         if calls then called_unit(code, n - idx)
+        for t in returns_to(p, kept_calls) {
+          let jdx = map.get(index_of, t) ?? -1
+          g(code, l_pc())
+          k(code, t)
+          o(code, 81)
+          wasm.br_if(code, if jdx > idx then jdx - idx else n - idx + 1)
+        }
         if is_return(last) then returned(code)
-        let next = if chosen then [] else if calls then [p.end] else list.unique(p.next)
+        let next = if chosen then [] else if calls then [p.end] else if stays(p, kept_calls) then called(p) else list.unique(p.next)
         if chosen then for (way, t) in list.enumerate(p.next) {
           let jdx = map.get(index_of, t) ?? -1
           if way == 0 then g(code, l_rb_e())
@@ -2498,7 +2614,6 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     o(code, 83)
     o(code, 4)
     o(code, 64)
-    spill_carried(code)
     g(code, l_left())
     go_out(code)
     o(code, 11)
@@ -2507,7 +2622,6 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     g(code, l_left())
     g(code, l_pc())
     g(code, l_depth())
-    pass_carried(code)
     g(code, l_a())
     o(code, 167)
     o(code, 19)
@@ -2515,7 +2629,6 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     wasm.uleb(code, 0)
     o(code, 11)
     o(code, 11)
-    spill_carried(code)
     g(code, l_left())
     g(code, l_rb())
     wasm.access(code, 41, 3, at_left())
@@ -2524,7 +2637,7 @@ fn region(m: Span, start: Int, space: Int, heat: Map[Int, Int], done: Map[Int, I
     let own = list.map(pieces, (p) => (p.head, p.end))
     let seen = pieces |> list.flat_map((p) => p.looked) |> list.unique |> list.filter(((a, _)) => not list.any(own, ((x, y)) => x <= a and a < y)) |> list.sort |> joined
     let bounds = own + seen
-    some({ body: bytes.freeze(code), starts: heads, spans: bounds, lo: list.fold(bounds, lo, (a, (x, _)) => int.min(a, x)), hi: list.fold(bounds, ends, (a, (_, y)) => int.max(a, y)), count: list.fold(pieces, 0, (a, p) => a + p.len) })
+    some({ body: bytes.freeze(code), starts: list.filter(heads, (h) => h == start or not map.contains(TAKEN, h)), spans: bounds, lo: list.fold(bounds, lo, (a, (x, _)) => int.min(a, x)), hi: list.fold(bounds, ends, (a, (_, y)) => int.max(a, y)), count: list.fold(pieces, 0, (a, p) => a + p.len) })
   }
 }
 
@@ -4053,7 +4166,7 @@ fn exclusive(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
   else {
     rxs(out, bits.field(i, 5, 5))
     s(out, l_a())
-    within(out, if two then n * 2 else n, not loading, here, j)
+    within(out, if two then n * 2 else n, not loading, -1, here, j)
     if loading then {
       gload(out, n, false, 0)
       s(out, l_u())
@@ -4133,7 +4246,7 @@ fn one_lane(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, eb, bits.bit(i, 22) == 0, here, j)
+    within(out, eb, bits.bit(i, 22) == 0, -1, here, j)
     if bits.bit(i, 22) == 1 then {
       g(out, l_rb())
       ea(out)
@@ -4175,7 +4288,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, total, false, here, j)
+    within(out, total, false, -1, here, j)
     for (word, slot) in list.enumerate([l_p(), l_q(), l_r1(), l_r2()]) {
       if word < total / 8 then {
         ea(out)
@@ -4213,7 +4326,7 @@ fn structures(mut out: Buf, i: Int, here: Int, j: Int) -> Int = {
     s(out, l_p())
     g(out, l_p())
     s(out, l_a())
-    within(out, total, bits.bit(i, 22) == 0, here, j)
+    within(out, total, bits.bit(i, 22) == 0, -1, here, j)
     for e in list.range(0, count) {
       let reg = int.band(t + e, 31)
       if bits.bit(i, 22) == 1 then vload(out, reg, w, e * w) else vstore(out, reg, w, e * w)
