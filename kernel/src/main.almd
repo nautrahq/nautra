@@ -138,6 +138,7 @@ effect fn entries_in(host: String, dir: Int) -> Unit =
         let layer = nodes.add_layer_bytes(data)
         let ino = vfs.put_in(dir, name, { ...nodes.blank(nodes.regular(), mode_for(data)), size: bytes.len(data), layer: layer, base: bytes.len(data) })
         dated(from, ino)!
+        nodes.given_by_host(ino, bytes.len(data))
       },
       err(_) => (),
     }

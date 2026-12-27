@@ -2824,11 +2824,11 @@ effect fn synced_file(mut m: Buf, fd: Int) -> Int = {
   if v.kind < 0 then -9
   else if v.kind != state.file_kind() and v.kind != state.dir_kind() then -22
   else {
-    if v.kind == state.file_kind() and files.writes(v) then {
-        maps.shown_goes(m, state.us().space, v.ino)
-        let _ = vfs.given_out(v.ino)
-      }
-    0
+    if v.kind == state.file_kind() then {
+      maps.shown_goes(m, state.us().space, v.ino)
+      vfs.synced(v.ino)!
+    }
+    else 0
   }
 }
 

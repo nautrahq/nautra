@@ -630,6 +630,18 @@ fn wasm_file(dir: &Path, digest: &str) -> PathBuf {
     dir.join("wasm").join(digest)
 }
 
+/// A module as it was kept. One that is not what its name says is taken away, to
+/// be kept again when it is made again.
+fn kept_wasm(dir: &Path, digest: &str) -> Option<Vec<u8>> {
+    let file = wasm_file(dir, digest);
+    let wasm = std::fs::read(&file).ok()?;
+    if compiled::written(&compiled::mark(&wasm)) != digest {
+        let _ = std::fs::remove_file(&file);
+        return None;
+    }
+    Some(wasm)
+}
+
 fn keep_wasm(dir: &Path, digest: &str, wasm: &[u8]) {
     let file = wasm_file(dir, digest);
     if file.exists() {
@@ -837,7 +849,7 @@ fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<K
     let mut listed = Vec::new();
     let mut frame = None;
     for region in known {
-        let Ok(wasm) = std::fs::read(wasm_file(&dir, &compiled::written(&region.wasm))) else { continue };
+        let Some(wasm) = kept_wasm(&dir, &compiled::written(&region.wasm)) else { continue };
         let Some(found) = bodies(&wasm) else { continue };
         let Some(own) = Frame::of(&wasm) else { continue };
         let Some(body) = usize::try_from(region.k).ok().and_then(|k| found.get(k + own.helpers.len())) else { continue };
@@ -877,7 +889,17 @@ fn shard_file(dir: &Path, shard: i64) -> PathBuf {
     dir.join("index").join(format!("{shard:x}"))
 }
 
+/// A line of an index ends in what is worked out from the rest of it: one that
+/// was changed on the disk would have a place in the guest run as another.
+fn check(line: &str) -> String {
+    compiled::written(&compiled::mark(line.as_bytes()))[..12].to_owned()
+}
+
 fn parse(line: &str) -> Option<Known> {
+    let (line, said) = line.rsplit_once(' ')?;
+    if check(line) != said {
+        return None;
+    }
     let mut parts = line.split(' ');
     let wasm = compiled::read(parts.next()?)?;
     let k = parts.next()?.parse().ok()?;
@@ -897,7 +919,9 @@ fn parse(line: &str) -> Option<Known> {
 fn line(known: &Known) -> String {
     let heads: Vec<String> = known.at.heads.iter().map(|h| h.to_string()).collect();
     let spans: Vec<String> = known.at.spans.iter().map(|(lo, hi)| format!("{lo}-{hi}")).collect();
-    format!("{} {} {} {} {}\n", compiled::written(&known.wasm), known.k, compiled::written(&known.guest), heads.join(","), spans.join(","))
+    let line = format!("{} {} {} {} {}", compiled::written(&known.wasm), known.k, compiled::written(&known.guest), heads.join(","), spans.join(","));
+    let check = check(&line);
+    line + " " + &check + "\n"
 }
 
 fn read_shard(dir: &Path, shard: i64) -> Vec<Known> {

@@ -286,21 +286,31 @@ fn saved(dir: Int, name: String, ino: Int) -> Unit = {
   if host != "" and nodes.child(dir, name) == ino then mirror.put(mirror.Written(host, nodes.contents(ino)))
 }
 
-// A file's bytes go to the host, under each name it has there, if they changed
-// since they last did: only what was added, where nothing else changed. How many
-// bytes that is.
-fn given_out(ino: Int) -> Int = match map.get(nodes.UNSAVED, ino) {
+// What changed of a file goes to the host, under each name it has there. How
+// many bytes that is.
+fn given_out(ino: Int) -> Int = given_out_as(ino, false)
+
+fn given_out_as(ino: Int, sync: Bool) -> Int = match map.get(nodes.UNSAVED, ino) {
   none => 0,
-  some(from) => {
+  some(parts) => {
     let size = nodes.get(ino).size
     let hosts = nodes.places(ino) |> list.map(((dir, name)) => host_path(dir, name)) |> list.filter((h) => h != "")
-    let added = map.get(nodes.GIVEN, ino) == some(from) and from < size
+    let had = map.get(nodes.GIVEN, ino) ?? -1
+    let within = parts |> list.filter(((lo, _)) => lo < size) |> list.map(((lo, hi)) => (lo, int.min(hi, size)))
     for h in hosts {
-      mirror.put(if added then mirror.Longer(h, ino, from) else mirror.Written(h, nodes.contents(ino)))
+      mirror.put(mirror.Changed(h, ino, within, had, sync))
     }
     nodes.given(ino, if hosts == [] then -1 else size)
-    list.len(hosts) * (if added then size - from else size)
+    list.len(hosts) * list.fold(within, 0, (sum, (lo, hi)) => sum + hi - lo)
   },
+}
+
+// A file is on the host's disk before this ends: 0, or the error it met there or
+// since it was last asked.
+effect fn synced(ino: Int) -> Int = {
+  let _ = given_out_as(ino, true)
+  let _ = mirror.settle()!
+  mirror.failure(ino)
 }
 
 fn all_given_out() -> Int = list.fold(nodes.unsaved(), 0, (sum, ino) => sum + given_out(ino))

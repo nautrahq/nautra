@@ -57,7 +57,11 @@ nautra run --linux \
   directory given with `-v` is read when the run starts, and each change the
   program makes under it is written back to this machine: when it closes the
   file, asks for it (`fsync`) or ends, and about once a second while it keeps
-  the file open. `:ro` and `:staged`
+  the file open. Only the parts that changed are written, where they are, so a
+  run that is killed at any moment leaves the rest of a file as it was, and
+  what a program had asked for with `fsync` is there: a database opens again
+  with all it had committed. A disk that is full is said at `fsync`, not at
+  the write. `:ro` and `:staged`
   mean what they do for a Wasm workload. A change made on this machine while
   the program runs is not seen by it.
   `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are nautra's, as a

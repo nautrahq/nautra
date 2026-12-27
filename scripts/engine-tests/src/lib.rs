@@ -10,3 +10,5 @@ mod pipes;
 mod trees;
 #[path = "../../../native/engine/beneath.rs"]
 mod beneath;
+#[path = "../../../native/engine/in_place.rs"]
+mod in_place;
