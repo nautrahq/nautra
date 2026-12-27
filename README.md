@@ -22,7 +22,7 @@
   <a href="#images">Images</a> ·
   <a href="#registries">Registries</a> ·
   <a href="#project-status">Status</a> ·
-  <a href="https://nautrahq.github.io/nautra/">Docs</a> ·
+  <a href="https://nautra.dev/">Docs</a> ·
   <a href="./docs/adr/">Design</a> ·
   <a href="./LICENSE">Licence</a>
 </p>
@@ -58,7 +58,7 @@ It grew out of [Porta](https://github.com/almide/porta), which confines native
 processes with the host kernel; Nautra's unit is the Wasm binary.
 
 This page is the short version. The documentation, at
-**<https://nautrahq.github.io/nautra/>** and in [docs/](docs/README.md), has the
+**<https://nautra.dev/>** and in [docs/](docs/README.md), has the
 rest: a [quick start](docs/get-started/quickstart.md), a page for people
 [coming from Docker](docs/guides/coming-from-docker.md), how to
 [build a workload](docs/guides/workloads.md) in Go or Rust, and a
