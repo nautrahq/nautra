@@ -3,10 +3,14 @@
 Status: proposed, 2026-12-27. Issue: [#121](https://github.com/nautrahq/nautra/issues/121)
 
 A Linux program's code is translated to Wasm while it runs, and the Wasm is
-compiled. For a large program that is most of the first run, and most of its
-memory. In a container with 1 GB, `import pandas` was killed on every run with
-0.9.1: a run that is killed keeps nothing, so the next one starts over. With the
-code translated beforehand it held about 540 MB.
+compiled. For a large program that is most of the first run. In an arm64
+container with one processor and 1 GB, a program that imports pandas took about
+45 s the first time. With its translations carried and compiled at pull it took
+about 2.5 s; the pull took about two minutes.
+
+That 0.9.1 was killed in such a container is another matter: it compiled its
+kernel for runs with `--timeout` on the spot. The kernel is now carried compiled
+for those too.
 
 What was done at pull (#156) does not cover it. Only the image's own command is
 run then, and only for runs without `--timeout`, whose compiled code is other
