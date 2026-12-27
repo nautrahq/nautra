@@ -5,7 +5,7 @@ a command line, a file's format or the store on disk is marked **Breaking**.
 Releases before this file was started are described on the
 [releases page](https://github.com/nautrahq/nautra/releases).
 
-## Unreleased
+## 0.10.0 — 2026-12-28
 
 ### Added
 
