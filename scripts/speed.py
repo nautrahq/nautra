@@ -10,7 +10,8 @@ What looks slower is measured again, with more turns, before it is called so.
 kernel/check/speed.txt names what is to be slower, with the reason.
 
 start    a guest that does nothing.
-first    python, with nothing translated yet.
+first    python, with none of it translated yet. (The kernel is: a release has it
+         compiled in, and what is built here has not.)
 compute  python counting, hashing and reading JSON.
 calls    system calls that do little.
 switch   two processes answering each other through pipes.
@@ -124,7 +125,8 @@ class Nautra:
 
     def turn(self, name):
         image, words, last = WORK[name]
-        if name == "first": shutil.rmtree(self.home / "cache" / "compiled", ignore_errors=True)
+        if name == "first":
+            for kept in (self.home / "cache" / "compiled").glob("translated-*"): shutil.rmtree(kept)
         env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "NAUTRA_HOME": str(self.home)}
         out = open(work / "said", "w+")
         began = time.monotonic()
@@ -171,9 +173,8 @@ report, slower = {}, []
 print(f"{'':9}{'time s':>16}{'cpu s':>21}{'memory MiB':>21}", flush=True)
 for name in names:
     had = {now: [], before: []}
-    if name != "first":
-        for which in had:
-            for _ in range(3): which.turn(name)
+    for which in had:
+        for _ in range(1 if name == "first" else 3): which.turn(name)
     least, ratio = measured(name, args.turns, had)
     if over(name, ratio): least, ratio = measured(name, args.more, had)
     much = over(name, ratio)
