@@ -42,7 +42,7 @@ export default defineConfig({
 				},
 				{
 					label: 'Guides',
-					items: ['guides/coming-from-docker', 'guides/workloads', 'guides/http-service', 'guides/examples'],
+					items: ['guides/coming-from-docker', 'guides/in-the-browser', 'guides/workloads', 'guides/http-service', 'guides/examples'],
 				},
 				{
 					label: 'Manuals',

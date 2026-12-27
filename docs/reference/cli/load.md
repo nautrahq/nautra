@@ -75,4 +75,4 @@ refused and leaves nothing behind.
 
 ## See also
 
-[`nautra web`](web.md) · [`nautra run`](run.md) · [Linux images](../../manuals/linux-images.md) · [`nautra pull`](pull.md)
+[Your application in a browser tab](../../guides/in-the-browser.md) · [`nautra web`](web.md) · [`nautra run`](run.md) · [Linux images](../../manuals/linux-images.md) · [`nautra pull`](pull.md)

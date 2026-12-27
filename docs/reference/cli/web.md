@@ -93,4 +93,4 @@ that takes long, make an image that has done it.
 
 ## See also
 
-[Linux images](../../manuals/linux-images.md) · [`nautra load`](load.md) · [`nautra run`](run.md)
+[Your application in a browser tab](../../guides/in-the-browser.md) · [Linux images](../../manuals/linux-images.md) · [`nautra load`](load.md) · [`nautra run`](run.md)

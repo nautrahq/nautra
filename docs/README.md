@@ -37,6 +37,8 @@ The whole list: [Docker compatibility](reference/docker-compatibility.md).
 - [Coming from Docker](guides/coming-from-docker.md): each command and option
   you know, what nautra has for it, and what a container does that a
   workload here cannot
+- [Your application in a browser tab](guides/in-the-browser.md): from a Docker
+  image to a link that runs it, with no server
 - [Building a workload](guides/workloads.md): getting a `.wasm` file out of
   Go, Rust and other languages, and what such a program can and cannot do
 - [Running an HTTP service](guides/http-service.md): publish a service, keep
