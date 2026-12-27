@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Nautra Playground — Real keys stay out of the runtime</title>
-<meta name="description" content="Python in your browser, on a ~0.6 MB Wasm kernel. Only the network gateway handles real keys.">
+<meta name="description" content="Python in your browser, on a ~1.1 MB Wasm kernel. Only the network gateway handles real keys.">
 <meta property="og:title" content="Nautra Playground — Real keys stay out of the runtime">
-<meta property="og:description" content="Python in your browser, on a ~0.6 MB Wasm kernel. Only the network gateway handles real keys.">
+<meta property="og:description" content="Python in your browser, on a ~1.1 MB Wasm kernel. Only the network gateway handles real keys.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://nautra.dev/playground/">
 <meta property="og:site_name" content="Nautra">
@@ -323,7 +323,7 @@ h3{margin-top:2px;font-size:16px;line-height:1.25;font-weight:700;color:#f5f2ff}
     <div>
       <div class="eyebrow"><i aria-hidden="true"></i> WEBASSEMBLY PLAYGROUND</div>
       <h1><span data-t="h1a">Real keys stay </span><span class="h1b" data-t="h1b">out of the runtime.</span></h1>
-      <p><span class="short" data-t="short">Python in your browser. Only the gateway handles real keys.</span><span class="long" data-t-html="long">Python runs in your browser on a <strong>~0.6 MB Wasm kernel</strong>, without a Linux kernel or virtual machine. Only the network gateway handles real keys.</span></p>
+      <p><span class="short" data-t="short">Python in your browser. Only the gateway handles real keys.</span><span class="long" data-t-html="long">Python runs in your browser on a <strong>~1.1 MB Wasm kernel</strong>, without a Linux kernel or virtual machine. Only the network gateway handles real keys.</span></p>
     </div>
     <img class="logo" src="nautra.png" alt="" aria-hidden="true">
   </section>
@@ -348,7 +348,7 @@ h3{margin-top:2px;font-size:16px;line-height:1.25;font-weight:700;color:#f5f2ff}
         <div class="rsub"><span id="imageName">sh · python:3.13-alpine</span><span class="chip" id="chip" role="status"><i aria-hidden="true"></i><span id="chipText">Powered off</span></span></div>
         <div class="screen">
           <div class="xt" id="xt" role="region" data-t-aria="terminal" aria-label="Terminal"></div>
-          <div class="over" id="booting" hidden><p data-t="starting">Starting…</p><p class="sub" data-t="startingSub">Kernel (~0.6 MB) and image contents (~17 MB)</p><progress id="progress" data-t-aria="progress" aria-label="Startup progress" max="100"></progress><span id="progressText"></span></div>
+          <div class="over" id="booting" hidden><p data-t="starting">Starting…</p><p class="sub" data-t="startingSub">Kernel (~1.1 MB) and image contents (~17 MB)</p><progress id="progress" data-t-aria="progress" aria-label="Startup progress" max="100"></progress><span id="progressText"></span></div>
           <div class="over bad" id="failed" role="alert" hidden></div>
           <div class="standby" id="standby" hidden>
             <svg class="frame" aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 100 100"><path d="M1 10V2h4m90 0h4v8M1 90v8h4m90 0h4v-8" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke"/></svg>
@@ -402,9 +402,9 @@ en:{title:"Nautra Playground — Real keys stay out of the runtime",language:"La
  g_use:"Use the key",g_steal:"Try to steal the key",p5:"Read the key inside the box",p6:"Send the key to an attacker's server",p8:"Connect straight to an IP address",
  k_name:"No grant answers this name",k_connection:"No granted name stands for this address",k_datagram:"No granted name stands for this address",
  h1a:"Real keys stay ",h1b:"out of the runtime.",short:"Python in your browser. Only the gateway handles real keys.",
- long:"Python runs in your browser on a <strong>~0.6 MB Wasm kernel</strong>, without a Linux kernel or virtual machine. Only the network gateway handles real keys.",
+ long:"Python runs in your browser on a <strong>~1.1 MB Wasm kernel</strong>, without a Linux kernel or virtual machine. Only the network gateway handles real keys.",
  runtime:"Runtime",powerGroup:"Runtime power controls",power:"Runtime power",powerOn:"Power on",powerOff:"Power off",restart:"Restart runtime",progress:"Startup progress",
- starting:"Starting…",startingSub:"Kernel (~0.6 MB) and image contents (~17 MB)",choose:"Choose a preset",boundary:"Trust boundary",
+ starting:"Starting…",startingSub:"Kernel (~1.1 MB) and image contents (~17 MB)",choose:"Choose a preset",boundary:"Trust boundary",
  hostSide:"Host side",realKey:"Real key",later:"Applies at next startup",keynote:"Demo key. Changes apply when you power on or restart. It is sent to httpbin.org only.",
  requestLog:"Request log",clear:"Clear",logLabel:"Requests and gateway decisions",showKey:"Show key",hideKey:"Hide key",
  s_off:"Powered off",s_boot:"Starting",s_shell:"Ready",s_busy:"Running",s_python:"Python shell",s_exit:"Exited",s_failed:"Startup failed",
@@ -422,9 +422,9 @@ ja:{title:"Nautra Playground — 本物の鍵は実行環境に入らない",lan
  g_use:"鍵を使う",g_steal:"鍵を盗んでみる",p5:"箱の中で鍵を読む",p6:"攻撃者のサーバーへ鍵を送る",p8:"IP アドレスへ直接つなぐ",
  k_name:"許可していない名前です",k_connection:"許可した名前に当たらないアドレスです",k_datagram:"許可した名前に当たらないアドレスです",
  h1a:"本物の鍵は、",h1b:"実行環境に入らない。",short:"Python がブラウザの中で動きます。本物の鍵を扱うのはゲートウェイだけです。",
- long:"Linux のカーネルも仮想マシンも使わず、<strong>約 0.6 MB の Wasm カーネル</strong>の上で、Python がブラウザの中で動きます。本物の鍵を扱うのは、ネットワークのゲートウェイだけです。",
+ long:"Linux のカーネルも仮想マシンも使わず、<strong>約 1.1 MB の Wasm カーネル</strong>の上で、Python がブラウザの中で動きます。本物の鍵を扱うのは、ネットワークのゲートウェイだけです。",
  runtime:"ランタイム",powerGroup:"ランタイムの電源の操作",power:"ランタイムの電源",powerOn:"電源を入れる",powerOff:"電源を切る",restart:"ランタイムを再起動",progress:"起動の進み具合",
- starting:"起動しています…",startingSub:"カーネル（約 0.6 MB）とイメージの中身（約 17 MB）",choose:"コマンドの例を選ぶ",boundary:"信頼の境界",
+ starting:"起動しています…",startingSub:"カーネル（約 1.1 MB）とイメージの中身（約 17 MB）",choose:"コマンドの例を選ぶ",boundary:"信頼の境界",
  hostSide:"ホスト側",realKey:"本物の鍵",later:"次の起動から使われます",keynote:"デモ用の鍵です。書き換えた値は、電源を入れたときか再起動したときから使われます。送り先は httpbin.org だけです。",
  requestLog:"リクエストの記録",clear:"消す",logLabel:"リクエストとゲートウェイの判断",showKey:"鍵を表示",hideKey:"鍵を隠す",
  s_off:"電源オフ",s_boot:"起動中",s_shell:"準備完了",s_busy:"実行中",s_python:"Python の対話モード",s_exit:"終了",s_failed:"起動に失敗",
@@ -442,9 +442,9 @@ zh:{title:"Nautra Playground — 真实密钥不进入运行环境",language:"�
  g_use:"使用密钥",g_steal:"试着窃取密钥",p5:"在沙箱内读取密钥",p6:"把密钥发到攻击者的服务器",p8:"直接连接 IP 地址",
  k_name:"该名称未获许可",k_connection:"该地址不对应任何已许可的名称",k_datagram:"该地址不对应任何已许可的名称",
  h1a:"真实密钥",h1b:"不进入运行环境。",short:"Python 在浏览器中运行。只有网关处理真实密钥。",
- long:"无需 Linux 内核或虚拟机，Python 在浏览器中运行于<strong>约 0.6 MB 的 Wasm 内核</strong>之上。只有网络网关处理真实密钥。",
+ long:"无需 Linux 内核或虚拟机，Python 在浏览器中运行于<strong>约 1.1 MB 的 Wasm 内核</strong>之上。只有网络网关处理真实密钥。",
  runtime:"运行时",powerGroup:"运行时电源控制",power:"运行时电源",powerOn:"开机",powerOff:"关机",restart:"重启运行时",progress:"启动进度",
- starting:"正在启动…",startingSub:"内核（约 0.6 MB）和镜像内容（约 17 MB）",choose:"选择预设命令",boundary:"信任边界",
+ starting:"正在启动…",startingSub:"内核（约 1.1 MB）和镜像内容（约 17 MB）",choose:"选择预设命令",boundary:"信任边界",
  hostSide:"主机侧",realKey:"真实密钥",later:"下次启动时生效",keynote:"演示用密钥。修改后的值在开机或重启时生效。只会发送到 httpbin.org。",
  requestLog:"请求日志",clear:"清除",logLabel:"请求与网关的判断",showKey:"显示密钥",hideKey:"隐藏密钥",
  s_off:"已关机",s_boot:"启动中",s_shell:"就绪",s_busy:"运行中",s_python:"Python 交互模式",s_exit:"已退出",s_failed:"启动失败",
