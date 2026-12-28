@@ -19,7 +19,7 @@ Containers: 2
  Running: 1
  Stopped: 1
 Images: 3
-Server Version: 0.9.1
+Server Version: 0.10.0
 Runtimes: wasmtime
 Default Runtime: wasmtime
 OSType: linux
