@@ -145,8 +145,12 @@ effect fn for_browser(store_dir: String, digest: String) -> (Bytes, Bool) = {
 
 // A run of an image on nautra's own kernel (ADR-0013): the kernel, a Wasm
 // module, reads the image's layers unpacked once and kept by their digests.
-effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pairs: List[(String, String)], g: grants.Grants, secrets: List[engine.BoundSecret], auths: List[authenticator.Resolved], quiet: Bool, shown: String, until_idle: Bool) -> Value = {
-  let dir = path.join(disks()!, "plain")
+effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pairs: List[(String, String)], g: grants.Grants, secrets: List[engine.BoundSecret], auths: List[authenticator.Resolved], quiet: Bool, shown: String, until_idle: Bool, apart: String) -> Value = {
+  // The kernel is given the directory its layers are in. An image that carries
+  // translated code (ADR-0016) could have code in the kernel's place, so it is
+  // given one with its own layers and no other image's.
+  let own_disks = if apart == "" then disks()! else path.join(path.join(disks()!, "of"), apart)
+  let dir = path.join(own_disks, "plain")
   fs.mkdir_p(dir)!
   let names = m.layers |> list.map((layer) => plain_of(store_dir, dir, layer.digest)!)!
   let guest = if g.memory_bytes > 0 then g.memory_bytes else GUEST_MEMORY
@@ -166,7 +170,7 @@ effect fn on_kernel(store_dir: String, m: oci.Manifest, launch: Launch, env_pair
     none => asked + [("NAUTRA_KERNEL_HOT", if until_idle then HOT_AHEAD else HOT_RUN)],
   }
   let layers_mount = grants.Mount { host: dir, guest: LAYERS, readonly: true, staged: false }
-  let kept_dir = path.join(disks()!, "kept")
+  let kept_dir = path.join(own_disks, "kept")
   let (kept, why) = if g.warm then kept_guest(kernel, kept_dir, layers_mount, layered + started, launch.args, own)! else ("", "")
   if why != "" and not quiet then eprintln("nautra: --warm: ${shown} starts anew each time: ${why}")
   let words = layered

@@ -34,7 +34,10 @@ type Exec = { ino: Int, loader: Int, args: List[Bytes], envs: List[Bytes], path:
 
 fn blocked() -> Int = state.blocked()
 
-fn handled_by_scheduler(nr: Int) -> Bool = list.contains([93, 94, 95, 98, 117, 99, 100, 449, 454, 455, 456, 270, 271, 129, 130, 131, 133, 137, 138, 139, 220, 221, 240, 260, 281], nr)
+// (Compared one by one: this is asked at every call.)
+fn handled_by_scheduler(nr: Int) -> Bool =
+  if nr < 142 then (nr >= 93 and nr <= 95) or (nr >= 98 and nr <= 100) or nr == 117 or (nr >= 129 and nr <= 131) or nr == 133 or (nr >= 137 and nr <= 139)
+  else nr == 220 or nr == 221 or nr == 240 or nr == 260 or nr == 270 or nr == 271 or nr == 281 or nr == 449 or (nr >= 454 and nr <= 456)
 
 // Whether the caller is trusted as root is. A call that Linux asks one right
 // for asks state.able for that one.
@@ -2824,11 +2827,11 @@ effect fn synced_file(mut m: Buf, fd: Int) -> Int = {
   if v.kind < 0 then -9
   else if v.kind != state.file_kind() and v.kind != state.dir_kind() then -22
   else {
-    if v.kind == state.file_kind() and files.writes(v) then {
-        maps.shown_goes(m, state.us().space, v.ino)
-        let _ = vfs.given_out(v.ino)
-      }
-    0
+    if v.kind == state.file_kind() then {
+      maps.shown_goes(m, state.us().space, v.ino)
+      vfs.synced(v.ino)!
+    }
+    else 0
   }
 }
 

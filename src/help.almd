@@ -88,6 +88,7 @@ fn usage() -> String = """
     pull IMAGE                              fetch an image from an OCI registry
     push IMAGE                              publish an image to an OCI registry
     load                                    take in what `docker save` writes
+    translate -t NAME IMAGE [COMMAND…]      make an image that carries its translated code
     web -o DIR IMAGE                        a site that runs a Linux image in the browser
     login [-u USER] REGISTRY                store a login for a registry
     logout REGISTRY                         forget a registry's login
@@ -292,6 +293,18 @@ fn of(command: String) -> String? = match command {
     -q, --quiet         print the names and nothing else
         --platform linux/arm64   accepted: it is the one platform there is
   """),
+  "translate" => some("""
+  Usage: nautra translate -t NAME [-q] IMAGE [COMMAND [ARG...]]
+
+  Runs a program of a Linux image twice with nothing granted, and makes the
+  image that carries the code those runs translated, as one more layer. Where
+  that image is pulled, nautra compiles the code once, so that no run
+  translates it again. COMMAND is the image's own when none is written; the
+  code of a program that is not run is not carried.
+
+    -t, --tag NAME      the name of the image it makes; may be given again
+    -q, --quiet         print the image's digest and nothing else
+  """),
   "web" => some("""
   Usage: nautra web -o DIR [--name TEXT] [--port PORT] [-m SIZE]
                     [-e NAME=VALUE]… IMAGE
@@ -475,7 +488,7 @@ fn elsewhere(command: String) -> String? = match command {
 }
 
 test "every command the overview names has a usage of its own" {
-  for command in ["run", "replay", "build", "images", "inspect", "tag", "rmi", "system", "info", "pull", "push", "load", "web", "login", "logout", "ps", "port", "rename", "logs", "stop", "kill", "start", "restart", "wait", "rm", "version", "help"] {
+  for command in ["run", "replay", "build", "images", "inspect", "tag", "rmi", "system", "info", "pull", "push", "load", "translate", "web", "login", "logout", "ps", "port", "rename", "logs", "stop", "kill", "start", "restart", "wait", "rm", "version", "help"] {
     assert(option.is_some(of(command)))
     assert(string.contains(usage(), "\n  ${command} "))
   }

@@ -439,7 +439,7 @@ fn write(ino: Int, at: Int, src: Span, from: Int, count: Int, now: Int) -> Unit 
   if at > n.size then passed_over(ino, n.size, at)
   closed(ino, at, at + count)
   NODES[ino] = { ...n, size: int.max(n.size, at + count), mtime: now, ctime: now }
-  changed(ino, int.min(at, n.size))
+  changed(ino, at, at + count)
   turned(ino)
 }
 
@@ -496,17 +496,18 @@ fn copied(from: Int, at: Int, to: Int, to_at: Int, count: Int, now: Int) -> Unit
     done = done + run
   }
   let n = get(to)
-  changed(to, int.min(to_at, n.size))
+  changed(to, to_at, to_at + count)
   NODES[to] = { ...n, size: int.max(n.size, to_at + count), mtime: now, ctime: now }
   turned(to)
 }
 
 // While a folder of the host's may be written to: the files whose bytes the host
-// has not been given, each with the first place that changed, and how long the
-// host's copy of each is that was given.
+// has not been given, each with the parts of it that changed, in order and apart,
+// and how long the host's copy of each is. A file made shorter has changed past
+// its end as well: longer again, it holds zeros there.
 var FOLLOWED: Bool = false
 
-var UNSAVED: Map[Int, Int] = map.new()
+var UNSAVED: Map[Int, List[(Int, Int)]] = map.new()
 
 var GIVEN: Map[Int, Int] = map.new()
 
@@ -514,10 +515,45 @@ fn followed() -> Unit = {
   FOLLOWED = true
 }
 
-fn changed(ino: Int, from: Int) -> Unit =
-  if FOLLOWED and from < (map.get(UNSAVED, ino) ?? 9223372036854775807) then {
-    UNSAVED[ino] = from
-  }
+fn changed(ino: Int, from: Int, to: Int) -> Unit = if FOLLOWED then {
+  UNSAVED[ino] = with_part(map.get(UNSAVED, ino) ?? [], from, to)
+}
+
+fn most_parts() -> Int = 64
+
+// The parts and one more. Those close to each other are one, and so are all when
+// there would be too many: what lies between is written as it is.
+fn with_part(all: List[(Int, Int)], from: Int, to: Int) -> List[(Int, Int)] = match list.last(all) {
+  _ if to <= from => all,
+  none => [(from, to)],
+  some((lo, hi)) if from >= lo and from <= hi => if to <= hi then all else list.take(all, list.len(all) - 1) + [(lo, to)],
+  _ => {
+    let near = 4096
+    let met = all |> list.filter(((lo, hi)) => lo <= to + near and hi + near >= from)
+    let first = list.fold(met, from, (a, (lo, _)) => int.min(a, lo))
+    let last = list.fold(met, to, (a, (_, hi)) => int.max(a, hi))
+    let now = (all |> list.filter(((_, hi)) => hi + near < from)) + [(first, last)] + (all |> list.filter(((lo, _)) => lo > to + near))
+    if list.len(now) <= most_parts() then now
+    else [list.fold(now, (first, last), ((a, b), (lo, hi)) => (int.min(a, lo), int.max(b, hi)))]
+  },
+}
+
+// A file read from the host, so many bytes long there.
+fn given_by_host(ino: Int, size: Int) -> Unit = {
+  GIVEN[ino] = size
+}
+
+test "the parts of a file that changed" {
+  assert_eq(with_part([], 10, 20), [(10, 20)])
+  assert_eq(with_part([], 10, 10), [])
+  assert_eq(with_part([(10, 20)], 20, 30), [(10, 30)])
+  assert_eq(with_part([(10, 20)], 12, 15), [(10, 20)])
+  assert_eq(with_part([(100000, 100010)], 5, 10), [(5, 10), (100000, 100010)])
+  assert_eq(with_part([(5, 10), (100000, 100010)], 200000, 200001), [(5, 10), (100000, 100010), (200000, 200001)])
+  assert_eq(with_part([(5, 10), (100000, 100010), (200000, 200001)], 8, 150000), [(5, 150000), (200000, 200001)])
+  let many = list.range(0, 65) |> list.fold([], (all, n) => with_part(all, n * 10000, n * 10000 + 1))
+  assert_eq(many, [(0, 640001)])
+}
 
 fn unsaved() -> List[Int] = map.keys(UNSAVED)
 
@@ -556,7 +592,7 @@ fn next_part(ino: Int, at: Int, data: Bool) -> Int = {
 fn resize(ino: Int, size: Int, now: Int) -> Unit = {
   turned(ino)
   let n = get(ino)
-  if size != n.size then changed(ino, int.min(size, n.size))
+  if size != n.size then changed(ino, size, int.max(size, n.size))
   if size < n.size then {
     let edge = size % chunk()
     let first = (size + chunk() - 1) / chunk()

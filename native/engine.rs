@@ -73,6 +73,8 @@ mod hints;
 mod tools;
 #[path = "engine/trees.rs"]
 mod trees;
+#[path = "engine/pack.rs"]
+mod pack;
 #[path = "engine/translated.rs"]
 mod translated;
 #[path = "engine/kernel_input.rs"]
@@ -81,6 +83,10 @@ mod kernel_input;
 mod kernel_signals;
 #[path = "engine/beneath.rs"]
 mod beneath;
+#[path = "engine/in_place.rs"]
+mod in_place;
+#[path = "engine/kernel_files.rs"]
+mod kernel_files;
 #[path = "engine/kernel_layers.rs"]
 mod kernel_layers;
 #[path = "engine/kernel_memory.rs"]
@@ -175,6 +181,35 @@ pub fn nt_bundle(request: &str) -> String {
     }
 }
 
+/// Writes what was translated under one directory to one file (`pack.rs`).
+pub fn nt_pack(request: &str) -> String {
+    let Some((from, to)) = request.split_once('\n') else { return "usage".into() };
+    match pack::write(from.as_ref(), to.as_ref(), &translated::own_dirs(KERNEL, KERNEL_WIDE), translated::unit_of) {
+        Ok(()) => String::new(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Reads such a file into a directory: `found`, `none` when it has nothing for
+/// this program's kernels, or why it cannot be read.
+pub fn nt_unpack(request: &str) -> String {
+    let Some((from, to)) = request.split_once('\n') else { return "usage".into() };
+    match pack::read(from.as_ref(), to.as_ref(), &translated::own_dirs(KERNEL, KERNEL_WIDE), translated::unit_of) {
+        Ok(true) => "found".into(),
+        Ok(false) => "none".into(),
+        Err(why) => why,
+    }
+}
+
+/// Compiles the kernel for runs of one kind and keeps it in a directory, so that
+/// the first of them does not.
+pub fn nt_compile_kernel(request: &str) -> String {
+    let words: Vec<&str> = request.split('\n').collect();
+    let (Some(dir), Some(fuel), Some(epoch)) = (words.first(), words.get(1), words.get(2)) else { return "usage".into() };
+    let made = Engine::new(&config_for(*fuel == "1", *epoch == "1", true)).and_then(|engine| compiled::code::<Module>(Some(dir.as_ref()), &engine, KERNEL));
+    made.map_or_else(|error| error.to_string(), |_| String::new())
+}
+
 pub fn nt_seed(request: &str) -> String {
     let words: Vec<&str> = request.split('\n').collect();
     let (Some(from), Some(to), Some(mark)) = (words.first(), words.get(1), words.get(2)) else { return "usage".into() };
@@ -188,17 +223,28 @@ static KERNEL: &[u8] = include_bytes!("engine/kernel.wasm");
 /// slower, and is compiled on the machine when it is first asked for.
 static KERNEL_WIDE: &[u8] = include_bytes!("engine/kernel-wide.wasm");
 static KERNEL_CODE: &[u8] = include_bytes!("engine/kernel.cwasm");
+/// The kernel compiled for runs with a deadline, which is other code. Compiling
+/// it takes nearly 2 GB, more than many a container has.
+static KERNEL_DEADLINE_CODE: &[u8] = include_bytes!("engine/kernel-deadline.cwasm");
 
 fn kernel_code(engine: &Engine, bytes: &[u8]) -> Option<Module> {
-    let (digest, code) = (KERNEL_CODE.get(..32)?, KERNEL_CODE.get(32..)?);
-    if code.is_empty() || bytes != KERNEL || digest != ring::digest::digest(&ring::digest::SHA256, KERNEL).as_ref() {
+    if bytes != KERNEL {
         return None;
     }
-    unsafe { Module::deserialize(engine, code) }.ok()
+    let own = ring::digest::digest(&ring::digest::SHA256, KERNEL);
+    // wasmtime takes only what was compiled for this engine's settings.
+    [KERNEL_CODE, KERNEL_DEADLINE_CODE].into_iter().find_map(|made| {
+        let (digest, code) = (made.get(..32)?, made.get(32..)?);
+        if code.is_empty() || digest != own.as_ref() {
+            return None;
+        }
+        unsafe { Module::deserialize(engine, code) }.ok()
+    })
 }
 
-pub fn nt_kernel_code(out: &str) -> String {
-    let mut config = config_for(false, false, true);
+pub fn nt_kernel_code(request: &str) -> String {
+    let (out, deadline) = request.split_once('\n').map_or((request, false), |(out, kind)| (out, kind == "deadline"));
+    let mut config = config_for(false, deadline, true);
     if !cfg!(target_os = "macos") {
         let abi = if cfg!(target_env = "musl") { "musl" } else { "gnu" };
         if let Err(error) = config.target(&format!("{}-unknown-linux-{abi}", std::env::consts::ARCH)) {
@@ -415,6 +461,7 @@ struct ModuleCtx {
     translated: translated::Translated,
     net: Option<kernel_net::KernelNet>,
     layers: kernel_layers::Layers,
+    files: kernel_files::Files,
 }
 
 /// A run whose standard streams are memory instead of this process's: what
@@ -513,8 +560,8 @@ fn run_with(request: &Value, capture: Option<&Capture>) -> Value {
         } else {
             None
         };
-        let layers = if kernel { kernel_layers::Layers::of(request) } else { Default::default() };
-        run_module(&engine, &bytes, kept, wasi, &limits, &deadline, net, layers)
+        let held = if kernel { (kernel_layers::Layers::of(request), kernel_files::Files::of(request)) } else { Default::default() };
+        run_module(&engine, &bytes, kept, wasi, &limits, &deadline, net, held)
     };
     let mut report = match ended {
         Ok(result) => exit_report(result, &limits),
@@ -932,11 +979,11 @@ fn prepare<T: 'static>(store: &mut Store<T>, limits: &Limits, deadline: &Deadlin
 }
 
 /// A core module: WASI preview 1, entered at `_start`.
-fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, deadline: &Deadline, net: Option<kernel_net::KernelNet>, layers: kernel_layers::Layers) -> Ended {
+fn run_module(engine: &Engine, bytes: &[u8], kept: Option<&std::path::Path>, mut wasi: WasiCtxBuilder, limits: &Limits, deadline: &Deadline, net: Option<kernel_net::KernelNet>, (layers, files): (kernel_layers::Layers, kernel_files::Files)) -> Ended {
     static MODULES: LazyLock<Mutex<HashMap<(bool, bool, [u8; 32]), Module>>> = LazyLock::new(Default::default);
     let module = compiled(&MODULES, limits, bytes, || compiled::code::<Module>(kept, engine, bytes).map_err(|error| format!("not a runnable module: {error}")))?;
     let of_a_kernel = module.imports().any(|import| import.module() == "nautra_kernel");
-    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept.filter(|_| of_a_kernel), (limits.fuel > 0, limits.timeout_ms > 0), translated::Keeps::of(&module), bytes), net, layers });
+    let mut store = Store::new(engine, ModuleCtx { wasi: wasi.build_p1(), limits: store_limits(limits), translated: translated::Translated::kept_in(kept.filter(|_| of_a_kernel), (limits.fuel > 0, limits.timeout_ms > 0), translated::Keeps::of(&module), bytes), net, layers, files });
     store.limiter(|ctx| &mut ctx.limits);
     prepare(&mut store, limits, deadline, false);
     let linker = module_linker(engine)?;
@@ -975,6 +1022,7 @@ fn module_linker(engine: &Engine) -> Result<Linker<ModuleCtx>, String> {
     kernel_memory::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     kernel_net::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     kernel_layers::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
+    kernel_files::add_to_linker(&mut linker).map_err(|error| format!("linker setup failed: {error}"))?;
     Ok(linker)
 }
 

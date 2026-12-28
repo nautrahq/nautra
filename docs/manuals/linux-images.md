@@ -27,6 +27,11 @@ translated code of its own starts from that, so the first run of an image is
 about as quick as the ones after. `nautra rmi` removes it with the image;
 `NAUTRA_TRANSLATE_AHEAD=0` or `NAUTRA_NO_CACHE=1` skips it.
 
+A program that is not the image's own command is translated when it is first
+run. [`nautra translate`](../reference/cli/translate.md) makes an image that
+carries the code of a program you name, so that it is not translated where the
+image is pulled.
+
 Nautra runs the `linux/arm64` image on every machine. The machine itself is
 Linux on x86-64 or arm64, or a Mac with Apple silicon.
 
@@ -57,7 +62,11 @@ nautra run --linux \
   directory given with `-v` is read when the run starts, and each change the
   program makes under it is written back to this machine: when it closes the
   file, asks for it (`fsync`) or ends, and about once a second while it keeps
-  the file open. `:ro` and `:staged`
+  the file open. Only the parts that changed are written, where they are, so a
+  run that is killed at any moment leaves the rest of a file as it was, and
+  what a program had asked for with `fsync` is there: a database opens again
+  with all it had committed. A disk that is full is said at `fsync`, not at
+  the write. `:ro` and `:staged`
   mean what they do for a Wasm workload. A change made on this machine while
   the program runs is not seen by it.
   `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are nautra's, as a
@@ -143,8 +152,10 @@ the same (`scripts/real_use.py`):
 Alpine, Debian, Ubuntu, Python, Ruby, Node.js, redis, Go and Caddy images,
 with nothing but the default settings. `scripts/soak.py` keeps redis and a
 Python server under load for an hour each, and they have to answer every
-request rightly without growing. Those runs have been started by hand: a daily
-schedule is set, but GitHub has not started a run from it yet.
+request rightly without growing. It runs each day.
+
+[What a Linux guest is held to](../reference/what-is-tested.md) has the whole
+list, with what does not work and what is not tested.
 
 `scripts/rails.py` installs Rails in `ruby:3.4-alpine`, building its C
 extensions, makes an application with a scaffold, migrates its database and

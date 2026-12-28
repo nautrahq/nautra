@@ -20,6 +20,11 @@ Releases before this file was started are described on the
   an image built on this machine runs here, or goes into a site, without a
   registry: `docker save my-app | nautra load`.
 
+- [`nautra translate`](docs/reference/cli/translate.md) makes a Linux image that
+  carries its translated code: `nautra translate -t agent:ahead agent python3 -c
+  'import pandas'`. Where it is pulled no run translates that code again, with
+  `--timeout` or without.
+
 ### Changed
 
 - An image for another processor is refused with the line that builds one for this
@@ -33,6 +38,20 @@ Releases before this file was started are described on the
 
 ### Fixed
 
+- **A database under `-v` could lose what it had committed** when nautra was
+  killed. A file that was changed anywhere but at its end was emptied and
+  written again whole, at each `fsync`, and a kill in the middle left it short:
+  SQLite in WAL mode went back hundreds of transactions. Only the parts that
+  changed are written now, where they are. SQLite commits about seven times as
+  fast for it. `fsync` also waits for this machine's own, and says so when the
+  disk is full or refuses.
+- A Linux guest could crash, or never end, when a file of the translated code
+  nautra keeps had been damaged on the disk, and so could each run after it.
+  What is damaged is now passed over and made again.
+- The first run of a Linux image with `--timeout` took nearly 2 GB, whatever it
+  ran, and was killed in a smaller container: nautra compiled its kernel for runs
+  with a deadline then. It is compiled in the release now, as the one for runs
+  with none was.
 - **Linux guests start in Firefox every time.** Some starts of a large
   application failed there, at a different place each time. An application is
   also told that it is Firefox that asks: the editor of WordPress goes by it.

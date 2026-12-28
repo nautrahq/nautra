@@ -92,6 +92,10 @@ pub fn nk_exit(code: i64) -> i64 {
     std::process::exit(code as i32)
 }
 
+pub fn nk_file_put(_path: &[u8], _data: &[u8], _at: i64, _had: i64, _size: i64, _sync: i64) -> i64 {
+    -38
+}
+
 pub fn nk_layer_open(_path: &[u8]) -> i64 {
     -1
 }

@@ -89,6 +89,8 @@ Security
 - [Command line](reference/cli/README.md): every command, one page each
 - [Docker compatibility](reference/docker-compatibility.md): what of Docker's
   works here, what is refused, and what differs on purpose
+- [What a Linux guest is held to](reference/what-is-tested.md): what is checked
+  before a change goes in, what does not work, and what nobody has tested
 - [Nautrafile](reference/nautrafile.md): the file an image is built from
 - [nautra.toml](reference/nautra-toml.md): the file a workload and its tools
   are run from

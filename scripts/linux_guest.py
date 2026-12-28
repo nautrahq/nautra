@@ -579,6 +579,47 @@ print(ended(lambda: mapped(False)), ended(lambda: mapped(True)), ended(lambda: m
 code, out, err, _ = run("-m", "512m", image, "python3", "-c", spends)
 expect("one that touches more memory than -m is killed, one that maps more is not", (code, out) == (0, "0 9 0\n") and "no more memory" in err, (code, out, err))
 
+# An image that carries its translated code (ADR-0016): made here, and then used from a
+# home that has the image and nothing translated.
+sums = ("python3", "-c", "print(sum(i * i for i in range(200000)))")
+# The modules runs translated; bundles are made of them after a run, in their own time.
+shared = lambda: sorted(p.name for p in (home / "cache/compiled").glob("translated-*/wasm/*"))
+before = shared()
+made = subprocess.run([str(nautra), "translate", "-t", "carried:1", image, *sums], cwd=work, env=env, capture_output=True, text=True)
+expect("translate makes an image of a program that ran", made.returncode == 0 and "carried:1" in made.stdout, (made.stdout, made.stderr))
+bad = subprocess.run([str(nautra), "translate", "-t", "carried:2", image, "python3", "-c", "raise SystemExit(3)"], cwd=work, env=env, capture_output=True, text=True)
+expect("and none of one that failed", bad.returncode != 0 and "ended with 3" in bad.stderr and "carried:2" not in (home / "store/index.json").read_text(), bad.stderr)
+digest = next(m["digest"][7:] for m in json.loads((home / "store/index.json").read_text())["manifests"] if m["annotations"]["org.opencontainers.image.ref.name"] == "carried:1")
+own = home / "store/translated" / digest
+shutil.rmtree(own); shutil.rmtree(home / "cache/linux/of" / digest)
+subprocess.run([str(nautra), "__ahead", str(home / "store"), "sha256:" + digest], cwd=work, env=env, check=True, capture_output=True)
+env["NAUTRA_TRANSLATED_PROBE"] = "1"
+for options in ((), ("--timeout", "100s")):
+    code, out, err, _ = run(*options, "carried:1", *sums)
+    counts = dict(re.findall(r"(compiled|load_calls) (\d+)", err))
+    expect(f"what an image carries is not translated or compiled again {' '.join(options)}", (code, out) == (0, "2666646666700000\n") and int(counts.get("compiled", 99)) <= 8, (code, out, err))
+del env["NAUTRA_TRANSLATED_PROBE"]
+expect("what an image carries stays out of what images share", shared() == before, set(shared()) ^ set(before))
+layers = json.loads((home / "store/blobs/sha256" / digest).read_text())["layers"]
+expect("and its kernel is given its own layers alone", {p.name for p in (home / "cache/linux/of" / digest / "plain").iterdir()} == {l["digest"][7:] + ".tar" for l in layers})
+
+# The same image as another version of nautra would have made it: its code is for a
+# kernel this one does not have.
+blobs = home / "store/blobs/sha256"
+manifest = json.loads((blobs / digest).read_text())
+config = json.loads((blobs / manifest["config"]["digest"][7:]).read_text())
+plain = [gzip.decompress((blobs / l["digest"][7:]).read_bytes()) for l in manifest["layers"]]
+plain[-1] = re.sub(rb"kernel translated-[0-9a-f]{16}", b"kernel translated-" + b"0" * 16, plain[-1])
+config["rootfs"]["diff_ids"][-1] = config["config"]["Labels"]["dev.nautra.translated"] = "sha256:" + hashlib.sha256(plain[-1]).hexdigest()
+with tarfile.open(work / "other.tar", "w") as archive:
+    names = [f"{k}/layer.tar" for k in range(len(plain))]
+    for name, data in [("config.json", json.dumps(config).encode()), *zip(names, plain), ("manifest.json", json.dumps([{"Config": "config.json", "RepoTags": ["carried:other"], "Layers": names}]).encode())]:
+        entry = tarfile.TarInfo(name); entry.size = len(data); archive.addfile(entry, io.BytesIO(data))
+taken = subprocess.run([str(nautra), "load", "-i", "other.tar"], cwd=work, env=env, capture_output=True, text=True)
+expect("code for another version's kernel is not used, and nautra says so", taken.returncode == 0 and "for another version of nautra" in taken.stderr, (taken.stdout, taken.stderr))
+code, out, err, _ = run("carried:other", *sums)
+expect("and the image runs", (code, out) == (0, "2666646666700000\n"), (code, out, err))
+
 stores = home / "cache/compiled"
 index = next(stores.glob("translated-*/index"), home / "none")
 # The same kernel with a section of no meaning is another kernel: what the first

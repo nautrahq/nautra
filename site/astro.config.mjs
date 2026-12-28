@@ -12,7 +12,7 @@ import starlight from '@astrojs/starlight';
 const site = 'https://nautra.dev';
 
 // The commands in the order `nautra help` lists them, not the alphabet's.
-const commands = ['run', 'replay', 'ps', 'port', 'rename', 'logs', 'stop', 'kill', 'start', 'restart', 'wait', 'rm', 'build', 'images', 'inspect', 'tag', 'rmi', 'system', 'info', 'pull', 'push', 'load', 'web', 'login', 'logout', 'version', 'help'];
+const commands = ['run', 'replay', 'ps', 'port', 'rename', 'logs', 'stop', 'kill', 'start', 'restart', 'wait', 'rm', 'build', 'images', 'inspect', 'tag', 'rmi', 'system', 'info', 'pull', 'push', 'load', 'translate', 'web', 'login', 'logout', 'version', 'help'];
 
 export default defineConfig({
 	site,
@@ -65,6 +65,7 @@ export default defineConfig({
 							items: [{ label: 'Overview', slug: 'reference/cli' }, ...commands.map((command) => `reference/cli/${command}`)],
 						},
 						'reference/docker-compatibility',
+						'reference/what-is-tested',
 						'reference/nautrafile',
 						'reference/nautra-toml',
 						'reference/audit-record',

@@ -1,0 +1,3 @@
+# What is slower or larger than it was, and is to be (scripts/speed.py):
+#     NAME cpu|time|memory TIMES why
+# as in "files cpu 1.3 each write is checked". A line goes when a release has it.
