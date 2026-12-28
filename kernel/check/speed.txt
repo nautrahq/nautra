@@ -1,3 +1,4 @@
 # What is slower or larger than it was, and is to be (scripts/speed.py):
 #     NAME cpu|time|memory TIMES why
 # as in "files cpu 1.3 each write is checked". A line goes when a release has it.
+switch cpu 1.35 since 0.9.1 the kernel does more at each system call and hand-over, in several changes, to answer as Linux does; 1.14 to 1.26 was measured on arm64

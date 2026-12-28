@@ -35,6 +35,10 @@ Releases before this file was started are described on the
 - A Linux guest calls functions faster: goroutines that take turns do so in a
   fifth less time, small allocations in Go too, and regular expressions and
   SQLite in Python take about a tenth less or better.
+- Two processes in a Linux guest that answer each other through pipes, a byte at a
+  time, take more processor time than in 0.9.1: about 1.15 times on an Apple M4,
+  and up to 1.26 on the arm64 machines of CI. The kernel does more at each step to
+  answer as Linux does.
 
 ### Fixed
 
