@@ -73,6 +73,8 @@ mod hints;
 mod tools;
 #[path = "engine/trees.rs"]
 mod trees;
+#[path = "engine/pack.rs"]
+mod pack;
 #[path = "engine/translated.rs"]
 mod translated;
 #[path = "engine/kernel_input.rs"]
@@ -177,6 +179,35 @@ pub fn nt_bundle(request: &str) -> String {
         }
         Err(error) => error.to_string(),
     }
+}
+
+/// Writes what was translated under one directory to one file (`pack.rs`).
+pub fn nt_pack(request: &str) -> String {
+    let Some((from, to)) = request.split_once('\n') else { return "usage".into() };
+    match pack::write(from.as_ref(), to.as_ref(), &translated::own_dirs(KERNEL, KERNEL_WIDE), translated::unit_of) {
+        Ok(()) => String::new(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Reads such a file into a directory: `found`, `none` when it has nothing for
+/// this program's kernels, or why it cannot be read.
+pub fn nt_unpack(request: &str) -> String {
+    let Some((from, to)) = request.split_once('\n') else { return "usage".into() };
+    match pack::read(from.as_ref(), to.as_ref(), &translated::own_dirs(KERNEL, KERNEL_WIDE), translated::unit_of) {
+        Ok(true) => "found".into(),
+        Ok(false) => "none".into(),
+        Err(why) => why,
+    }
+}
+
+/// Compiles the kernel for runs of one kind and keeps it in a directory, so that
+/// the first of them does not.
+pub fn nt_compile_kernel(request: &str) -> String {
+    let words: Vec<&str> = request.split('\n').collect();
+    let (Some(dir), Some(fuel), Some(epoch)) = (words.first(), words.get(1), words.get(2)) else { return "usage".into() };
+    let made = Engine::new(&config_for(*fuel == "1", *epoch == "1", true)).and_then(|engine| compiled::code::<Module>(Some(dir.as_ref()), &engine, KERNEL));
+    made.map_or_else(|error| error.to_string(), |_| String::new())
 }
 
 pub fn nt_seed(request: &str) -> String {

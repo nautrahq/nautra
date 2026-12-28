@@ -20,6 +20,11 @@ Releases before this file was started are described on the
   an image built on this machine runs here, or goes into a site, without a
   registry: `docker save my-app | nautra load`.
 
+- [`nautra translate`](docs/reference/cli/translate.md) makes a Linux image that
+  carries its translated code: `nautra translate -t agent:ahead agent python3 -c
+  'import pandas'`. Where it is pulled no run translates that code again, with
+  `--timeout` or without.
+
 ### Changed
 
 - An image for another processor is refused with the line that builds one for this

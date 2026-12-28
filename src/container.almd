@@ -142,6 +142,91 @@ effect fn build(store_dir: String, p: Plan, base: oci.Descriptor, platform: Stri
   store.put(store_dir, base_manifest.mediaType ?? oci.MANIFEST, bytes.from_string(json.stringify(oci.Manifest.encode(manifest))))!
 }
 
+// An image that carries what nautra translated of its code (ADR-0016) has one
+// layer more, with one file in it, and a label of its config that names the
+// layer by its diff id. A label is what every tool that takes an image in or
+// hands it on keeps, where an annotation of the layer is not.
+let TRANSLATED_LABEL = "dev.nautra.translated"
+
+let TRANSLATED_DIR = ".nautra"
+
+let TRANSLATED_FILE = ".nautra/translated"
+
+let MOST_TRANSLATED = 1073741824
+
+local fn diff_ids(config: Value) -> List[String] =
+  (value.get(config, "rootfs") |> option.flat_map((r) => value.get_array(r, "diff_ids")) ?? []) |> list.filter_map((d) => value.as_string(d)?)
+
+local fn labels(config: Value) -> Value =
+  value.get(config, "config") |> option.flat_map((c) => value.get(c, "Labels")) |> option.filter((l) => l != value.null()) ?? value.object([])
+
+// The layer that holds an image's translated code, and its place among the
+// image's layers.
+fn translated_layer(m: oci.Manifest, config: Value) -> (Int, oci.Descriptor)? = {
+  let ids = diff_ids(config)
+  let named = value.get_string(labels(config), TRANSLATED_LABEL) ?? ""
+  if named == "" or list.len(ids) != list.len(m.layers) then none
+  else ids |> list.enumerate |> list.find(((_, id)) => id == named) |> option.flat_map(((k, _)) => list.get(m.layers, k) |> option.map((layer) => (k, layer)))
+}
+
+// The file of such a layer, given the layer unpacked: a directory, then the
+// file, as `with_translated` writes them, and nothing else is one.
+fn translated_in(tarred: Bytes) -> Bytes! = {
+  let text = (at: Int, len: Int) => bytes.to_string_lossy(bytes.slice(tarred, at, at + len))
+  let name = (at: Int) => list.first(string.split(text(at, 100), "\u{0}")) ?? ""
+  let start = 2 * tar.BLOCK
+  guard bytes.len(tarred) >= start and name(0) == TRANSLATED_DIR + "/" and name(tar.BLOCK) == TRANSLATED_FILE else err("the layer its label names holds no translated code")
+  let size = int.parse_radix(text(tar.BLOCK + 124, 11), 8) |> result.map_err((_) => "the layer's file has no size")!
+  guard size >= 0 and start + size <= bytes.len(tarred) else err("the layer is cut short")
+  ok(bytes.slice(tarred, start, start + size))
+}
+
+local fn labelled(base: Value, diff_id: String, created: String) -> Value = {
+  let inner = value.get(base, "config") ?? value.object([])
+  let rootfs = value.get(base, "rootfs") ?? value.object([("type", value.string("layers"))])
+  let step = value.object([("created", value.string(created)), ("created_by", value.string("nautra translate"))])
+  base
+    |> with("config", with(inner, "Labels", with(labels(base), TRANSLATED_LABEL, value.string(diff_id))))
+    |> with("rootfs", with(rootfs, "diff_ids", value.array((diff_ids(base) + [diff_id]) |> list.map(value.string))))
+    |> with("history", value.array((value.get_array(base, "history") ?? []) + [step]))
+}
+
+// The same image and its config without the layer `with_translated` put last.
+local fn without_translated(m: oci.Manifest, config: Value) -> (oci.Manifest, Value) = match translated_layer(m, config) {
+  some((k, _)) if k == list.len(m.layers) - 1 => {
+    let rootfs = value.get(config, "rootfs") ?? value.object([])
+    let history = value.get_array(config, "history") ?? []
+    let bare = config
+      |> with("rootfs", with(rootfs, "diff_ids", value.array(list.take(diff_ids(config), k) |> list.map(value.string))))
+      |> with("history", value.array(list.take(history, int.max(list.len(history) - 1, 0))))
+    ({ ...m, layers: list.take(m.layers, k) }, bare)
+  },
+  _ => (m, config),
+}
+
+// The image with its translated code as the last of its layers, in place of
+// what it had there before.
+effect fn with_translated(store_dir: String, base: oci.Descriptor, pack: Bytes, seconds: Int) -> oci.Descriptor = {
+  let whole = store.read_manifest(store_dir, base.digest)!
+  let read = json.parse(bytes.to_string_lossy(store.read_blob(store_dir, whole.config.digest)!)) |> result.map_err((e) => "the image's config is not JSON: ${e}")!
+  let (m, config) = without_translated(whole, read)
+  let docker = m.mediaType == some(oci.DOCKER_MANIFEST)
+  let tarred = tar.archive([tar.Entry { name: TRANSLATED_DIR, data: bytes.new(), dir: true }, tar.Entry { name: TRANSLATED_FILE, data: pack, dir: false }], seconds)!
+  let layer = store.put(store_dir, if docker then DOCKER_LAYER else OCI_LAYER, zlib.gzip(tarred)!)!
+  let made = store.put(store_dir, m.config.mediaType, bytes.from_string(json.stringify(labelled(config, store.digest_of(tarred), epoch(seconds)))))!
+  store.put(store_dir, m.mediaType ?? oci.MANIFEST, bytes.from_string(json.stringify(oci.Manifest.encode({ ...m, config: made, layers: m.layers + [layer] }))))!
+}
+
+// What an image carries of its translated code, if anything.
+effect fn translated_of(store_dir: String, m: oci.Manifest, config: Value) -> Bytes? = match translated_layer(m, config) {
+  some((_, layer)) => {
+    let packed = store.read_blob(store_dir, layer.digest)!
+    let tarred = zlib.gunzip_max(packed, MOST_TRANSLATED) |> result.map_err((e) => "cannot unpack the image's translated code: ${e}")!
+    some(translated_in(tarred)!)
+  },
+  none => none,
+}
+
 test "a file beside the nautra.toml is carried, and anything else is not" {
   assert_eq(carried("app.wasm"), ok("app.wasm"))
   assert_eq(carried("./guests/app.wasm"), ok("guests/app.wasm"))
@@ -189,4 +274,31 @@ test "the [build] table is left out of the file the image carries" {
   assert_eq(without_build(text), "[agent]\nimage = \"a.wasm\"\n\n[invoke]\nlisten = \"8080\"\n")
   assert_eq(without_build("[build] # base\nfrom = \"x\"\n[agent]\nimage = \"a.wasm\""), "[agent]\nimage = \"a.wasm\"")
   assert_eq(without_build("[agent]\nimage = \"a.wasm\""), "[agent]\nimage = \"a.wasm\"")
+}
+
+test "an image's translated code is found by its label, and put in place of what was there" {
+  let layer = (c: String) => oci.Descriptor { mediaType: OCI_LAYER, digest: "sha256:" + string.repeat(c, 64), size: 1 }
+  let config = value.object([
+    ("config", value.object([("Labels", value.null()), ("Cmd", value.array([value.string("sh")]))])),
+    ("rootfs", value.object([("type", value.string("layers")), ("diff_ids", value.array([value.string("sha256:aa")]))])),
+    ("history", value.array([value.object([])])),
+  ])
+  let m = oci.Manifest { schemaVersion: 2, config: layer("c"), layers: [layer("a")] }
+  assert_eq(translated_layer(m, config), none)
+  let more = labelled(config, "sha256:bb", "now")
+  let longer = { ...m, layers: m.layers + [layer("b")] }
+  assert_eq(translated_layer(longer, more), some((1, layer("b"))))
+  assert_eq(translated_layer(m, more), none)
+  let (bare, back) = without_translated(longer, more)
+  assert_eq(bare, m)
+  assert_eq(diff_ids(back), ["sha256:aa"])
+  assert_eq(list.len(value.get_array(back, "history") ?? []), 1)
+}
+
+test "only a layer as nautra writes one holds translated code" {
+  let of = (name: String) => tar.archive([tar.Entry { name: TRANSLATED_DIR, data: bytes.new(), dir: true }, tar.Entry { name: name, data: bytes.from_string("pack"), dir: false }], 0)!
+  assert_eq(translated_in(of(TRANSLATED_FILE)), ok(bytes.from_string("pack")))
+  assert(result.is_err(translated_in(of(".nautra/other"))))
+  assert(result.is_err(translated_in(bytes.slice(of(TRANSLATED_FILE), 0, 1024))))
+  assert(result.is_err(translated_in(bytes.new())))
 }

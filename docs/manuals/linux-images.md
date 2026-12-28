@@ -27,6 +27,11 @@ translated code of its own starts from that, so the first run of an image is
 about as quick as the ones after. `nautra rmi` removes it with the image;
 `NAUTRA_TRANSLATE_AHEAD=0` or `NAUTRA_NO_CACHE=1` skips it.
 
+A program that is not the image's own command is translated when it is first
+run. [`nautra translate`](../reference/cli/translate.md) makes an image that
+carries the code of a program you name, so that it is not translated where the
+image is pulled.
+
 Nautra runs the `linux/arm64` image on every machine. The machine itself is
 Linux on x86-64 or arm64, or a Mac with Apple silicon.
 

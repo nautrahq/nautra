@@ -43,7 +43,7 @@ Everything is under `NAUTRA_HOME`.
 │   ├── oci-layout
 │   ├── index.json               one entry per stored name
 │   ├── blobs/sha256/<hex>       manifests, configs and Wasm binaries
-│   └── translated/<hex>/        code a Linux image's own command translated when it was pulled
+│   └── translated/<hex>/        code a Linux image's own command translated when it was pulled, or the code the image carries
 ├── runs/
 │   └── <id>/                    one background run
 │       ├── run.json             what was started, and as which process

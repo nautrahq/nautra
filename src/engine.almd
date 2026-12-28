@@ -30,6 +30,15 @@ fn nt_machine(request: String) -> String
 @extern(rs, "engine", "nt_bundle")
 fn nt_bundle(request: String) -> String
 
+@extern(rs, "engine", "nt_pack")
+fn nt_pack(request: String) -> String
+
+@extern(rs, "engine", "nt_unpack")
+fn nt_unpack(request: String) -> String
+
+@extern(rs, "engine", "nt_compile_kernel")
+fn nt_compile_kernel(request: String) -> String
+
 @extern(rs, "engine", "nt_seed")
 fn nt_seed(request: String) -> String
 

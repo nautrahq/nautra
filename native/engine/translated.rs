@@ -844,9 +844,14 @@ fn read_bundle(dir: &Path, shard: i64, kind: &str) -> Option<(String, usize, usi
     Some((digest, considered, base, lines.filter_map(parse).collect()))
 }
 
+/// How many bytes of units one module of a bundle has at the most, or one unit if
+/// that is larger. All of a module is held while it is compiled, since units are
+/// inlined into one another: 2.7 MB of them took about 600 MB.
+const MOST_IN_A_MODULE: usize = 512 << 10;
+
 fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<Known>, considered: usize, base: usize, kind: &'static str) {
-    let mut parts = Vec::new();
-    let mut listed = Vec::new();
+    let mut modules: Vec<(Vec<Vec<u8>>, Vec<Known>)> = Vec::new();
+    let mut size = 0;
     let mut frame = None;
     for region in known {
         let Some(wasm) = kept_wasm(&dir, &compiled::written(&region.wasm)) else { continue };
@@ -856,22 +861,33 @@ fn build_bundle(dir: PathBuf, engine: wasmtime::Engine, shard: i64, known: Vec<K
         if frame.is_none() {
             frame = Some(own);
         }
-        listed.push(Known { k: parts.len() as i64, ..region });
-        parts.push(body.clone());
+        if modules.is_empty() || size + body.len() > MOST_IN_A_MODULE {
+            modules.push(Default::default());
+            size = 0;
+        }
+        size += body.len();
+        if let Some((parts, listed)) = modules.last_mut() {
+            listed.push(Known { k: parts.len() as i64, ..region });
+            parts.push(body.clone());
+        }
     }
     let Some(frame) = frame else { return };
-    if parts.is_empty() {
-        return;
+    let mut digests = Vec::new();
+    let mut lines = String::new();
+    for (parts, listed) in modules {
+        let combined = combine(&frame, &parts, Keeps::of_dir(&dir));
+        let digest = compiled::mark(&combined);
+        let made = compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_ok();
+        give_back();
+        if !made {
+            return;
+        }
+        digests.push(compiled::written(&digest));
+        for region in listed {
+            lines.push_str(&line(&Known { wasm: digest, ..region }));
+        }
     }
-    let combined = combine(&frame, &parts, Keeps::of_dir(&dir));
-    let digest = compiled::mark(&combined);
-    if compiled::code::<compiled::Small>(Some(&dir), &engine, &combined).is_err() {
-        return;
-    }
-    let mut text = format!("{} {considered} {base}\n", compiled::written(&digest));
-    for region in &listed {
-        text.push_str(&line(&Known { wasm: digest, ..region.clone() }));
-    }
+    let text = format!("{} {considered} {base}\n{lines}", digests.join(","));
     let file = bundle_file(&dir, shard, kind);
     let scratch = dir.join("index").join(format!(".{}.{shard:x}.{kind}", std::process::id()));
     if std::fs::write(&scratch, text).is_ok() {
@@ -914,6 +930,17 @@ fn parse(line: &str) -> Option<Known> {
         })
         .collect::<Option<Box<[(u32, u32)]>>>()?;
     Some(Known { wasm, guest, k, at: std::sync::Arc::new(Covered { heads, spans }) })
+}
+
+/// The module a line of an index names, when it is a line as `line` writes one.
+pub(super) fn unit_of(text: &str) -> Option<String> {
+    let known = parse(text)?;
+    (line(&known).trim_end() == text).then(|| compiled::written(&known.wasm))
+}
+
+/// Where what this program's kernels translate is kept, by name.
+pub(super) fn own_dirs(together: &[u8], wide: &[u8]) -> Vec<String> {
+    vec![Keeps::Together.dir(together), Keeps::Wide.dir(wide)]
 }
 
 fn line(known: &Known) -> String {
@@ -1178,6 +1205,7 @@ fn compile_left(dir: &Path, engine: &wasmtime::Engine) {
             continue;
         }
         let _ = compiled::code::<compiled::Sealed>(Some(dir), engine, &wasm);
+        give_back();
     }
 }
 
@@ -1198,6 +1226,15 @@ pub(super) fn build_bundles(dir: &Path, engine: &wasmtime::Engine) {
         .unwrap_or_default();
     for sh in shards {
         let known = read_shard(dir, sh);
+        // A bundle made for runs of the other kind is compiled for this one too:
+        // the same units in the same order, so that it stays the same module.
+        for kind in ["bundle", "extra"] {
+            if let Some((digest, seen, base, _)) = read_bundle(dir, sh, kind) {
+                if let Some(regions) = known.get(base..seen).filter(|_| !digest.split(',').all(|digest| compiled::has_small(dir, engine, digest))) {
+                    build_bundle(dir.to_path_buf(), engine.clone(), sh, regions.to_vec(), seen, base, kind);
+                }
+            }
+        }
         let main = read_bundle(dir, sh, "bundle").map(|(_, seen, _, _)| seen).unwrap_or(0);
         let covered = read_bundle(dir, sh, "extra").filter(|(_, seen, base, _)| *base == main && *seen > main).map(|(_, seen, _, _)| seen).unwrap_or(main);
         if let Some((regions, base, kind)) = bundle_job(&known, main, covered) {
@@ -1207,14 +1244,19 @@ pub(super) fn build_bundles(dir: &Path, engine: &wasmtime::Engine) {
     let _ = std::fs::remove_file(&lock);
 }
 
-async fn load_bundle(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path, digest: &str, regions: Vec<Known>) -> Result<Vec<(u64, Known)>, Error> {
-    let Some(module) = compiled::kept_mapped(dir, caller.engine(), digest) else { return Ok(Vec::new()) };
-    let count = module.exports().count() as u64;
-    let (table, _) = shared(caller)?;
-    let first = reserve(caller, table, count)?;
-    link(caller, memory, &module, first).await?;
-    probe(6);
-    Ok(regions.into_iter().filter(|r| r.k >= 0 && (r.k as u64) < count).map(|r| (first + r.k as u64, r)).collect())
+async fn load_bundle(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path, digests: &str, regions: Vec<Known>) -> Result<Vec<(u64, Known)>, Error> {
+    let mut placed = Vec::new();
+    for digest in digests.split(',') {
+        let Some(module) = compiled::kept_mapped(dir, caller.engine(), digest) else { continue };
+        let Some(mark) = compiled::read(digest) else { continue };
+        let count = module.exports().count() as u64;
+        let (table, _) = shared(caller)?;
+        let first = reserve(caller, table, count)?;
+        link(caller, memory, &module, first).await?;
+        probe(6);
+        placed.extend(regions.iter().filter(|r| r.wasm == mark && r.k >= 0 && (r.k as u64) < count).map(|r| (first + r.k as u64, r.clone())));
+    }
+    Ok(placed)
 }
 
 async fn bundled(caller: &mut Caller<'_, ModuleCtx>, memory: Memory, dir: &Path, sh: i64, guest: (usize, usize)) -> Result<(), Error> {

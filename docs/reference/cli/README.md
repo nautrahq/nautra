@@ -31,6 +31,7 @@ nautra <command> [options]
 | [`nautra pull`](pull.md) | Fetch an image from an OCI registry. |
 | [`nautra push`](push.md) | Publish an image to an OCI registry. |
 | [`nautra load`](load.md) | Take in images that `docker save` wrote. |
+| [`nautra translate`](translate.md) | Make a Linux image that carries the code nautra translated of it. |
 | [`nautra web`](web.md) | Write a site that runs a Linux image in the browser. |
 | [`nautra login`](login.md) | Store a login for a registry. |
 | [`nautra logout`](logout.md) | Forget a registry's login. |

@@ -78,19 +78,86 @@ local effect fn pull_into(store_dir: String, r: reference.Reference, wanted: Str
 
 local let AHEAD_MS = 30000
 
+// Compiling what an image carries is bounded by the image, not by a program
+// that may never end, and takes minutes on a small machine.
+local let CARRIED_MS = 1800000
+
+// Beside what was translated here: why what the image carries was not used.
+local let NOT_USED = "not-used"
+
 local fn ahead_dir(store_dir: String, digest: String) -> String =
   path.join(path.join(store_dir, "translated"), string.strip_prefix(digest, "sha256:") ?? digest)
+
+local effect fn carries(store_dir: String, digest: String) -> Bool = {
+  let m = store.read_manifest(store_dir, digest)!
+  option.is_some(container.translated_layer(m, config_doc(store_dir, m)!))
+}
 
 local effect fn translate_ahead(store_dir: String, digest: String, quiet: Bool) -> Unit = {
   let off = env.get("NAUTRA_TRANSLATE_AHEAD") == some("0")
   if off or store.compiled_dir()! == "" or fs.is_dir(ahead_dir(store_dir, digest)) then () else {
-    if not quiet then eprintln("translating ahead")
-    match process.start(process.ProcessCommand { cmd: process.current_exe()!, args: ["__ahead", store_dir, digest], timeout_ms: AHEAD_MS }) {
+    let carried = carries(store_dir, digest)!
+    if not quiet then eprintln(if carried then "compiling the image's translated code" else "translating ahead")
+    match process.start(process.ProcessCommand { cmd: process.current_exe()!, args: ["__ahead", store_dir, digest], timeout_ms: if carried then CARRIED_MS else AHEAD_MS }) {
       ok(child) => {
         let _ = process.wait(child)
       },
       err(_) => (),
     }
+    let _ = fs.remove_all("${ahead_dir(store_dir, digest)}.making")
+    match fs.read_text(path.join(ahead_dir(store_dir, digest), NOT_USED)) {
+      ok(why) => eprintln("nautra: ${why}"),
+      err(_) => (),
+    }
+    if carried and not fs.is_dir(ahead_dir(store_dir, digest)) then eprintln("nautra: the image's translated code was not compiled: out of memory, perhaps. Runs translate the code again until `nautra rmi` and a pull that has more")
+  }
+}
+
+// The name of what is kept for one image alone, for one that carries translated
+// code, and nothing for any other.
+local effect fn apart_for(store_dir: String, digest: String) -> String =
+  if carries(store_dir, digest)! then string.strip_prefix(digest, "sha256:") ?? digest else ""
+
+// A run of an image with nothing granted. Asking for it unpacks the layers.
+local effect fn bare_request(store_dir: String, digest: String, said: List[String]) -> Value = {
+  let manifest = store.read_manifest(store_dir, digest)!
+  let launch = linux.launch(config_doc(store_dir, manifest)!, said)!
+  let env_pairs = launch.env |> list.map((e) => (e.name, e.value))
+  linux.on_kernel(store_dir, manifest, launch, env_pairs, grants.nothing(), [], [], true, digest, true, apart_for(store_dir, digest)!)!
+}
+
+// Two runs of an image's program with nothing granted, for the code they
+// translate: the second has what the first was still waiting for.
+local effect fn translate_into(making: String, store_dir: String, digest: String, said: List[String]) -> engine.Outcome = {
+  let request = bare_request(store_dir, digest, said)!
+  let ahead_request = value.merge(request, value.object([("compiled", value.string(making)), ("bundle_in_place", value.bool(true))]))
+  let _ = engine.run(ahead_request)
+  engine.run(ahead_request)!
+}
+
+// Puts what an image carries of its translated code under `dir`; whether there
+// was any for this nautra's kernels.
+local effect fn unpack_carried(store_dir: String, digest: String, dir: String) -> Bool = {
+  let manifest = store.read_manifest(store_dir, digest)!
+  match container.translated_of(store_dir, manifest, config_doc(store_dir, manifest)!)! {
+    some(pack) => {
+      let file = "${dir}.pack"
+      fs.write_bytes(file, pack)!
+      let said = engine.nt_unpack("${file}\n${dir}")
+      let _ = fs.remove(file)
+      guard said == "found" or said == "none" else err("the image's translated code: ${said}")!
+      said == "found"
+    },
+    none => false,
+  }
+}
+
+// Compiles everything under `dir` for a run with a deadline and for one with
+// none, which are different code.
+local effect fn compile_carried(dir: String) -> Unit = {
+  for kind in ["0\n0", "0\n1"] {
+    let _ = engine.nt_bundle("${dir}\n${kind}")
+    let _ = engine.nt_compile_kernel("${dir}\n${kind}")
   }
 }
 
@@ -98,17 +165,101 @@ local effect fn ahead(store_dir: String, digest: String) -> Int = {
   let dir = ahead_dir(store_dir, digest)
   let making = "${dir}.making"
   let _ = fs.remove_all(making)
-  fs.mkdir_p(making)!
-  let manifest = store.read_manifest(store_dir, digest)!
-  let launch = linux.launch(config_doc(store_dir, manifest)!, [])!
-  let env_pairs = launch.env |> list.map((e) => (e.name, e.value))
-  let request = linux.on_kernel(store_dir, manifest, launch, env_pairs, grants.nothing(), [], [], true, digest, true)!
-  let ahead_request = value.merge(request, value.object([("compiled", value.string(making)), ("bundle_in_place", value.bool(true))]))
-  let _ = engine.run(ahead_request)
-  let _ = engine.run(ahead_request)
-  let _ = engine.nt_bundle("${making}\n0\n0")
+  engine.make_private_dir(making)!
+  let carried = carries(store_dir, digest)!
+  var said = ""
+  let found: Result[Bool, String] = if carried then unpack_carried(store_dir, digest, making) else ok(false)
+  match found {
+    ok(true) => {
+      compile_carried(making)!
+      // An image with no command of its own has nothing to ask for here.
+      let _ = bare_request(store_dir, digest, ["true"])
+    },
+    _ => {
+      match found {
+        err(why) => { said = "${oci.printable(why)}; its own command is translated here" },
+        ok(_) => if carried then { said = "the image's translated code is for another version of nautra; its own command is translated here" },
+      }
+      // Nothing of a pack that was refused half read is kept.
+      let _ = fs.remove_all(making)
+      engine.make_private_dir(making)!
+      let _ = translate_into(making, store_dir, digest, [])
+      let _ = engine.nt_bundle("${making}\n0\n0")
+    },
+  }
+  // What this process prints is not seen: the one that started it says it.
+  if said != "" then fs.write_text(path.join(making, NOT_USED), said)!
   fs.rename(making, dir)!
   0
+}
+
+// Where a run keeps what it translates, and finds what was kept. What an image
+// carries was written by whoever made the image, so it is kept apart and is used
+// by runs of that image alone (ADR-0016).
+local effect fn kept_for(store_dir: String, digest: String) -> String = {
+  let own = ahead_dir(store_dir, digest)
+  if store.compiled_dir()! == "" then ""
+  else if carries(store_dir, digest)! then (if fs.is_dir(own) then own else {
+    let apart = path.join(path.join(store.compiled_dir()!, "of"), string.strip_prefix(digest, "sha256:") ?? digest)
+    let _ = engine.make_private_dir(apart)
+    apart
+  }) else {
+    seed_ahead(store_dir, digest)!
+    store.compiled_dir()!
+  }
+}
+
+type TranslateLine = { tags: List[String], quiet: Bool, image: String, args: List[String] }
+
+local fn parse_translate(args: List[String], line: TranslateLine) -> TranslateLine! = match args {
+  [flag, name, ..rest] if flag == "-t" or flag == "--tag" => parse_translate(rest, { ...line, tags: line.tags + [name] }),
+  [flag, ..rest] if flag == "-q" or flag == "--quiet" => parse_translate(rest, { ...line, quiet: true }),
+  [word, ..rest] => {
+    guard not string.starts_with(word, "-") else err("translate has no option '${word}'; see `nautra help translate`")
+    ok({ ...line, image: word, args: rest })
+  },
+  [] => err("translate needs an image; see `nautra help translate`"),
+}
+
+// Runs a Linux image's program, and makes the image that carries the code the
+// run translated.
+local effect fn cmd_translate(args: List[String]) -> Int = {
+  let line = parse_translate(args, TranslateLine { tags: [], quiet: false, image: "", args: [] })!
+  guard not list.is_empty(line.tags) else err("translate makes an image: name it with -t")!
+  let names = line.tags |> list.map((t) => reference.parse(t)!)!
+  let (store_dir, base, _) = linux_stored(line.image, "missing", (dir, r) => {
+    if not line.quiet then eprintln("pulling ${reference.key(r)}")
+    registry.pull(dir, r, linux.ARCHITECTURE)
+  })!
+  let making = path.join(path.join(store_dir, "translated"), ".new-${process.pid()}")
+  let _ = fs.remove_all(making)
+  engine.make_private_dir(making)!
+  let made: Result[oci.Descriptor, String] = translated_image(store_dir, base, making, line.args)
+  let _ = fs.remove_all(making)
+  let _ = fs.remove("${making}.pack")
+  let stored = made!
+  for n in names {
+    store.set_ref(store_dir, reference.key(n), stored)!
+    if not line.quiet then println("${reference.key(n)}  ${stored.digest}")
+  }
+  if line.quiet then println(stored.digest)
+  0
+}
+
+local effect fn translated_image(store_dir: String, base: oci.Descriptor, making: String, said: List[String]) -> oci.Descriptor = {
+  let _ = unpack_carried(store_dir, base.digest, making)!
+  let outcome = translate_into(making, store_dir, base.digest, said)!
+  guard outcome.exit_code == 0 else err("the program ended with ${outcome.exit_code}${if outcome.error == "" then "" else " (" + outcome.error + ")"}; no image was made")!
+  compile_carried(making)!
+  let file = "${making}.pack"
+  let why = engine.nt_pack("${making}\n${file}")
+  guard why == "" else err("cannot write down what was translated: ${why}")!
+  let stored = container.with_translated(store_dir, base, fs.read_bytes(file)!, epoch_seconds()!)!
+  let own = ahead_dir(store_dir, stored.digest)
+  let _ = fs.remove_all(own)
+  fs.rename(making, own)!
+  let _ = bare_request(store_dir, stored.digest, ["true"])
+  stored
 }
 
 local effect fn seed_ahead(store_dir: String, digest: String) -> Unit = {
@@ -346,9 +497,8 @@ local effect fn prepare_linux(asked: grants.RunLine) -> Value = {
   // The image is the whole of the program's files, so -w may name any
   // directory of it, as in Docker, mounted or not.
   let launch = if line.grants.workdir == "" then from_image else { ...from_image, workdir: grants.guest_path(line.grants.workdir) |> result.map_err((e) => "-w ${line.grants.workdir}: ${e}")! }
-  seed_ahead(store_dir, digest)!
   let env_pairs = held_env({ ...image.empty(), env: launch.env }, line.grants, secrets)!
-  let request = value.merge(with_counter(linux.on_kernel(store_dir, manifest, launch, env_pairs, line.grants, secrets, auths, line.quiet, line.image, false)!)!, value.object([("compiled", value.string(store.compiled_dir()!))]))
+  let request = value.merge(with_counter(linux.on_kernel(store_dir, manifest, launch, env_pairs, line.grants, secrets, auths, line.quiet, line.image, false, apart_for(store_dir, digest)!)!)!, value.object([("compiled", value.string(kept_for(store_dir, digest)!))]))
   if list.is_empty(auths) then request else answering(request)!
 }
 
@@ -1900,6 +2050,8 @@ local effect fn cmd_load(args: List[String]) -> Int = {
     },
   }
   for one in loaded {
+    // Nothing is run for an image Docker had; what it carries is compiled.
+    if carries(store_dir, one.stored.digest)! then translate_ahead(store_dir, one.stored.digest, has(w, ["-q", "--quiet"]))!
     for name in one.names { println(if has(w, ["-q", "--quiet"]) then name else "Loaded image: ${name}") }
   }
   0
@@ -2079,6 +2231,7 @@ local effect fn dispatch(args: List[String]) -> Int = {
     "pull" => cmd_pull(said)!,
     "push" => cmd_push(said)!,
     "load" => cmd_load(said)!,
+    "translate" => cmd_translate(said)!,
     "web" => cmd_web(said)!,
     "login" => cmd_login(said)!,
     "logout" => cmd_logout(said)!,
