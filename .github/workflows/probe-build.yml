@@ -1,0 +1,26 @@
+name: Probe build
+
+on:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: bash scripts/install-almide.sh
+      - run: mkdir -p target
+      - run: .tools/almide/almide build src/main.almd --release --target-cpu portable -o target/nautra
+      - run: |
+          target/nautra __kernel_code native/engine/kernel.cwasm
+          .tools/almide/almide build src/main.almd --release --target-cpu portable -o target/nautra
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-macos
+          path: |
+            target/nautra
+            native/engine/kernel.wasm
